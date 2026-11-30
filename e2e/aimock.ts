@@ -60,26 +60,39 @@ export const BACKENDS: AimockBackend[] = [
   },
 ];
 
-/** A fixture entry, in aimock's JSON fixture format. */
-export type AimockFixture = { match: Record<string, unknown>; response: Record<string, unknown> };
+/** A fixture: what to match, what to answer, and how (e.g. `streamingProfile` for a slow reply). */
+export type AimockFixture = { match: Record<string, unknown>; response: Record<string, unknown>; opts?: Record<string, unknown> };
+
+/** Every request each running aimock answered, in full (its own journal truncates bodies over 64 KB, and Claude's are bigger). */
+const seen = new WeakMap<LLMock, unknown[]>();
 
 /** A running aimock; add a test's fixtures with `script` once their paths are known. */
 export async function startAimock(): Promise<{ mock: LLMock; url: string }> {
   const mock = new LLMock({ port: 0 });
+  seen.set(mock, []);
   const url = await mock.start();
   return { mock, url };
 }
 
 /** Load a test's fixtures, then a catch-all: anything a CLI asks on its own (a title, a summary) gets a short answer, never a miss. */
 export function script(mock: LLMock, fixtures: AimockFixture[]): void {
-  mock.addFixturesFromJSON([...fixtures, { match: {}, response: { content: "ok" } }] as never);
+  const log = seen.get(mock) ?? [];
+  for (const f of [...fixtures, { match: {}, response: { content: "ok" } }]) {
+    mock.on(
+      f.match as never,
+      (req) => {
+        log.push(req);
+        return f.response as never;
+      },
+      ("opts" in f ? f.opts : undefined) as never,
+    );
+  }
 }
 
-/** The newest request body (as JSON text) that carries `text`. */
+/** The newest request (as JSON text, aimock's normalized form) that carries `text`. */
 export function requestWith(mock: LLMock, text: string): string | undefined {
-  return mock
-    .getRequests()
-    .map((r) => JSON.stringify(r.body ?? ""))
+  return (seen.get(mock) ?? [])
+    .map((r) => JSON.stringify(r))
     .filter((b) => b.includes(text))
     .at(-1);
 }
