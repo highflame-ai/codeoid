@@ -444,6 +444,26 @@ class LateResultProvider extends MockSessionProvider {
   }
 }
 
+describe("the evidence retention sweep", () => {
+  it("stops, saying nothing, once its store is closed (a manager never drained left it set, and it failed into other tests)", () => {
+    const own = new Store(join(tmp, "sweep.db"));
+    const m = new SessionManager(own, transcript, undefined, undefined, undefined, { config: mkConfig(tmp) });
+    expect(m._evidenceSweepForTest()).toBe(2);
+    own.close();
+    const errors: string[] = [];
+    const consoleError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args.map(String).join(" "));
+    };
+    try {
+      expect(m._evidenceSweepForTest()).toBe(0);
+    } finally {
+      console.error = consoleError;
+    }
+    expect(errors).toEqual([]);
+  });
+});
+
 describe("drain() at shutdown", () => {
   for (const late of [0, 20, 100, 300, 600]) {
     it(`records an interrupted turn whose result comes ${late} ms after the interrupt, before it returns`, async () => {
