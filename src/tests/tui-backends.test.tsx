@@ -72,11 +72,13 @@ describe("TUI backend dialogs", () => {
     expect(requested).toEqual(["oai:box"]);
     expect(ui.frame()).not.toContain("Opus");
     await ui.press("\r");
+    // A key's effect is awaited, not assumed after a fixed sleep: under load, ink takes longer
+    // (a lone Esc most of all: it waits to see whether a sequence follows).
+    await waitFor(() => ui.frame().includes("Session is mid-turn"));
     expect(picked).toEqual(["local-model"]);
-    expect(ui.frame()).toContain("Session is mid-turn");
     expect(closed).toBe(false);
     await ui.press("\u001b");
-    expect(closed).toBe(true);
+    await waitFor(() => closed);
   });
 
   it("distinguishes following the daemon default from pinning the machine login", async () => {
@@ -87,9 +89,11 @@ describe("TUI backend dialogs", () => {
     await waitFor(() => ui.frame().includes("Follow daemon default (work)"));
     await ui.press("\u001b[A");
     await ui.press("\r");
+    await waitFor(() => picked.length === 1);
     expect(picked).toEqual(["default"]);
     await ui.press("\u001b[A");
     await ui.press("\r");
+    await waitFor(() => picked.length === 2);
     expect(picked).toEqual(["default", ""]);
   });
 
