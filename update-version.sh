@@ -72,15 +72,25 @@ for file in "${FILES[@]}"; do
   fi
 done
 
-# Update package versions.
+# Update package versions with codeoid's own script: it also moves the CLI's
+# `^` ranges on core and protocol and core's peer range on protocol. Bumping
+# only the three `version` fields leaves those behind, and the release's
+# frozen install and `check:versions` then refuse the tag (what broke v0.5.0).
+if ! command -v bun >/dev/null 2>&1; then
+  echo "Error: bun is required but was not found." >&2
+  exit 1
+fi
+bun run version:set "$VERSION"
+
+# Refresh both lockfiles, so the release commit carries them
+# (RELEASE_ASSETS) and `bun install --frozen-lockfile` passes on the tag.
+bun install
+(cd web && bun install)
+bun run check:versions "v$VERSION"
+
 for file in "${FILES[@]}"; do
-  tmp_file="${file}.tmp"
-
-  jq --arg version "$VERSION" '.version = $version' "$file" > "$tmp_file"
-  mv "$tmp_file" "$file"
-
   echo "Updated $file:"
   grep '"version"' "$file"
 done
 
-echo "Successfully updated all package versions to $VERSION."
+echo "Successfully updated all package versions, ranges and lockfiles to $VERSION."
