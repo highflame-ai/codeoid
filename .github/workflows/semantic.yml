@@ -7,7 +7,7 @@ env:
   AUTHORIZED_BRANCH: main
   DEVOPS_REPO: "highflame-cloud"
   DEVOPS_BRANCH: "main"
-  RELEASE_ASSETS: "package.json,packages/protocol/package.json,packages/core/package.json"
+  RELEASE_ASSETS: "package.json,packages/protocol/package.json,packages/core/package.json,bun.lock,web/bun.lock"
   UPDATE_VERSION_SCRIPT: "./update-version.sh"
   NODE_VER: 22
 
@@ -68,6 +68,13 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: ${{ env.NODE_VER }}
+
+      # update-version.sh bumps with codeoid's own `bun run version:set` and
+      # refreshes both lockfiles, which the release commit carries.
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
 
       - name: Semantic Release
         env:
