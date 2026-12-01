@@ -448,6 +448,7 @@ describe("the evidence retention sweep", () => {
   it("stops, saying nothing, once its store is closed (a manager never drained left it set, and it failed into other tests)", () => {
     const own = new Store(join(tmp, "sweep.db"));
     const m = new SessionManager(own, transcript, undefined, undefined, undefined, { config: mkConfig(tmp) });
+    managers.push(m);
     expect(m._evidenceSweepForTest()).toBe(2);
     own.close();
     const errors: string[] = [];

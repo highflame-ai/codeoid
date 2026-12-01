@@ -148,7 +148,7 @@ describe("TUI backend dialogs", () => {
     await ui.press("\r");
     expect(ui.frame()).toContain("Switching…");
     await ui.press("\u001b");
-    expect(closes).toBe(1);
+    await waitFor(() => closes === 1);
     // The parent unmounts the closed picker; the switch then lands.
     ui.rerender(<Box />);
     finish();
@@ -193,7 +193,7 @@ describe("TUI backend dialogs", () => {
     await ui.press("\r");
     expect(ui.frame()).toContain("Creating…");
     await ui.press("\u001b");
-    expect(closes).toBe(1);
+    await waitFor(() => closes === 1);
     ui.rerender(<Box />);
     fail(new Error("too late"));
     await Bun.sleep(30);
