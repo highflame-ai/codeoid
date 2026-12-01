@@ -18,11 +18,14 @@ bookkeeping and no drift to reconcile by hand. `bun run check:versions` enforces
 it — in CI on every PR, in `bun run smoke`, and again in the release workflow
 against the tag itself — so a partial bump fails long before it reaches npm.
 
-Bump with the script, never by hand; it rewrites all three `version` fields plus
-the internal `^` dependency and peer ranges in one pass:
+A release bumps them itself (the Semantic Version workflow runs
+[`update-version.sh`](update-version.sh), below), from the last tag and the
+commits since: a version set by hand in a PR is overwritten. To bump locally
+(to test, say), use the script, never an editor; it rewrites all three
+`version` fields plus the internal `^` dependency and peer ranges in one pass:
 
 ```bash
-bun run version:set 0.5.0
+bun run version:set 0.6.1
 bun install && (cd web && bun install)   # refresh both lockfiles
 ```
 
@@ -58,8 +61,8 @@ conventional-commit prefixes merged since the last release (`feat:` → minor,
    - publishes protocol → core → CLI through `scripts/publish-if-new.sh`, with
      [provenance](https://docs.npmjs.com/generating-provenance-statements).
 
-A version bump that changes only the three `version` fields fails at the tag:
-`check:versions` refuses it, since the internal `^` ranges stay behind. When the
+A version bump that changes only the three `version` fields fails in CI (the
+PR's, or the tag's): `check:versions` refuses it, since the internal `^` ranges stay behind. When the
 old range no longer matches the new version (any minor or major bump in 0.x:
 `^0.6.0` doesn't match 0.7.0), the frozen install refuses it too, on any Bun:
 that is what kept v0.5.0 off npm. Bump with `bun run version:set`, never by
@@ -68,7 +71,7 @@ hand.
 Two things to know about the order:
 
 - semantic-release creates the GitHub Release (and comments "released" on the
-  PRs) before the tag's checks run. If they fail and a re-run doesn't fix it,
+  PRs) before the tag's checks finish. If they fail and a re-run doesn't fix it,
   the Release exists but npm doesn't have the version; fix main and release
   again (the next version), and mark the empty Release as such. The fix needs
   a prefix that cuts a release (`fix:`, `chore:`, …): after a `devops:` commit

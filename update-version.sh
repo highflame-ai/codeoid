@@ -74,8 +74,9 @@ done
 
 # Update package versions with codeoid's own script: it also moves the CLI's
 # `^` ranges on core and protocol and core's peer range on protocol. Bumping
-# only the three `version` fields leaves those behind, and the release's
-# frozen install and `check:versions` then refuse the tag (what broke v0.5.0).
+# only the three `version` fields leaves those behind: `check:versions` refuses
+# that (it runs below, so a bad bump fails here, before any tag), and on a minor
+# or major bump in 0.x so does the frozen install (what broke v0.5.0).
 if ! command -v bun >/dev/null 2>&1; then
   echo "Error: bun is required but was not found." >&2
   exit 1
