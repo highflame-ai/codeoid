@@ -4,7 +4,9 @@ All notable changes to **codeoid** are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+From 0.6.1 on, releases are cut by semantic-release and their notes are the
+[GitHub Releases](https://github.com/highflame-ai/codeoid/releases), generated
+from the commits. This file stops at 0.6.0.
 
 ## [0.6.0] - 2026-11-23
 

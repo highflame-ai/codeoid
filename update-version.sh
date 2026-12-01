@@ -82,8 +82,9 @@ if ! command -v bun >/dev/null 2>&1; then
 fi
 bun run version:set "$VERSION"
 
-# Refresh both lockfiles, so the release commit carries them
-# (RELEASE_ASSETS) and `bun install --frozen-lockfile` passes on the tag.
+# Refresh both lockfiles, which the release commit carries (RELEASE_ASSETS).
+# Bun 1.3 (.bun-version) doesn't record workspace versions in them, so they
+# don't change there; Bun 1.4 does, and a bump without this leaves them behind.
 bun install
 (cd web && bun install)
 bun run check:versions "v$VERSION"

@@ -11,11 +11,10 @@
  *   • core's `^` peer range on protocol.
  *
  * Usage:
- *   bun run version:set 0.5.0
+ *   bun run version:set 0.6.1
  *
- * Then: refresh the lockfiles (`bun install && cd web && bun install`), move the
- * CHANGELOG `## [Unreleased]` notes under `## [0.5.0]`, and open the PR. The tag
- * comes after the merge — see RELEASING.md.
+ * A release runs it through update-version.sh (the Semantic Version workflow),
+ * which also refreshes the lockfiles and commits the bump; see RELEASING.md.
  */
 
 const version = process.argv[2]?.replace(/^v/, "");
@@ -59,4 +58,4 @@ await patch(".", [versionField(), range(PROTOCOL), range(CORE)]);
 await patch("packages/protocol", [versionField()]);
 await patch("packages/core", [versionField(), range(PROTOCOL)]);
 
-console.log("\nnext: bun install && (cd web && bun install), then update CHANGELOG.md");
+console.log("\nnext: bun install && (cd web && bun install) to refresh the lockfiles (update-version.sh does both)");
