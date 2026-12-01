@@ -35,34 +35,32 @@ bun install && (cd web && bun install)   # refresh both lockfiles
 
 ## Cutting a release
 
-1. `bun run version:set X.Y.Z`, then refresh both lockfiles.
-2. Move the `## [Unreleased]` notes into a new `## [X.Y.Z]` section in
-   [`CHANGELOG.md`](CHANGELOG.md).
-3. Open a PR, get CI green, merge to `main`. CI includes the release gate's
-   automated checks ([docs/release-gate.md](docs/release-gate.md)): the package
-   installs (npm and bun) and works (`scripts/check-artifact.ts`), and the last
-   published release's data opens in this build (`scripts/check-upgrade.ts`).
-   Both run by hand too.
-4. Tag from `main` and push (tags are not branch-protected):
+Releases use the org's semantic-release flow. The version comes from the
+conventional-commit prefixes merged since the last release (`feat:` → minor,
+`fix:`/`chore:`/`perf:`/`refactor:`/`docs:` → patch, `!` or `BREAKING CHANGE:`
+→ major).
 
-   ```bash
-   git checkout main && git pull
-   git tag vX.Y.Z
-   git push origin vX.Y.Z
-   ```
+1. Merge to `main` as usual. Every PR runs the release gate's automated checks
+   ([docs/release-gate.md](docs/release-gate.md)), and `main` requires them.
+2. Run **Semantic Version - Codeoid** (Actions → Run workflow, on `main`). It
+   picks the version, bumps it with
+   [`update-version.sh`](update-version.sh) (`bun run version:set`: the three
+   versions and the internal `^` ranges, then both lockfiles), commits
+   `devops: release vX.Y.Z`, tags it, and creates the GitHub Release with the
+   generated notes.
+3. The tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml),
+   which:
+   - refuses a tag whose commit isn't on `main`, or whose versions aren't the
+     tag's;
+   - runs every PR check again on the tagged commit (it reuses
+     `pr-check.yml`): lint, typecheck, the unit suite, e2e, the web checks, the
+     real-sandbox tests and the release gate;
+   - publishes protocol → core → CLI through `scripts/publish-if-new.sh`, with
+     [provenance](https://docs.npmjs.com/generating-provenance-statements).
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) then:
-
-- refuses a tag whose commit isn't on `main`, or whose version isn't already the
-  repository's (the bump is step 1, in a PR; the workflow never rewrites
-  versions: v0.5.0 failed to publish because it did);
-- runs every PR check again on the tagged commit (it reuses `pr-check.yml`):
-  lint, typecheck, the unit suite, e2e, the web checks, the real-sandbox tests,
-  and the release gate's checks;
-- verifies the three versions and their internal ranges against the tag,
-  publishes protocol → core → CLI through `scripts/publish-if-new.sh` with
-  [provenance](https://docs.npmjs.com/generating-provenance-statements), and
-  creates the GitHub Release from the CHANGELOG section.
+A version bump that changes only the three `version` fields fails at the tag:
+the frozen install and `check:versions` refuse it (that is what kept v0.5.0
+off npm). Bump with `bun run version:set`, never by hand.
 
 Install with:
 

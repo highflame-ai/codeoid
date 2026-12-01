@@ -1,5 +1,10 @@
 name: Release Build - Codeoid
 
+# The "Semantic Version" workflow (semantic.yml, run by hand from main) picks
+# the version from the commits, bumps it (update-version.sh), commits and tags.
+# The tag runs this: it publishes only a commit on main whose versions are
+# the tag's, after every PR check passes on it again (docs/release-gate.md).
+
 on:
   push:
     tags:
@@ -29,6 +34,18 @@ jobs:
             echo "Valid version format: ${{ env.RELEASE_VERSION }}"
           else
             echo "Invalid version format: ${{ env.RELEASE_VERSION }}"
+            exit 1
+          fi
+
+      # Releases are cut from main: a tag anywhere else publishes nothing.
+      - name: The tagged commit is on main
+        shell: bash
+        run: |-
+          git fetch --no-tags origin main
+          if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "$RELEASE_VERSION ($GITHUB_SHA) is on main"
+          else
+            echo "::error::$RELEASE_VERSION points at $GITHUB_SHA, which is not on main."
             exit 1
           fi
 
@@ -78,9 +95,21 @@ jobs:
 
           echo "All package versions match: $RELEASE_VERSION"
 
+  # Everything a PR is checked with, again on the tagged commit: lint,
+  # typecheck, the unit suite, e2e (real Claude and Codex against aimock), the
+  # web checks, the real-sandbox tests, and the release gate.
+  checks:
+    needs:
+      - highflame-version-validate
+    permissions:
+      contents: 'read'
+    uses: ./.github/workflows/pr-check.yml
+    secrets: inherit
+
   highflame-release:
     needs:
       - highflame-version-validate
+      - checks
     permissions:
       contents: write
       id-token: write
@@ -94,7 +123,8 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          # Pinned (bump .bun-version on purpose): `latest` changes under us.
+          bun-version-file: .bun-version
 
       - name: Setup Node (npm publish + provenance)
         uses: actions/setup-node@v4
@@ -126,44 +156,18 @@ jobs:
           bun install --frozen-lockfile
           bun run build
 
-      - name: Test
+      # Dependency order: protocol, then core (its peer), then the CLI, each only
+      # if that exact version isn't on npm yet, so a re-run is safe. The script
+      # tells a 404 from a registry error, and adds provenance. Each package
+      # needs its npm Trusted Publisher (OIDC) for this workflow.
+      - name: Publish @highflame/codeoid-protocol
         shell: bash
-        run: bun run test
+        run: scripts/publish-if-new.sh packages/protocol
 
-      # @highflame/codeoid-protocol is a workspace dependency of codeoid; publish it FIRST
-      # (only when its version is new) so codeoid's published dep resolves.
-      # NOTE: requires a separate npm Trusted Publisher configured for
-      # @highflame/codeoid-protocol at npmjs.com (same OIDC setup as codeoid) before the
-      # first release that introduces a new protocol version.
-      - name: Publish @highflame/codeoid-protocol (OIDC) — only if version is new
+      - name: Publish @highflame/codeoid-core
         shell: bash
-        run: |-
-          cd packages/protocol
-          VER="$(node -p "require('./package.json').version")"
-          if npm view "@highflame/codeoid-protocol@$VER" version >/dev/null 2>&1; then
-            echo "@highflame/codeoid-protocol@$VER already published — skipping"
-          else
-            npm publish
-          fi
+        run: scripts/publish-if-new.sh packages/core
 
-      # @highflame/codeoid-core (client transport + store semantics — consumed by the
-      # mobile app from the registry; web uses the in-repo copy). Publishes
-      # after protocol (its peer dep) and needs its own Trusted Publisher +
-      # one-time manual bootstrap publish, same as protocol.
-      - name: Publish @highflame/codeoid-core (OIDC) — only if version is new
+      - name: Publish @highflame/codeoid
         shell: bash
-        run: |-
-          cd packages/core
-          VER="$(node -p "require('./package.json').version")"
-          if npm view "@highflame/codeoid-core@$VER" version >/dev/null 2>&1; then
-            echo "@highflame/codeoid-core@$VER already published — skipping"
-          else
-            npm publish
-          fi
-
-      # No NODE_AUTH_TOKEN: auth comes from the GitHub OIDC id-token via npm's
-      # Trusted Publisher (configured on the package at npmjs.com). Provenance
-      # is generated automatically from the same OIDC identity.
-      - name: Publish codeoid to npm (OIDC Trusted Publishing)
-        shell: bash
-        run: npm publish
+        run: scripts/publish-if-new.sh .
