@@ -59,20 +59,24 @@ conventional-commit prefixes merged since the last release (`feat:` → minor,
      [provenance](https://docs.npmjs.com/generating-provenance-statements).
 
 A version bump that changes only the three `version` fields fails at the tag:
-`check:versions` refuses it, since the internal `^` ranges stay behind (and on
-Bun 1.4, so does the frozen install: that is what kept v0.5.0 off npm). Bump
-with `bun run version:set`, never by hand.
+`check:versions` refuses it, since the internal `^` ranges stay behind. When the
+old range no longer matches the new version (any minor or major bump in 0.x:
+`^0.6.0` doesn't match 0.7.0), the frozen install refuses it too, on any Bun:
+that is what kept v0.5.0 off npm. Bump with `bun run version:set`, never by
+hand.
 
 Two things to know about the order:
 
 - semantic-release creates the GitHub Release (and comments "released" on the
   PRs) before the tag's checks run. If they fail and a re-run doesn't fix it,
   the Release exists but npm doesn't have the version; fix main and release
-  again (the next version), and mark the empty Release as such.
+  again (the next version), and mark the empty Release as such. The fix needs
+  a prefix that cuts a release (`fix:`, `chore:`, …): after a `devops:` commit
+  alone, semantic-release finds nothing to release.
 - A tag pushed by hand publishes to npm through the same gate, but gets no
   GitHub Release: only the Semantic Version workflow creates one.
 
-The release notes from 0.6.1 on are the GitHub Releases' (generated from the
+The release notes after 0.6.0 are the GitHub Releases' (generated from the
 commits); `CHANGELOG.md` stops at 0.6.0.
 
 Install with:

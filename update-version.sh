@@ -83,8 +83,10 @@ fi
 bun run version:set "$VERSION"
 
 # Refresh both lockfiles, which the release commit carries (RELEASE_ASSETS).
-# Bun 1.3 (.bun-version) doesn't record workspace versions in them, so they
-# don't change there; Bun 1.4 does, and a bump without this leaves them behind.
+# Bun 1.3 (.bun-version) doesn't refresh the workspace versions they record,
+# so they don't change there; Bun 1.4 does. Either way they pass the frozen
+# install. A developer on Bun 1.4 may see them change on a plain `bun install`
+# after a release made on 1.3.
 bun install
 (cd web && bun install)
 bun run check:versions "v$VERSION"

@@ -14,7 +14,8 @@
  *   bun run version:set 0.6.1
  *
  * A release runs it through update-version.sh (the Semantic Version workflow),
- * which also refreshes the lockfiles and commits the bump; see RELEASING.md.
+ * which also refreshes the lockfiles; semantic-release then commits the bump.
+ * See RELEASING.md.
  */
 
 const version = process.argv[2]?.replace(/^v/, "");

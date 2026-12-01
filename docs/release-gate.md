@@ -62,8 +62,10 @@ The release workflow must publish what main tested, and fail loudly otherwise.
   string before: `${{ env.GITHUB_REF_NAME }}` is not an expression that exists).
 - **Use `scripts/publish-if-new.sh`** (it tells a 404 from a registry error and
   adds provenance), as RELEASING.md describes.
-- **Create the GitHub Release** from the CHANGELOG section (the gate report
-  attached, once tier 5's report exists).
+- **The GitHub Release** is semantic-release's (RELEASING.md), created when it
+  tags, before the tag's checks run; its notes come from the commits. Having it
+  wait for the gate (a draft the release workflow publishes) is a change to the
+  org's semantic-release template.
 
 ### Tier 1: the artifact users install
 
