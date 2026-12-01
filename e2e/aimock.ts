@@ -8,6 +8,8 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { LLMock } from "@copilotkit/aimock";
+import type { TestInfo } from "@playwright/test";
+import { Codeoid } from "./harness";
 
 /** One backend: how it's pointed at aimock, and how its model would write a file. */
 export interface AimockBackend {
@@ -95,4 +97,31 @@ export function requestWith(mock: LLMock, text: string): string | undefined {
     .map((r) => JSON.stringify(r))
     .filter((b) => b.includes(text))
     .at(-1);
+}
+
+/**
+ * Run `body` against a daemon whose backends talk to a fresh aimock. On a failure the daemon's
+ * log is attached (a test's own `testInfo.status` still reads "passed" while it throws), and
+ * the daemon and aimock are always stopped, whatever failed: startup, the body or teardown.
+ */
+export async function withAimockDaemon(
+  testInfo: TestInfo,
+  opts: (url: string) => Parameters<typeof Codeoid.create>[1],
+  body: (ctx: { mock: LLMock; url: string; codeoid: Codeoid }) => Promise<void>,
+): Promise<void> {
+  const { mock, url } = await startAimock();
+  let codeoid: Codeoid | null = null;
+  try {
+    codeoid = await Codeoid.create([], opts(url));
+    await body({ mock, url, codeoid });
+  } catch (err) {
+    if (codeoid) await testInfo.attach("daemon.log", { body: codeoid.log, contentType: "text/plain" });
+    throw err;
+  } finally {
+    try {
+      await codeoid?.dispose();
+    } finally {
+      await mock.stop();
+    }
+  }
 }

@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { BACKENDS, requestWith, script, startAimock } from "../aimock";
-import { Codeoid, createSessionInUi, expect, messages, openUi, send, test, waitIdle } from "../harness";
+import { BACKENDS, requestWith, script, withAimockDaemon } from "../aimock";
+import { createSessionInUi, expect, messages, openUi, send, test, waitIdle } from "../harness";
 
 // Release gate tier 2 (docs/release-gate.md): each backend's real harness in a
 // real daemon, its model played by aimock. What the user sees, and what reached
@@ -13,10 +13,10 @@ for (const backend of BACKENDS) {
     if (missing && (process.env.CODEOID_E2E_REQUIRE_BACKENDS ?? "").split(",").includes(backend.id)) throw new Error(`${backend.id} is required here, but ${missing}`);
     test.skip(missing !== null, missing ?? "");
     test.setTimeout(180_000);
-    let codeoid: Codeoid | null = null;
-    const { mock, url } = await startAimock();
-    try {
-      codeoid = await Codeoid.create([], { provider: backend.id, env: backend.env(url), home: (home) => backend.home?.(home, url) });
+    await withAimockDaemon(
+      testInfo,
+      (url) => ({ provider: backend.id, env: backend.env(url), home: (home) => backend.home?.(home, url) }),
+      async ({ mock, codeoid }) => {
       // The write fixtures name absolute paths in the workdir, known once the daemon exists.
       const work = codeoid.workdir;
       script(mock, [
@@ -68,12 +68,7 @@ for (const backend of BACKENDS) {
       const paths = mock.getRequests().map((r) => r.path);
       expect(paths.length).toBeGreaterThan(0);
       expect(paths.filter((p) => !backend.wirePath.test(p) && !p.startsWith("/v1/models"))).toEqual([]);
-    } finally {
-      if (codeoid) {
-        if (testInfo.status !== testInfo.expectedStatus) await testInfo.attach("daemon.log", { body: codeoid.log, contentType: "text/plain" });
-        await codeoid.dispose();
-      }
-      await mock.stop();
-    }
+      },
+    );
   });
 }
