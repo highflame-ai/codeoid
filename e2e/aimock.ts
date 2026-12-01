@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { LLMock } from "@copilotkit/aimock";
 import type { TestInfo } from "@playwright/test";
-import { Codeoid } from "./harness";
+import { Codeoid, test as base } from "./harness";
 
 /** One backend: how it's pointed at aimock, and how its model would write a file. */
 export interface AimockBackend {
@@ -100,7 +100,8 @@ export function requestWith(mock: LLMock, text: string): string | undefined {
 }
 
 /** What each test started, stopped in its afterEach (`stopAimockDaemons`). */
-const running = new Map<string, Array<{ codeoid: Codeoid | null; mock: LLMock }>>();
+type Started = { mock: LLMock; codeoid: Codeoid | null; creating: Promise<Codeoid | null> };
+const running = new Map<string, Started[]>();
 
 /**
  * Run `body` against a daemon whose backends talk to a fresh aimock. Stopping them is
@@ -114,9 +115,11 @@ export async function withAimockDaemon(
   body: (ctx: { mock: LLMock; url: string; codeoid: Codeoid }) => Promise<void>,
 ): Promise<void> {
   const { mock, url } = await startAimock();
-  const entry: { codeoid: Codeoid | null; mock: LLMock } = { codeoid: null, mock };
+  // Registered while still starting: a timeout mid-start must not leave the daemon running.
+  const creating = Codeoid.create([], opts(url));
+  const entry: Started = { mock, codeoid: null, creating: creating.catch(() => null) };
   running.set(testInfo.testId, [...(running.get(testInfo.testId) ?? []), entry]);
-  entry.codeoid = await Codeoid.create([], opts(url));
+  entry.codeoid = await creating;
   await body({ mock, url, codeoid: entry.codeoid });
 }
 
@@ -129,7 +132,9 @@ export async function stopAimockDaemons(testInfo: TestInfo): Promise<void> {
   const entries = running.get(testInfo.testId) ?? [];
   running.delete(testInfo.testId);
   const errors: unknown[] = [];
-  for (const { codeoid, mock } of entries) {
+  for (const { mock, creating } of entries) {
+    // A daemon still starting when the test ended is waited for (start() gives up within 30 s), then stopped.
+    const codeoid = await creating;
     if (codeoid && testInfo.status !== testInfo.expectedStatus) {
       await testInfo.attach("daemon.log", { body: codeoid.log, contentType: "text/plain" }).catch((e: unknown) => errors.push(e));
     }
@@ -145,3 +150,18 @@ export function requestCarrying(mock: LLMock, text: string): { model?: string } 
   if (found === undefined) throw new Error(`no request to aimock carried "${text}"`);
   return JSON.parse(found);
 }
+
+/**
+ * The e2e `test`, with what `withAimockDaemon` starts stopped after every test (an automatic
+ * fixture: it runs after a timeout too, and a spec can't forget it).
+ */
+export const test = base.extend<{ aimockCleanup: undefined }>({
+  aimockCleanup: [
+    // biome-ignore lint/correctness/noEmptyPattern: Playwright reads a fixture's dependencies from this destructuring; it has none.
+    async ({}, use, testInfo) => {
+      await use(undefined);
+      await stopAimockDaemons(testInfo);
+    },
+    { auto: true },
+  ],
+});

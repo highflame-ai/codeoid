@@ -1,14 +1,11 @@
-import { BACKENDS, requestCarrying, script, stopAimockDaemons, withAimockDaemon } from "../aimock";
-import { expect, focusSession, messages, openUi, send, test, waitIdle } from "../harness";
+import { BACKENDS, requestCarrying, script, test, withAimockDaemon } from "../aimock";
+import { expect, focusSession, messages, openUi, send, waitIdle } from "../harness";
 
 // Release gate tier 2 (docs/release-gate.md), more journeys: each backend's real
 // CLI in a real daemon, its model played by aimock.
 // A model each backend would never pick on its own: not its default (Claude's is
 // claude-opus-5-5; Codex's is the `model` in its test config.toml, gpt-5.5).
 const MODEL: Record<string, string> = { claude: "claude-sonnet-5", codex: "gpt-5.4" };
-// biome-ignore lint/correctness/noEmptyPattern: Playwright reads a hook's fixtures from this destructuring; it needs none.
-test.afterEach(async ({}, testInfo) => stopAimockDaemons(testInfo));
-
 const required = (id: string) => (process.env.CODEOID_E2E_REQUIRE_BACKENDS ?? "").split(",").includes(id);
 
 for (const backend of BACKENDS) {
@@ -95,7 +92,7 @@ test("a fork from Claude onto Codex hands Codex the conversation so far", async 
       const asked = JSON.stringify(requestCarrying(mock, "what was the codeword"));
       expect(asked).toContain("remember the codeword");
       expect(asked).toContain("the codeword is HELIOTROPE");
-      // Nothing went anywhere but the two backends' own APIs.
+      // Of what reached aimock, nothing went anywhere but the two backends' own APIs.
       const paths = mock.getRequests().map((r) => r.path);
       expect(paths.filter((p) => !/^\/v1\/(messages|responses|models)/.test(p))).toEqual([]);
     },
