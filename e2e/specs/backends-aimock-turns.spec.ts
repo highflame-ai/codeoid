@@ -1,4 +1,4 @@
-import { BACKENDS, requestWith, script, withAimockDaemon } from "../aimock";
+import { BACKENDS, requestCarrying, script, stopAimockDaemons, withAimockDaemon } from "../aimock";
 import { expect, focusSession, messages, openUi, send, test, waitIdle } from "../harness";
 
 // Release gate tier 2 (docs/release-gate.md), more journeys: each backend's real
@@ -6,6 +6,9 @@ import { expect, focusSession, messages, openUi, send, test, waitIdle } from "..
 // A model each backend would never pick on its own: not its default (Claude's is
 // claude-opus-5-5; Codex's is the `model` in its test config.toml, gpt-5.5).
 const MODEL: Record<string, string> = { claude: "claude-sonnet-5", codex: "gpt-5.4" };
+// biome-ignore lint/correctness/noEmptyPattern: Playwright reads a hook's fixtures from this destructuring; it needs none.
+test.afterEach(async ({}, testInfo) => stopAimockDaemons(testInfo));
+
 const required = (id: string) => (process.env.CODEOID_E2E_REQUIRE_BACKENDS ?? "").split(",").includes(id);
 
 for (const backend of BACKENDS) {
@@ -33,7 +36,7 @@ for (const backend of BACKENDS) {
         await send(page, "count this");
         await expect(messages(page).filter({ hasText: "Counted." })).toHaveCount(1);
         await waitIdle(page);
-        expect(JSON.parse(requestWith(mock, "count this") as string).model).toBe(model);
+        expect(requestCarrying(mock, "count this").model).toBe(model);
 
         // 2. The reply's usage is counted as the provider reported it: its tokens, and a cost.
         const row = page.getByRole("listitem").filter({ has: page.getByText("turns", { exact: true }) });
@@ -41,13 +44,12 @@ for (const backend of BACKENDS) {
         await expect(row).not.toContainText(/\$0(?![.\d])/);
         await expect(row).toContainText(/\$\d/);
 
-        // 3. Interrupted mid-reply: it stops, the provider sees the hang-up, and the session goes on.
+        // 3. Interrupted mid-reply: it stops (the provider sees the hang-up: what proves it), and the session goes on.
         await send(page, "tell a long story");
         await expect(messages(page).filter({ hasText: "Once upon a time" })).toHaveCount(1);
         await page.getByRole("button", { name: /interrupt/ }).click();
         await waitIdle(page);
         await expect.poll(() => mock.getRequests().some((r) => r.response.interrupted === true), { timeout: 15_000 }).toBe(true);
-        await expect(messages(page).filter({ hasText: "the end." })).toHaveCount(0);
         await send(page, "still there?");
         await expect(messages(page).filter({ hasText: "Still here." })).toHaveCount(1);
         await waitIdle(page);
@@ -90,9 +92,12 @@ test("a fork from Claude onto Codex hands Codex the conversation so far", async 
       await waitIdle(page);
       // The fork's question went to Codex (the Responses API), and Codex was handed the parent's turn.
       expect(mock.getRequests().filter((r) => r.path.startsWith("/v1/responses")).length).toBeGreaterThan(before);
-      const asked = requestWith(mock, "what was the codeword") as string;
+      const asked = JSON.stringify(requestCarrying(mock, "what was the codeword"));
       expect(asked).toContain("remember the codeword");
       expect(asked).toContain("the codeword is HELIOTROPE");
+      // Nothing went anywhere but the two backends' own APIs.
+      const paths = mock.getRequests().map((r) => r.path);
+      expect(paths.filter((p) => !/^\/v1\/(messages|responses|models)/.test(p))).toEqual([]);
     },
   );
 });

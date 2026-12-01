@@ -99,10 +99,14 @@ export function requestWith(mock: LLMock, text: string): string | undefined {
     .at(-1);
 }
 
+/** What each test started, stopped in its afterEach (`stopAimockDaemons`). */
+const running = new Map<string, Array<{ codeoid: Codeoid | null; mock: LLMock }>>();
+
 /**
- * Run `body` against a daemon whose backends talk to a fresh aimock. On a failure the daemon's
- * log is attached (a test's own `testInfo.status` still reads "passed" while it throws), and
- * the daemon and aimock are always stopped, whatever failed: startup, the body or teardown.
+ * Run `body` against a daemon whose backends talk to a fresh aimock. Stopping them is
+ * `stopAimockDaemons`'s, in the spec's afterEach: Playwright runs that even after a test
+ * timeout, which never interrupts the body, so a try/finally here would leave the daemon
+ * running and attach no log.
  */
 export async function withAimockDaemon(
   testInfo: TestInfo,
@@ -110,18 +114,34 @@ export async function withAimockDaemon(
   body: (ctx: { mock: LLMock; url: string; codeoid: Codeoid }) => Promise<void>,
 ): Promise<void> {
   const { mock, url } = await startAimock();
-  let codeoid: Codeoid | null = null;
-  try {
-    codeoid = await Codeoid.create([], opts(url));
-    await body({ mock, url, codeoid });
-  } catch (err) {
-    if (codeoid) await testInfo.attach("daemon.log", { body: codeoid.log, contentType: "text/plain" });
-    throw err;
-  } finally {
-    try {
-      await codeoid?.dispose();
-    } finally {
-      await mock.stop();
+  const entry: { codeoid: Codeoid | null; mock: LLMock } = { codeoid: null, mock };
+  running.set(testInfo.testId, [...(running.get(testInfo.testId) ?? []), entry]);
+  entry.codeoid = await Codeoid.create([], opts(url));
+  await body({ mock, url, codeoid: entry.codeoid });
+}
+
+/**
+ * For the spec's afterEach: attach each daemon's log when the test didn't pass (its final
+ * status is known here), then stop every daemon and aimock it started, whatever failed. A
+ * cleanup error never hides the test's own: it is reported after it.
+ */
+export async function stopAimockDaemons(testInfo: TestInfo): Promise<void> {
+  const entries = running.get(testInfo.testId) ?? [];
+  running.delete(testInfo.testId);
+  const errors: unknown[] = [];
+  for (const { codeoid, mock } of entries) {
+    if (codeoid && testInfo.status !== testInfo.expectedStatus) {
+      await testInfo.attach("daemon.log", { body: codeoid.log, contentType: "text/plain" }).catch((e: unknown) => errors.push(e));
     }
+    await codeoid?.dispose().catch((e: unknown) => errors.push(e));
+    await mock.stop().catch((e: unknown) => errors.push(e));
   }
+  if (errors.length > 0) throw new AggregateError(errors, "stopping the test's daemon or aimock failed");
+}
+
+/** The newest request that carries `text`, parsed; fails naming the text when none did. */
+export function requestCarrying(mock: LLMock, text: string): { model?: string } & Record<string, unknown> {
+  const found = requestWith(mock, text);
+  if (found === undefined) throw new Error(`no request to aimock carried "${text}"`);
+  return JSON.parse(found);
 }

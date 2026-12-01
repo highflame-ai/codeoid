@@ -1,7 +1,10 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { BACKENDS, requestWith, script, withAimockDaemon } from "../aimock";
+import { BACKENDS, requestWith, script, stopAimockDaemons, withAimockDaemon } from "../aimock";
 import { createSessionInUi, expect, messages, openUi, send, test, waitIdle } from "../harness";
+
+// biome-ignore lint/correctness/noEmptyPattern: Playwright reads a hook's fixtures from this destructuring; it needs none.
+test.afterEach(async ({}, testInfo) => stopAimockDaemons(testInfo));
 
 // Release gate tier 2 (docs/release-gate.md): each backend's real harness in a
 // real daemon, its model played by aimock. What the user sees, and what reached
