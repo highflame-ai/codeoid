@@ -18,7 +18,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { type Command, program } from "commander";
 // Single source of truth for the CLI version — bun inlines this JSON at build,
@@ -163,8 +163,12 @@ program
     // Backends' private homes a killed daemon left in the transcripts dir hold
     // copies of their logins: removed now that the dir is this daemon's (root.ts).
     if (config.transcriptDir) {
+      // Codex refuses to keep its sandbox helper under a temp dir: its private home must not be under /tmp.
+      const t = resolve(config.transcriptDir);
+      if (t === "/tmp" || t.startsWith("/tmp/") || t.startsWith(`${resolve(tmpdir())}/`))
+        console.warn(`[codeoid] the transcripts dir ${t} is under a temp dir: Codex sessions in the bubblewrap sandbox can't run commands there (codex won't keep its sandbox helper under a temp dir). Point transcriptDir elsewhere.`);
       try {
-        const swept = sweepPrivateHomes(config.transcriptDir);
+        const swept = sweepPrivateHomes(config.transcriptDir, { exclusive: true });
         if (swept) console.log(`[codeoid] removed ${swept} private home dir(s) a previous daemon left behind`);
       } catch (err) {
         console.warn(`[codeoid] couldn't sweep old private homes: ${(err as Error).message}`);

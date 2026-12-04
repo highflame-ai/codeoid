@@ -100,7 +100,7 @@ describe.skipIf(!ready)("Claude Code's sandbox with codeoid's policy, for real",
       const base = realpathSync(mkdtempSync(join(scratchParent(), "cs-")));
       try {
         // <base>/<pad>/sbx/cli is the CLI's temp dir (the probe's policy layout); size <pad> so its
-        // longest socket path is exactly the limit, or one byte past it.
+        // longest socket path is exactly the limit, or two bytes past it.
         const fixed = Buffer.byteLength(join(base, "p", "sbx", "cli")) - 1;
         const pad = UNIX_SOCKET_PATH_MAX + over - CLAUDE_SOCKET_SUFFIX_MAX - fixed;
         expect(pad).toBeGreaterThan(0);

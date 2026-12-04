@@ -88,17 +88,22 @@ export const PRIVATE_HOMES_DIR = "sandbox-homes";
 const homesRoots = new Map<string, string>();
 
 /**
- * Remove the private-homes roots in `<transcriptDir>/sandbox-homes` that no
- * live process owns: those of a daemon that was killed (its exit hook never
- * ran), whose copies of backend logins would otherwise stay on disk. A root is
- * kept when its `<pid>` is alive, unless that pid is this process and the root
- * isn't one it made (a killed daemon that had the same pid: pid 1 in a
- * container, a fixed start order). The daemon calls this at start, once it
- * holds the transcripts dir's lock; privateHomesRoot calls it before making one.
- * Returns how many it removed.
+ * Remove the private-homes roots in `<transcriptDir>/sandbox-homes` left by a
+ * daemon that was killed (its exit hook never ran), whose copies of backend
+ * logins would otherwise stay on disk. Returns how many it removed.
+ *
+ * `exclusive`: the caller holds the transcripts dir's data lock (the daemon,
+ * at start: data-lock.ts). Only a daemon makes these roots, and no other daemon
+ * can hold that dir, so every root this process didn't make is a dead daemon's,
+ * whatever its pid now names (reused after a reboot, or pid 1 of a container
+ * seen from the host): all of them go.
+ *
+ * Without it (privateHomesRoot's own sweep: an embedder or a test may not hold
+ * the lock) only a root whose `<pid>` no longer runs goes, or one with this
+ * process's pid that it didn't make (a killed daemon that had the same pid).
  */
-// paths: the daemon's own transcripts dir (locked to it, hidden from every sandbox): removes only `<pid>-*` entries no live process owns
-export function sweepPrivateHomes(transcriptDir: string): number {
+// paths: the daemon's own transcripts dir (locked to it, hidden from every sandbox): removes only `<pid>-*` entries this process didn't make and, unless exclusive, whose process is gone
+export function sweepPrivateHomes(transcriptDir: string, opts: { exclusive?: boolean } = {}): number {
   const parent = join(resolve(transcriptDir), PRIVATE_HOMES_DIR);
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const mine = new Set(homesRoots.values());
@@ -107,7 +112,8 @@ export function sweepPrivateHomes(transcriptDir: string): number {
     const pid = Number(/^(\d+)-/.exec(name)?.[1]);
     if (!pid) continue;
     const path = join(parent, name);
-    if (pid === process.pid ? mine.has(path) : pidAlive(pid)) continue;
+    if (mine.has(path)) continue;
+    if (!opts.exclusive && pid !== process.pid && pidAlive(pid)) continue;
     try {
       rmSync(path, { recursive: true, force: true });
       removed++;

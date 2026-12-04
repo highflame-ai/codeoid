@@ -23,9 +23,16 @@ import { confinementFor } from "../daemon/sandbox/confinement.js";
 import { LocalSandboxHandle } from "../daemon/sandbox/local-handle.js";
 import { SandboxRegistry } from "../daemon/sandbox/registry.js";
 import { effectiveSetting, openCheckSandbox, resolveSandbox, SandboxRequiredError, type SandboxRuntime, SessionSandbox, sandboxRefusalOf, widens } from "../daemon/sandbox/session-sandbox.js";
-import { sandboxConfigOf } from "../daemon/sandbox/policy.js";
+import { hiddenPathsFor, sandboxConfigOf } from "../daemon/sandbox/policy.js";
 import { PRIVATE_HOMES_DIR, privateHomesRoot, sandboxRoot, sweepPrivateHomes } from "../daemon/sandbox/root.js";
 import type { NetworkMode, SandboxProbe, SandboxProvider, SandboxSpec } from "../daemon/sandbox/types.js";
+
+/** Scratch outside the host's /tmp for private-homes tests (CODEOID_TEST_SANDBOX_DIR, else ~/.cache), made if missing. */
+function homesScratch(): string {
+  const dir = process.env.CODEOID_TEST_SANDBOX_DIR ?? join(homedir(), ".cache");
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
 import { Session, type SessionCreateOptions } from "../daemon/session.js";
 import { loadShellParser } from "../daemon/shell/parse.js";
 import { Store } from "../daemon/store.js";
@@ -928,8 +935,11 @@ describe("round 1 of the #448 audit", () => {
     const sbx = new SessionSandbox({ sessionId: randomUUID(), workdir, registry: registry() });
     await sbx.refresh("pi");
     const t = (sbx.runtime as SandboxRuntime).claudeTemp();
-    for (const dir of [t.cli, t.root]) {
-      expect(Buffer.byteLength(dir) + CLAUDE_SOCKET_SUFFIX_MAX).toBeLessThanOrEqual(UNIX_SOCKET_PATH_MAX);
+    // Linux only: the sockets are the CLI's bubblewrap bridge (macOS's /var/folders/…/T/ is far longer, and needs none).
+    if (process.platform === "linux") {
+      for (const dir of [t.cli, t.root]) {
+        expect(Buffer.byteLength(dir) + CLAUDE_SOCKET_SUFFIX_MAX).toBeLessThanOrEqual(UNIX_SOCKET_PATH_MAX);
+      }
     }
     expect(claudeTempSocketProblem(t)).toBeNull();
     await sbx.close();
@@ -952,7 +962,7 @@ describe("round 1 of the #448 audit", () => {
   });
 
   test("private homes live under the transcripts dir, out of the host's temp dir (codex won't keep its sandbox helpers under /tmp), private, and gone with the session", async () => {
-    const transcripts = mkdtempSync(join(homedir(), ".cache", "codeoid-homes-test-"));
+    const transcripts = mkdtempSync(join(homesScratch(), "codeoid-homes-test-"));
     try {
       const config = { transcriptDir: transcripts, sandbox: { provider: "auto", network: "on", allowedHosts: [], hiddenPaths: [], homeReadable: [], docker: { image: "x" } } } as never;
       const sbx = new SessionSandbox({ sessionId: randomUUID(), workdir, registry: registry(), config });
@@ -973,7 +983,7 @@ describe("round 1 of the #448 audit", () => {
   });
 
   test("a killed daemon's private homes are swept when the next one makes its root; a live one's are left alone", () => {
-    const transcripts = mkdtempSync(join(homedir(), ".cache", "codeoid-homes-sweep-"));
+    const transcripts = mkdtempSync(join(homesScratch(), "codeoid-homes-sweep-"));
     try {
       const parent = join(transcripts, PRIVATE_HOMES_DIR);
       // A pid no process has (past Linux's pid_max ceiling), and one that is alive (this test's parent).
@@ -992,7 +1002,7 @@ describe("round 1 of the #448 audit", () => {
   });
 
   test("a killed daemon that had this daemon's pid (pid 1 in a container) is swept too; the root this daemon made survives a later sweep", () => {
-    const transcripts = mkdtempSync(join(homedir(), ".cache", "codeoid-homes-samepid-"));
+    const transcripts = mkdtempSync(join(homesScratch(), "codeoid-homes-samepid-"));
     try {
       const parent = join(transcripts, PRIVATE_HOMES_DIR);
       const stale = join(parent, `${process.pid}-stale1`);
@@ -1006,6 +1016,28 @@ describe("round 1 of the #448 audit", () => {
     } finally {
       rmSync(transcripts, { recursive: true, force: true });
     }
+  });
+
+  test("the daemon's start-up sweep (holding the transcripts dir's lock) removes every root it didn't make, even one whose pid now names a live process (reused after a reboot, pid 1 seen from a container)", () => {
+    const transcripts = mkdtempSync(join(homesScratch(), "codeoid-homes-excl-"));
+    try {
+      const parent = join(transcripts, PRIVATE_HOMES_DIR);
+      const reused = join(parent, `${process.ppid}-oldboot`);
+      mkdirSync(join(reused, "home-x", "codex"), { recursive: true });
+      expect(sweepPrivateHomes(transcripts)).toBe(0); // without the lock: a live pid's root is left alone
+      expect(existsSync(reused)).toBe(true);
+      const root = privateHomesRoot(transcripts);
+      expect(sweepPrivateHomes(transcripts, { exclusive: true })).toBe(1);
+      expect(existsSync(reused)).toBe(false);
+      expect(existsSync(root)).toBe(true); // never its own
+    } finally {
+      rmSync(transcripts, { recursive: true, force: true });
+    }
+  });
+
+  test("private homes are hidden from every sandbox even when the data dirs can't be named (a config with a transcripts dir and no database path)", () => {
+    const hidden = hiddenPathsFor({ transcriptDir: "/srv/codeoid/transcripts" } as never, { home: "/home/u", env: {}, configDir: "/home/u/.codeoid" });
+    expect(hidden).toContain(join("/srv/codeoid/transcripts", PRIVATE_HOMES_DIR));
   });
 
   test("the sandbox isn't changed while the session is busy (a turn waiting on an approval, background work), so what runs always matches what it says", async () => {

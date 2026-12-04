@@ -281,7 +281,8 @@ What each leaves open:
   dir is on disk, unlike `/tmp`, a killed daemon's is swept when the next one starts): out of the host's
   `/tmp`, because a backend whose own sandbox nests in codeoid's mounts `/tmp`
   afresh, and codex refuses to keep its sandbox helper (`codex-linux-sandbox`)
-  under a temp dir at all; its login a private copy
+  under a temp dir at all (so a `transcriptDir` under `/tmp` brings that
+  failure back: the daemon warns at start); its login a private copy
   (the credential file it refreshes; its other login files, an `.env` or an
   account list, linked read-only), its conversations (`sessions/`, `projects/`, the Gemini CLI's
   `tmp/` and `history/`, Qwen's `tmp/`) the **session's own**, kept in
