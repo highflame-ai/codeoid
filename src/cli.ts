@@ -18,7 +18,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { type Command, program } from "commander";
 // Single source of truth for the CLI version — bun inlines this JSON at build,
@@ -28,7 +28,7 @@ import pkg from "../package.json" with { type: "json" };
 import { acquireDaemonLocks, type DaemonLocks, DataDirLockError, daemonOwnedDirs } from "./daemon/data-lock.js";
 import { sandboxConfigOf } from "./daemon/sandbox/policy.js";
 import { createDefaultSandboxRegistry } from "./daemon/sandbox/registry.js";
-import { sandboxRoot } from "./daemon/sandbox/root.js";
+import { sandboxRoot, sweepPrivateHomes } from "./daemon/sandbox/root.js";
 import { DaemonServer } from "./daemon/server.js";
 import { DefaultProviderError } from "./daemon/providers/registry.js";
 import { clearStaleOpencodeCredentials } from "./daemon/providers/opencode/credentials.js";
@@ -160,6 +160,20 @@ program
     // daemon's private temp root first: every sandbox hides it, so what the
     // daemon makes there later (a sign-in's home) is hidden from each.
     sandboxRoot();
+    // Backends' private homes a killed daemon left in the transcripts dir hold
+    // copies of their logins: removed now that the dir is this daemon's (root.ts).
+    if (config.transcriptDir) {
+      // Codex refuses to keep its sandbox helper under a temp dir: its private home must not be under /tmp.
+      const t = resolve(config.transcriptDir);
+      if (t === "/tmp" || t.startsWith("/tmp/") || t.startsWith(`${resolve(tmpdir())}/`))
+        console.warn(`[codeoid] the transcripts dir ${t} is under a temp dir: Codex sessions in the bubblewrap sandbox can't run commands there (codex won't keep its sandbox helper under a temp dir). Point transcriptDir elsewhere.`);
+      try {
+        const swept = sweepPrivateHomes(config.transcriptDir, { exclusive: true });
+        if (swept) console.log(`[codeoid] removed ${swept} private home dir(s) a previous daemon left behind`);
+      } catch (err) {
+        console.warn(`[codeoid] couldn't sweep old private homes: ${(err as Error).message}`);
+      }
+    }
     const sandboxConfig = sandboxConfigOf(config);
     const sandboxRegistry = createDefaultSandboxRegistry(sandboxConfig);
     void sandboxRegistry.resolve(sandboxConfig.provider).then((r) => {

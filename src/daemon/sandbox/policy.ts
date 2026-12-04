@@ -33,7 +33,7 @@ import type { HeldPath } from "../held-writes.js";
 import { cliCredentialFiles, registeredSecretLocations } from "../secret-paths.js";
 import { DEFAULT_HOME_READABLE } from "./home-readable.js";
 import { validAllowedHost } from "./hosts.js";
-import { sandboxRoot } from "./root.js";
+import { PRIVATE_HOMES_DIR, sandboxRoot } from "./root.js";
 import { makeAt, makeInPinned, type PathPin, dirIdentity, pinDir, pinOf, pinProblem, pinRefusal, replaceInPinned, SandboxPinError } from "./pinned.js";
 import { controlDirProblem, nestedControl, type NestedControl, projectRootSecrets, type RootScan, rootScanKey, stillRealDir } from "./project-roots.js";
 import { isOwnWorktree, worktreeAdminsOf, worktreeFoldersOf } from "./worktrees.js";
@@ -377,6 +377,9 @@ export function hiddenPathsFor(config: CodeoidConfig | undefined, inputs: Hidden
     } catch {
       /* a config without the data dirs (tests): the config dir still is */
     }
+    // Backends' private homes (root.ts privateHomesRoot) hold copies of their logins:
+    // hidden on their own, so they stay hidden even when the data dirs above can't be named.
+    if (config.transcriptDir) out.push(join(config.transcriptDir, PRIVATE_HOMES_DIR));
   }
   for (const f of cliCredentialFiles()) out.push(f);
   const registered = registeredSecretLocations();
