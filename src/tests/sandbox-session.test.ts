@@ -24,7 +24,7 @@ import { LocalSandboxHandle } from "../daemon/sandbox/local-handle.js";
 import { SandboxRegistry } from "../daemon/sandbox/registry.js";
 import { effectiveSetting, openCheckSandbox, resolveSandbox, SandboxRequiredError, type SandboxRuntime, SessionSandbox, sandboxRefusalOf, widens } from "../daemon/sandbox/session-sandbox.js";
 import { sandboxConfigOf } from "../daemon/sandbox/policy.js";
-import { PRIVATE_HOMES_DIR, privateHomesRoot, sandboxRoot } from "../daemon/sandbox/root.js";
+import { PRIVATE_HOMES_DIR, privateHomesRoot, sandboxRoot, sweepPrivateHomes } from "../daemon/sandbox/root.js";
 import type { NetworkMode, SandboxProbe, SandboxProvider, SandboxSpec } from "../daemon/sandbox/types.js";
 import { Session, type SessionCreateOptions } from "../daemon/session.js";
 import { loadShellParser } from "../daemon/shell/parse.js";
@@ -935,14 +935,20 @@ describe("round 1 of the #448 audit", () => {
     await sbx.close();
   });
 
-  test("a temp dir too long for the sockets is named with its cause, not left to fail every command", () => {
+  test("a temp dir too long for the sockets is named with its cause, not left to fail every command (Linux)", () => {
     const long = `/${"x".repeat(UNIX_SOCKET_PATH_MAX)}`;
-    expect(claudeTempSocketProblem({ cli: long, root: "/tmp/c" })).toContain("shorter TMPDIR");
-    expect(claudeTempSocketProblem({ cli: "/tmp/c/cli", root: long })).toContain(`${UNIX_SOCKET_PATH_MAX}-byte limit`);
+    expect(claudeTempSocketProblem({ cli: long, root: "/tmp/c" }, "linux")).toContain("shorter TMPDIR");
+    expect(claudeTempSocketProblem({ cli: "/tmp/c/cli", root: long }, "linux")).toContain(`${UNIX_SOCKET_PATH_MAX}-byte limit`);
     // At the limit exactly is fine; one byte past is not.
     const fits = `/${"a".repeat(UNIX_SOCKET_PATH_MAX - CLAUDE_SOCKET_SUFFIX_MAX - 1)}`;
-    expect(claudeTempSocketProblem({ cli: fits, root: fits })).toBeNull();
-    expect(claudeTempSocketProblem({ cli: `${fits}a`, root: fits })).not.toBeNull();
+    expect(claudeTempSocketProblem({ cli: fits, root: fits }, "linux")).toBeNull();
+    expect(claudeTempSocketProblem({ cli: `${fits}a`, root: fits }, "linux")).not.toBeNull();
+  });
+
+  test("macOS isn't checked: Claude's Seatbelt sandbox binds no sockets there, and a native session under the default /var/folders/…/T/ temp dir must keep starting", () => {
+    const macTemp = "/var/folders/k7/3x9z1q2n5v8b6m4c0d7f2g1h0000gn/T/codeoid-sandbox-Ab12Cd/c-4e2438ad-Fswjlf";
+    expect(claudeTempSocketProblem({ cli: `${macTemp}/cli`, root: `${macTemp}/cmd` }, "linux")).not.toBeNull();
+    expect(claudeTempSocketProblem({ cli: `${macTemp}/cli`, root: `${macTemp}/cmd` }, "darwin")).toBeNull();
   });
 
   test("private homes live under the transcripts dir, out of the host's temp dir (codex won't keep its sandbox helpers under /tmp), private, and gone with the session", async () => {
@@ -980,6 +986,23 @@ describe("round 1 of the #448 audit", () => {
       expect(existsSync(live)).toBe(true);
       expect(existsSync(root)).toBe(true);
       expect(privateHomesRoot(transcripts)).toBe(root); // one root per daemon
+    } finally {
+      rmSync(transcripts, { recursive: true, force: true });
+    }
+  });
+
+  test("a killed daemon that had this daemon's pid (pid 1 in a container) is swept too; the root this daemon made survives a later sweep", () => {
+    const transcripts = mkdtempSync(join(homedir(), ".cache", "codeoid-homes-samepid-"));
+    try {
+      const parent = join(transcripts, PRIVATE_HOMES_DIR);
+      const stale = join(parent, `${process.pid}-stale1`);
+      mkdirSync(join(stale, "home-x", "codex"), { recursive: true });
+      writeFileSync(join(stale, "home-x", "codex", "auth.json"), "{}");
+      expect(sweepPrivateHomes(transcripts)).toBe(1);
+      expect(existsSync(stale)).toBe(false);
+      const root = privateHomesRoot(transcripts);
+      expect(sweepPrivateHomes(transcripts)).toBe(0); // the daemon's own root, made by this process, stays
+      expect(existsSync(root)).toBe(true);
     } finally {
       rmSync(transcripts, { recursive: true, force: true });
     }

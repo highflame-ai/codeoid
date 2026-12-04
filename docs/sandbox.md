@@ -277,7 +277,8 @@ What each leaves open:
   at by the variable it reads (`PI_CODING_AGENT_DIR`, `GEMINI_CLI_HOME`,
   `QWEN_HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`), under
   `<transcriptDir>/sandbox-homes/<daemon pid>-XXXXXX/` (0700, removed when the
-  daemon exits; a killed daemon's is swept by the next one): out of the host's
+  daemon exits; it holds copies of the backend's login, and since the transcripts
+  dir is on disk, unlike `/tmp`, a killed daemon's is swept when the next one starts): out of the host's
   `/tmp`, because a backend whose own sandbox nests in codeoid's mounts `/tmp`
   afresh, and codex refuses to keep its sandbox helper (`codex-linux-sandbox`)
   under a temp dir at all; its login a private copy

@@ -87,6 +87,37 @@ export const PRIVATE_HOMES_DIR = "sandbox-homes";
 
 const homesRoots = new Map<string, string>();
 
+/**
+ * Remove the private-homes roots in `<transcriptDir>/sandbox-homes` that no
+ * live process owns: those of a daemon that was killed (its exit hook never
+ * ran), whose copies of backend logins would otherwise stay on disk. A root is
+ * kept when its `<pid>` is alive, unless that pid is this process and the root
+ * isn't one it made (a killed daemon that had the same pid: pid 1 in a
+ * container, a fixed start order). The daemon calls this at start, once it
+ * holds the transcripts dir's lock; privateHomesRoot calls it before making one.
+ * Returns how many it removed.
+ */
+// paths: the daemon's own transcripts dir (locked to it, hidden from every sandbox): removes only `<pid>-*` entries no live process owns
+export function sweepPrivateHomes(transcriptDir: string): number {
+  const parent = join(resolve(transcriptDir), PRIVATE_HOMES_DIR);
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const mine = new Set(homesRoots.values());
+  let removed = 0;
+  for (const name of readdirSync(parent)) {
+    const pid = Number(/^(\d+)-/.exec(name)?.[1]);
+    if (!pid) continue;
+    const path = join(parent, name);
+    if (pid === process.pid ? mine.has(path) : pidAlive(pid)) continue;
+    try {
+      rmSync(path, { recursive: true, force: true });
+      removed++;
+    } catch {
+      /* best effort: the next sweep tries again */
+    }
+  }
+  return removed;
+}
+
 function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -111,8 +142,8 @@ function pidAlive(pid: number): boolean {
  * a backend's sandbox at its own path, as the session's state dirs are.
  *
  * Made 0700 on first use and removed when the daemon exits. A killed daemon's
- * root, which the OS no longer cleans as it did under /tmp, is swept the next
- * time a daemon makes its own: any `<pid>-*` whose process is gone.
+ * root, which the OS no longer cleans as it did under /tmp, is swept
+ * ({@link sweepPrivateHomes}) when a daemon starts and again when it makes its own.
  */
 // paths: the daemon's own transcripts dir (locked to it, hidden from every sandbox): its private homes root, 0700
 export function privateHomesRoot(transcriptDir: string): string {
@@ -126,16 +157,7 @@ export function privateHomesRoot(transcriptDir: string): string {
       /* removed under us: made again below */
     }
   }
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
-  for (const name of readdirSync(parent)) {
-    const pid = Number(/^(\d+)-/.exec(name)?.[1]);
-    if (!pid || pid === process.pid || pidAlive(pid)) continue;
-    try {
-      rmSync(join(parent, name), { recursive: true, force: true });
-    } catch {
-      /* best effort: the next sweep tries again */
-    }
-  }
+  sweepPrivateHomes(transcriptDir);
   const made = mkdtempSync(join(parent, `${process.pid}-`));
   homesRoots.set(parent, made);
   process.once("exit", () => {

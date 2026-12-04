@@ -61,11 +61,11 @@ export interface ClaudeTempDirs {
 }
 
 /**
- * The longest path a unix socket's `bind` takes: Linux's `sun_path` is 108
+ * The longest path a unix socket's `bind` takes on Linux: `sun_path` is 108
  * bytes and a path may fill it without a terminating NUL (measured against the
- * CLI's `socat`: sandbox-claude-real.test.ts); macOS's is 104 with the NUL.
+ * CLI's `socat`: sandbox-claude-real.test.ts).
  */
-export const UNIX_SOCKET_PATH_MAX = process.platform === "darwin" ? 103 : 108;
+export const UNIX_SOCKET_PATH_MAX = 108;
 
 /**
  * The longest socket path Claude Code's Linux sandbox makes in its temp dir,
@@ -82,8 +82,14 @@ export const CLAUDE_SOCKET_SUFFIX_MAX = "/claude-socks-0123456789abcdef.sock".le
  * Why the CLI's sockets wouldn't fit under these temp dirs, or null when they
  * do. Checked where the dirs are made, so a long daemon temp dir is refused
  * with its cause rather than every command failing later without one.
+ *
+ * Linux only: the socket bridge is the CLI's bubblewrap path. On macOS its
+ * sandbox is Seatbelt, which binds no sockets there, and the default temp dir
+ * (`/var/folders/…/T/`) is long enough that applying the check would refuse
+ * every native session that works today.
  */
-export function claudeTempSocketProblem(t: Pick<ClaudeTempDirs, "cli" | "root">): string | null {
+export function claudeTempSocketProblem(t: Pick<ClaudeTempDirs, "cli" | "root">, platform: NodeJS.Platform = process.platform): string | null {
+  if (platform !== "linux") return null;
   for (const dir of [t.cli, t.root]) {
     const longest = Buffer.byteLength(dir) + CLAUDE_SOCKET_SUFFIX_MAX;
     if (longest > UNIX_SOCKET_PATH_MAX)
