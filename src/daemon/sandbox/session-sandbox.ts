@@ -47,7 +47,7 @@ import { inPinnedDirSync, type PinnedDir, pinDir, realPathOnce, removeEmptyDir, 
 import { existingFolderName, mainCheckoutOf, sessionFolderName, worktreeFoldersOf, worktreeLocationDirs, worktreeRootNotes } from "./worktrees.js";
 import type { SandboxRegistry } from "./registry.js";
 import { cliWorktrees, gitProgramLocations, gitShimSpec, writeGitShim } from "./git-shim.js";
-import { launcherRoot, sandboxRoot } from "./root.js";
+import { launcherRoot, privateHomesRoot, sandboxRoot } from "./root.js";
 import {
   type NetworkMode,
   type NetworkPolicy,
@@ -1006,11 +1006,25 @@ export class SessionSandbox {
     return this.#sessionId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32) || "session";
   }
 
-  // paths: the daemon's private dir (sandboxRoot: 0700, its own, which no sandbox sees)
+  /**
+   * The session's dir of private homes. Under the transcripts dir when there is
+   * one (privateHomesRoot: out of the host's /tmp, which a backend's own nested
+   * sandbox mounts afresh), else (an embedder, tests) in the sandbox root.
+   */
+  // paths: the daemon's private dirs (privateHomesRoot / sandboxRoot: 0700, its own, which no sandbox sees)
+  #ensureHomesDir(): string {
+    if (!this.#homesDir) {
+      const transcripts = this.#config?.transcriptDir;
+      const parent = transcripts ? privateHomesRoot(transcripts) : sandboxRoot();
+      this.#homesDir = mkdtempSync(join(parent, `home-${this.#sessionSlug()}-`));
+    }
+    return this.#homesDir;
+  }
+
+  // paths: the daemon's private dirs (privateHomesRoot / sandboxRoot: 0700, its own, which no sandbox sees)
   #privateHome(key: string): string {
     if (this.#closed) throw new Error(`session ${this.#sessionId} is gone`);
-    if (!this.#homesDir) this.#homesDir = mkdtempSync(join(sandboxRoot(), `home-${this.#sessionSlug()}-`));
-    const dir = join(this.#homesDir, key.replace(/[^A-Za-z0-9_-]/g, "") || "backend");
+    const dir = join(this.#ensureHomesDir(), key.replace(/[^A-Za-z0-9_-]/g, "") || "backend");
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { mode: 0o700 });
     return dir;
@@ -1022,8 +1036,7 @@ export class SessionSandbox {
     const dir = this.#config?.transcriptDir;
     const safe = this.#sessionId.replace(/[^A-Za-z0-9_-]/g, "") || "session";
     if (dir) return join(resolve(dir), "sandbox-state", safe);
-    if (!this.#homesDir) this.#homesDir = mkdtempSync(join(sandboxRoot(), `home-${this.#sessionSlug()}-`));
-    return join(this.#homesDir, ".state");
+    return join(this.#ensureHomesDir(), ".state");
   }
 
   // paths: the session's state dir: the daemon's own, in its transcripts dir (which every sandbox hides); a backend writes inside it, never replaces it (each dir it is given is a mount point there)

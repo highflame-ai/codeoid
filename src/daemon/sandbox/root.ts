@@ -13,7 +13,7 @@
 
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 let root: string | null = null;
 
@@ -80,4 +80,70 @@ export function sandboxRootsIn(tmp: string = tmpdir()): string[] {
 /** Where every launcher lives: `<this>…/launch-<n>` (opencode's shell shim checks the prefix). */
 export function launcherRoot(): string {
   return join(sandboxRoot(), "launch-");
+}
+
+/** The parent of every daemon's private-homes root, under a transcripts dir. */
+export const PRIVATE_HOMES_DIR = "sandbox-homes";
+
+const homesRoots = new Map<string, string>();
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM: alive, someone else's.
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * This daemon's root for backends' private homes (backend-home.ts), kept out
+ * of the host's temp dir: `<transcriptDir>/sandbox-homes/<pid>-XXXXXX`.
+ *
+ * A backend whose own sandbox runs inside codeoid's (Codex on bubblewrap)
+ * finds its home's helpers through paths in that home, and its sandbox gives
+ * `/tmp` a fresh mount: a home under the host's `/tmp` (the sandbox root)
+ * isn't there inside it, so codex can't exec `codex-linux-sandbox` (its arg0
+ * helper in `$CODEX_HOME/tmp/arg0-linux`) and every command fails. The
+ * transcripts dir is the daemon's own, locked to it (data-lock.ts) and hidden
+ * from every sandbox (policy.ts `daemonOwnedDirs`); a home in it is bound into
+ * a backend's sandbox at its own path, as the session's state dirs are.
+ *
+ * Made 0700 on first use and removed when the daemon exits. A killed daemon's
+ * root, which the OS no longer cleans as it did under /tmp, is swept the next
+ * time a daemon makes its own: any `<pid>-*` whose process is gone.
+ */
+// paths: the daemon's own transcripts dir (locked to it, hidden from every sandbox): its private homes root, 0700
+export function privateHomesRoot(transcriptDir: string): string {
+  const parent = join(resolve(transcriptDir), PRIVATE_HOMES_DIR);
+  const known = homesRoots.get(parent);
+  if (known) {
+    try {
+      const st = lstatSync(known);
+      if (st.isDirectory() && !st.isSymbolicLink()) return known;
+    } catch {
+      /* removed under us: made again below */
+    }
+  }
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  for (const name of readdirSync(parent)) {
+    const pid = Number(/^(\d+)-/.exec(name)?.[1]);
+    if (!pid || pid === process.pid || pidAlive(pid)) continue;
+    try {
+      rmSync(join(parent, name), { recursive: true, force: true });
+    } catch {
+      /* best effort: the next sweep tries again */
+    }
+  }
+  const made = mkdtempSync(join(parent, `${process.pid}-`));
+  homesRoots.set(parent, made);
+  process.once("exit", () => {
+    try {
+      rmSync(made, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  });
+  return made;
 }
