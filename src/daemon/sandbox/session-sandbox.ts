@@ -18,7 +18,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { SessionSandboxInfo, SessionSandboxSetting } from "../../protocol/types.js";
 import { type CodeoidConfig, getConfigDir } from "../../config.js";
-import type { ClaudeTempDirs } from "./claude-native.js";
+import { type ClaudeTempDirs, claudeTempSocketProblem } from "./claude-native.js";
 import { type ConfinementPlan, confinementFor, runsNoCommands } from "./confinement.js";
 import { GIT_BIN } from "../git-env.js";
 import { CWD_FROM_CALLER } from "./docker.js";
@@ -1044,9 +1044,18 @@ export class SessionSandbox {
   #ensureClaudeTemp(): ClaudeTempDirs {
     if (this.#closed) throw new Error(`session ${this.#sessionId} is gone`);
     if (!this.#claudeTemp) {
-      const base = mkdtempSync(join(sandboxRoot(), `claude-${this.#sessionSlug()}-`));
+      // Kept short on purpose: the CLI's sandbox binds unix sockets in these dirs,
+      // and a socket path past ~107 bytes can't be bound (claudeTempSocketProblem).
+      // The session id's first 8 characters still tell sessions apart for a reader;
+      // mkdtemp's suffix is what makes each dir unique.
+      const base = mkdtempSync(join(sandboxRoot(), `c-${this.#sessionSlug().slice(0, 8)}-`));
       const uid = typeof process.getuid === "function" ? process.getuid() : "user";
       const t: ClaudeTempDirs = { cli: join(base, "cli"), root: join(base, "cmd"), commands: join(base, "cmd", `claude-${uid}`) };
+      const problem = claudeTempSocketProblem(t);
+      if (problem) {
+        rmSync(base, { recursive: true, force: true });
+        throw new Error(problem);
+      }
       mkdirSync(t.cli, { mode: 0o700 });
       mkdirSync(t.commands, { recursive: true, mode: 0o700 });
       this.#claudeTemp = t;

@@ -18,6 +18,7 @@ import { MockSessionProvider } from "../daemon/providers/mock/session-provider.j
 import { claudeHostFiles } from "../daemon/providers/claude/host-files.js";
 import { claudeProjectDirName } from "../daemon/providers/claude/native-history.js";
 import type { BackendHostFiles } from "../daemon/sandbox/host-file-tools.js";
+import { CLAUDE_SOCKET_SUFFIX_MAX, claudeTempSocketProblem, UNIX_SOCKET_PATH_MAX } from "../daemon/sandbox/claude-native.js";
 import { confinementFor } from "../daemon/sandbox/confinement.js";
 import { LocalSandboxHandle } from "../daemon/sandbox/local-handle.js";
 import { SandboxRegistry } from "../daemon/sandbox/registry.js";
@@ -921,6 +922,27 @@ describe("round 1 of the #448 audit", () => {
     await sbx.close();
     expect(existsSync(home)).toBe(false);
     expect(existsSync(t.cli)).toBe(false);
+  });
+
+  test("Claude's temp dirs leave room for its sandbox's unix sockets, with a real session id (a long dir made every command fail with 'Failed to create bridge sockets')", async () => {
+    const sbx = new SessionSandbox({ sessionId: randomUUID(), workdir, registry: registry() });
+    await sbx.refresh("pi");
+    const t = (sbx.runtime as SandboxRuntime).claudeTemp();
+    for (const dir of [t.cli, t.root]) {
+      expect(Buffer.byteLength(dir) + CLAUDE_SOCKET_SUFFIX_MAX).toBeLessThanOrEqual(UNIX_SOCKET_PATH_MAX);
+    }
+    expect(claudeTempSocketProblem(t)).toBeNull();
+    await sbx.close();
+  });
+
+  test("a temp dir too long for the sockets is named with its cause, not left to fail every command", () => {
+    const long = `/${"x".repeat(UNIX_SOCKET_PATH_MAX)}`;
+    expect(claudeTempSocketProblem({ cli: long, root: "/tmp/c" })).toContain("shorter TMPDIR");
+    expect(claudeTempSocketProblem({ cli: "/tmp/c/cli", root: long })).toContain(`${UNIX_SOCKET_PATH_MAX}-byte limit`);
+    // At the limit exactly is fine; one byte past is not.
+    const fits = `/${"a".repeat(UNIX_SOCKET_PATH_MAX - CLAUDE_SOCKET_SUFFIX_MAX - 1)}`;
+    expect(claudeTempSocketProblem({ cli: fits, root: fits })).toBeNull();
+    expect(claudeTempSocketProblem({ cli: `${fits}a`, root: fits })).not.toBeNull();
   });
 
   test("the sandbox isn't changed while the session is busy (a turn waiting on an approval, background work), so what runs always matches what it says", async () => {

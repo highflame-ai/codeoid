@@ -60,6 +60,41 @@ export interface ClaudeTempDirs {
   commands: string;
 }
 
+/**
+ * The longest path a unix socket's `bind` takes: Linux's `sun_path` is 108
+ * bytes and a path may fill it without a terminating NUL (measured against the
+ * CLI's `socat`: sandbox-claude-real.test.ts); macOS's is 104 with the NUL.
+ */
+export const UNIX_SOCKET_PATH_MAX = process.platform === "darwin" ? 103 : 108;
+
+/**
+ * The longest socket path Claude Code's Linux sandbox makes in its temp dir,
+ * past the dir itself: `/claude-socks-<16 hex>.sock`, made when its SOCKS
+ * proxy has a port of its own (its HTTP bridge, `claude-http-…`, always made,
+ * is one shorter). It joins the name to `os.tmpdir()`, which
+ * is the `TMPDIR` or `CLAUDE_CODE_TMPDIR` codeoid hands it, and has `socat`
+ * listen there; a path past {@link UNIX_SOCKET_PATH_MAX} makes `socat` fail,
+ * and every command then fails with "Failed to create bridge sockets".
+ */
+export const CLAUDE_SOCKET_SUFFIX_MAX = "/claude-socks-0123456789abcdef.sock".length;
+
+/**
+ * Why the CLI's sockets wouldn't fit under these temp dirs, or null when they
+ * do. Checked where the dirs are made, so a long daemon temp dir is refused
+ * with its cause rather than every command failing later without one.
+ */
+export function claudeTempSocketProblem(t: Pick<ClaudeTempDirs, "cli" | "root">): string | null {
+  for (const dir of [t.cli, t.root]) {
+    const longest = Buffer.byteLength(dir) + CLAUDE_SOCKET_SUFFIX_MAX;
+    if (longest > UNIX_SOCKET_PATH_MAX)
+      return (
+        `Claude Code's sandbox can't make its sockets under ${dir}: their paths would be ${longest} bytes, ` +
+        `past the ${UNIX_SOCKET_PATH_MAX}-byte limit of a unix socket. Start the daemon with a shorter TMPDIR (e.g. /tmp).`
+      );
+  }
+  return null;
+}
+
 /** The CLI's environment for {@link ClaudeTempDirs}. */
 export function claudeTempEnv(t: ClaudeTempDirs): Record<string, string> {
   return { TMPDIR: t.root, CLAUDE_CODE_TMPDIR: t.cli };
