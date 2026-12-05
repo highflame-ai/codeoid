@@ -29,13 +29,12 @@
  * `session/set_model` — so an effort change applies from the next turn.
  */
 
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { EffortLevel } from "../../../protocol/types.js";
 import { ANTIGRAVITY_HOME_LAYOUT, preparePrivateHome, withLoginsSynced } from "../../sandbox/backend-home.js";
 import { programLocations } from "../../sandbox/policy.js";
-import { daemonTempDir } from "../../sandbox/root.js";
 import type { SandboxHandle } from "../../sandbox/types.js";
 import { AccountError } from "../../accounts.js";
 import { AcpProvider, type AcpLaunchContext, type AcpLaunch, type AcpSessionModels, type GeminiAcpProviderInit } from "../acp/index.js";
@@ -73,14 +72,21 @@ export class AntigravityProvider extends AcpProvider {
       launch: (ctx) => launchAgy(ctx, { command, argsPrefix, platform, machineHome }),
       chooseModel: chooseAgyModel,
       catalog: agyCatalog,
+      reportsUsage: true,
     });
   }
 }
 
-/** The environment `agy` starts with: the shared basics and its own `AGY_` settings — no Google keys. */
+/**
+ * The environment `agy` starts with: the shared basics only. None of its own
+ * `AGY_` variables pass from the daemon's environment: they can swap its
+ * credential (`AGY_ACCOUNT`, `AGY_ADC_AUTH`) or send every prompt elsewhere
+ * (`AGY_LLM_GATEWAY_*`, `AGY_CA_CERT`) — an operator who wants one names it
+ * in `CODEOID_AGENT_ENV_ALLOW`. No Google keys either.
+ */
 export function buildAntigravityEnv(base: Record<string, string | undefined> = process.env): Record<string, string> {
   return {
-    ...buildSubprocessEnv({ prefixes: ["AGY_", "LC_"] }, base),
+    ...buildSubprocessEnv({ prefixes: ["LC_"] }, base),
     // It updates itself in the background; a session's binary must not
     // change under it (and inside the sandbox it can't be written anyway).
     AGY_CLI_DISABLE_AUTO_UPDATE: "true",
@@ -103,6 +109,19 @@ async function launchAgy(
   if (account && bin.platform !== "linux") {
     throw new AccountError(`Antigravity accounts need Linux: elsewhere codeoid can't keep agy from using this machine's own login`);
   }
+  if (account && /(?:^|;)unix:abstract=/.test(process.env.DBUS_SESSION_BUS_ADDRESS ?? "")) {
+    // A mount namespace doesn't hide an abstract socket: agy could reach the keyring's login.
+    throw new AccountError(
+      `this machine's session bus is an abstract socket, which the sandbox can't hide — the Antigravity account "${account.name}" could end up on this machine's own login`,
+    );
+  }
+  if (!sandboxed && ctx.isolatedMcpNames) {
+    // Workstream isolation (G1): agy loads MCP servers, hooks and plugins
+    // from its own config (`~/.gemini/config/`, shared with the desktop app)
+    // and has no flag to keep to codeoid's; only the sandbox's private home
+    // leaves them out.
+    throw new Error("an isolated workstream runs Antigravity only in the OS sandbox (agy would load your own MCP servers and hooks) — turn the sandbox on for this session");
+  }
   let handle: SandboxHandle | null = null;
   if (rt && sandboxed) {
     // The CLI's whole process starts inside the session's sandbox, in a
@@ -120,28 +139,56 @@ async function launchAgy(
     const dir = join(root, AGY_DIR);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const own = preparePrivateHome(source, dir, ANTIGRAVITY_HOME_LAYOUT, { state: rt.stateDir(ANTIGRAVITY_PROVIDER_ID) });
+    holdToApprovals(join(dir, "settings.json"));
     env = { ...env, HOME: root };
     handle = withLoginsSynced(await rt.open([root, ...own.writable], { readable: [...own.readable, ...programLocations(bin.command, bin.argsPrefix)] }), own, rt.warn);
-  }
-  // Workstream isolation (G1) outside the sandbox: agy loads MCP servers
-  // (`~/.gemini/config/mcp_config.json`, shared with the desktop app),
-  // plugins and skills from its HOME, and has no flag to keep to codeoid's.
-  // An empty private HOME holds none of them — its login is unaffected,
-  // since unsandboxed agy reads it from the keyring. (In the sandbox the
-  // private home above already holds no MCP config.)
-  if (!sandboxed && ctx.isolatedMcpNames) {
-    const isolatedHome = daemonTempDir("codeoid-agy-home-");
-    // A machine without a keyring keeps agy's login in its file: linked in,
-    // so it is still the one used (and a refresh lands in the real file).
-    const machineToken = join(bin.machineHome, AGY_DIR, TOKEN_FILE);
-    if (existsSync(machineToken)) {
-      mkdirSync(join(isolatedHome, AGY_DIR), { recursive: true, mode: 0o700 });
-      symlinkSync(machineToken, join(isolatedHome, AGY_DIR, TOKEN_FILE));
+  } else {
+    const skips = skipsApprovals(join(bin.machineHome, AGY_DIR, "settings.json"));
+    if (skips) {
+      throw new Error(
+        `your agy settings (${skips}) let it run tools without asking, so codeoid's approvals would be skipped — set toolPermission to "request-review" in ~/.gemini/antigravity-cli/settings.json, or run this session in the OS sandbox`,
+      );
     }
-    env = { ...env, HOME: isolatedHome };
-    return { command: bin.command, args: [...bin.argsPrefix, "acp"], env, handle, cleanup: () => rmSync(isolatedHome, { recursive: true, force: true }) };
   }
   return { command: bin.command, args: [...bin.argsPrefix, "acp"], env, handle };
+}
+
+/**
+ * `agy`'s `toolPermission` values under which it runs a tool without asking
+ * over ACP, so without codeoid's gate. Verified (agy 1.5.25): with
+ * `always-proceed` a command runs unasked; allow rules and the agent mode
+ * don't stop it asking. `proceed-in-sandbox` runs commands unasked once its
+ * own terminal sandbox is on.
+ */
+const SKIPPING_TOOL_PERMISSIONS = new Set(["always-proceed", "proceed-in-sandbox"]);
+
+/** What in a settings file would make agy skip codeoid's approvals ("toolPermission: always-proceed"), or null. */
+export function skipsApprovals(settingsFile: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(settingsFile, "utf8"));
+  } catch {
+    return null; // none, or not one agy could read either: its default asks
+  }
+  const tp = parsed && typeof parsed === "object" ? (parsed as { toolPermission?: unknown }).toolPermission : undefined;
+  return typeof tp === "string" && SKIPPING_TOOL_PERMISSIONS.has(tp) ? `toolPermission: ${tp}` : null;
+}
+
+/**
+ * The private home's settings (a copy of the account's or the machine's, or
+ * none) held to asking: every tool call goes through codeoid's gate.
+ */
+export function holdToApprovals(settingsFile: string): void {
+  let settings: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(readFileSync(settingsFile, "utf8")) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) settings = parsed as Record<string, unknown>;
+  } catch {
+    // None copied (or unreadable): start from agy's defaults.
+  }
+  if (settings.toolPermission !== "strict") settings.toolPermission = "request-review";
+  rmSync(settingsFile, { force: true });
+  writeFileSync(settingsFile, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600, flag: "wx" });
 }
 
 // ── Models ────────────────────────────────────────────────────────────────────
@@ -172,23 +219,29 @@ function effortsOf(family: string, ids: readonly string[]): AgyEffort[] {
 
 /**
  * The id a turn runs: the asked model (an id, or a model without its effort)
- * at the asked effort, or the nearest effort it's offered at. Null when the
- * turn asks for neither. Throws for a model `agy` doesn't offer.
+ * at the asked effort — or, none asked, the id's own effort, else medium —
+ * taking the nearest effort it's offered at (the higher of two as near).
+ * Null when the turn asks for neither. Throws for a model `agy` doesn't offer.
  */
 export function chooseAgyModel(requested: string | undefined, effort: EffortLevel | undefined, models: AcpSessionModels): string | null {
   const ids = models.availableModels.map((m) => m.modelId);
   if (!requested && !effort) return null;
   const base = requested ?? models.currentModelId;
   if (!base) return null;
-  const { family, effort: own } = ids.includes(base) ? splitId(base) : { family: base, effort: null };
-  const offered = effortsOf(family, ids);
-  if (!ids.includes(base) && offered.length === 0) {
+  // An offered id, no effort asked: as is.
+  if (ids.includes(base) && !effort) return base;
+  const split = splitId(base);
+  // The model it names, when that's offered at several efforts: an id's own
+  // model (also one whose effort agy no longer offers), or a bare model.
+  const family = effortsOf(split.family, ids).length > 0 ? split.family : effortsOf(base, ids).length > 0 ? base : null;
+  if (!family) {
+    if (ids.includes(base)) return base; // a model with no effort variants
     throw new Error(`antigravity doesn't offer the model "${base}" — it offers: ${ids.join(", ")}`);
   }
-  if (offered.length === 0) return base; // a model with no effort variants
-  const want: AgyEffort = effort ? agyEffort(effort) : (own ?? (offered.includes("medium") ? "medium" : offered[0]!));
+  const offered = effortsOf(family, ids);
+  const own = family === split.family ? split.effort : null;
+  const want: AgyEffort = effort ? agyEffort(effort) : (own ?? "medium");
   if (offered.includes(want)) return `${family}-${want}`;
-  // Not offered at that effort: the nearest, preferring the higher.
   const at = AGY_EFFORTS.indexOf(want);
   const nearest = [...offered].sort((a, b) => Math.abs(AGY_EFFORTS.indexOf(a) - at) - Math.abs(AGY_EFFORTS.indexOf(b) - at) || AGY_EFFORTS.indexOf(b) - AGY_EFFORTS.indexOf(a))[0]!;
   return `${family}-${nearest}`;

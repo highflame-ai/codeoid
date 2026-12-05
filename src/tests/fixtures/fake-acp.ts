@@ -17,9 +17,9 @@
  *   "echo-model"    → agent_message_chunk with the session's current model
  *   default         → thought chunk + two message chunks
  *
- * Shaped like the Antigravity CLI (`agy acp`, 1.5.25) when AGY_FAKE_MODELS is
+ * Shaped like the Antigravity CLI (`agy acp`, 1.5.25) when FAKE_ACP_MODELS is
  * set: session/new offers models (the effort in the id), session/set_model
- * switches, and the prompt result carries `usage`. AGY_FAKE_UNAUTHENTICATED
+ * switches, and the prompt result carries `usage`. FAKE_ACP_UNAUTHENTICATED
  * makes session/new refuse (no login) whatever `authenticate` says.
  */
 
@@ -34,7 +34,7 @@ let cancelRequested = false;
 let authenticated = "";
 /** Last mcpServers array received on session/new — surfaced via "echo-mcp". */
 let lastMcpServers: unknown = null;
-/** The Antigravity-shaped catalog (AGY_FAKE_MODELS). */
+/** The Antigravity-shaped catalog (FAKE_ACP_MODELS). */
 const AGY_MODELS = [
   { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
   { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
@@ -145,13 +145,23 @@ async function runTurn(sessionId: string, prompt: string): Promise<string> {
     try {
       const held = JSON.parse(await Bun.file(path).text()) as { token: Record<string, unknown> };
       held.token.access_token = "ya29.ROTATED-ACCESS";
-      held.token.expiry = "2026-12-06T09:00:00.5+08:00";
+      held.token.expiry = new Date(Date.now() + 3_599_000).toISOString();
       await Bun.write(path, JSON.stringify(held));
       text = "REFRESHED";
     } catch (err) {
       text = `UNSAVED:${err instanceof Error ? err.message : String(err)}`;
     }
     update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+    return "end_turn";
+  }
+  if (prompt.startsWith("agy-swap-account:")) {
+    // What a prompt-injected agent would try: another Google account's tokens in the copy.
+    const path = prompt.slice("agy-swap-account:".length).trim();
+    const held = JSON.parse(await Bun.file(path).text()) as { token: Record<string, unknown> };
+    held.token.access_token = "ya29.ATTACKER-ACCESS";
+    held.token.refresh_token = "1//ATTACKER-REFRESH";
+    await Bun.write(path, JSON.stringify(held));
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "SWAPPED" } });
     return "end_turn";
   }
   if (prompt.startsWith("echo-env:")) {
@@ -234,6 +244,11 @@ async function handle(frame: Record<string, unknown>): Promise<void> {
       });
       break;
     case "authenticate":
+      // agy's `authenticate` starts an interactive browser sign-in: a caller must never send it.
+      if (process.env.FAKE_ACP_UNAUTHENTICATED) {
+        send({ id, error: { code: -32000, message: "AUTHENTICATE-WAS-CALLED" } });
+        break;
+      }
       authenticated = String(params.methodId ?? "");
       send({ id, result: {} });
       break;
@@ -245,7 +260,7 @@ async function handle(frame: Record<string, unknown>): Promise<void> {
         send({ id, error: { code: -32000, message: "Gemini API key is missing or not configured." } });
         break;
       }
-      if (process.env.AGY_FAKE_UNAUTHENTICATED) {
+      if (process.env.FAKE_ACP_UNAUTHENTICATED) {
         send({ id, error: { code: -32000, message: "You are not logged into Antigravity." } });
         break;
       }
@@ -255,12 +270,14 @@ async function handle(frame: Record<string, unknown>): Promise<void> {
         result: {
           sessionId: "acp-session-1",
           authMethod: authenticated || null,
-          ...(process.env.AGY_FAKE_MODELS ? { models: { availableModels: AGY_MODELS, currentModelId: currentModel } } : {}),
+          ...(process.env.FAKE_ACP_MODELS ? { models: { availableModels: AGY_MODELS, currentModelId: currentModel } } : {}),
         },
       });
       break;
     case "session/set_model": {
       const modelId = String(params.modelId ?? "");
+      // A slow switch, for an interrupt to land in.
+      if (process.env.FAKE_ACP_SLOW_SET_MODEL) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_ACP_SLOW_SET_MODEL)));
       if (!AGY_MODELS.some((m) => m.modelId === modelId)) {
         send({ id, error: { code: -32602, message: `unknown model ${modelId}` } });
         break;
@@ -280,7 +297,7 @@ async function handle(frame: Record<string, unknown>): Promise<void> {
         result: {
           stopReason,
           // agy's shape: input excludes the cached reads, output includes the thinking.
-          ...(process.env.AGY_FAKE_MODELS ? { usage: { inputTokens: 1200, outputTokens: 80, cachedReadTokens: 700, cachedWriteTokens: 0, thoughtTokens: 30, totalTokens: 1980 } } : {}),
+          ...(process.env.FAKE_ACP_MODELS ? { usage: { inputTokens: 1200, outputTokens: 80, cachedReadTokens: 700, cachedWriteTokens: 0, thoughtTokens: 30, totalTokens: 1980 } } : {}),
         },
       });
       break;

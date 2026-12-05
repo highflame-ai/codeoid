@@ -135,8 +135,6 @@ export interface AcpLaunch {
   env: Record<string, string>;
   /** The sandbox it starts in, closed when it exits. */
   handle: SandboxHandle | null;
-  /** Run once its process has exited (a private dir to remove). */
-  cleanup?: () => void;
 }
 
 /** One ACP agent as a codeoid backend: what differs between them. */
@@ -157,6 +155,12 @@ export interface AcpAgentSpec {
   chooseModel?(requested: string | undefined, effort: EffortLevel | undefined, models: AcpSessionModels): string | null;
   /** Its offered models as the session's catalog. */
   catalog?(models: AcpSessionModels): CatalogEntry[];
+  /**
+   * Its prompt results carry `usage` in the Antigravity CLI's shape
+   * ({@link acpUsage}). Off for the rest: ACP's result has no usage of its
+   * own, and another agent's (a later Gemini CLI's) may count differently.
+   */
+  reportsUsage?: boolean;
   /**
    * When session/new is refused, pick one of the agent's auth methods
    * (`authenticate`) and retry — default true. False for an agent whose
@@ -181,6 +185,8 @@ export class AcpProvider implements SessionProvider {
   #models: AcpSessionModels | null = null;
   /** The model the live ACP session runs (after any session/set_model). */
   #currentModel: string | null = null;
+  /** This turn was interrupted before its prompt was sent (during start-up or a model switch). */
+  #turnCancelled = false;
 
   onRecoveryNeeded: ((content: string) => void) | undefined;
 
@@ -303,6 +309,7 @@ export class AcpProvider implements SessionProvider {
     this.#turnModel = opts.model ?? this.#currentModel ?? this.#spec.name;
     this.#announcedTools.clear();
     this.#hasQueried = true;
+    this.#turnCancelled = false;
 
     void this.#runPrompt(opts).catch((err: unknown) => {
       const text = err instanceof Error ? err.message : String(err);
@@ -316,6 +323,9 @@ export class AcpProvider implements SessionProvider {
     return {
       events: queue,
       interrupt: async () => {
+        // A prompt not sent yet (the agent starting, a model switch) is
+        // never sent: #runPrompt checks this before it.
+        this.#turnCancelled = true;
         if (this.#proc?.alive && this.#acpSessionId) {
           // session/cancel is a NOTIFICATION; the in-flight session/prompt
           // then resolves with stopReason "cancelled" and closes the turn.
@@ -370,6 +380,27 @@ export class AcpProvider implements SessionProvider {
   async #runPrompt(opts: TurnOpts): Promise<void> {
     await this.#ensureSession(opts);
     await this.#applyModel(opts);
+    if (this.#turnCancelled) {
+      // Interrupted before the prompt went out: the session/cancel it sent
+      // had nothing to cancel, so end the turn here, as a cancelled one.
+      this.#push({
+        type: "turn_done",
+        result: {
+          providerId: this.id,
+          model: this.#turnModel,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          totalCostUsd: 0,
+          costSource: "unknown",
+          durationMs: Date.now() - this.#turnStartedAt,
+          stopReason: "cancelled",
+        },
+      });
+      this.#turnQueue?.close();
+      return;
+    }
     const seed = this.#pendingHistorySeed;
     this.#pendingHistorySeed = null;
     // Deliver systemPromptAppend as a preamble (no native channel). Send it when
@@ -396,7 +427,7 @@ export class AcpProvider implements SessionProvider {
     // ACP's prompt result has no usage of its own; some agents add it (the
     // Antigravity CLI: input/output/cached-read/thought tokens). Without it,
     // honest zeros (StatusBar shows n/a).
-    const usage = acpUsage(result.usage);
+    const usage = this.#spec.reportsUsage ? acpUsage(result.usage) : null;
     const turnResult: NormalizedTurnResult = {
       providerId: this.id,
       model: this.#turnModel,
@@ -428,9 +459,9 @@ export class AcpProvider implements SessionProvider {
       });
       const handle = launch.handle;
       const opened = handle;
-      const cleanup = launch.cleanup;
       const name = this.#spec.name;
-      this.#proc = new StdioJsonRpcProcess({
+      let started: StdioJsonRpcProcess | null = null;
+      this.#proc = started = new StdioJsonRpcProcess({
         name,
         command: launch.command,
         args: launch.args,
@@ -442,11 +473,9 @@ export class AcpProvider implements SessionProvider {
         onExit: ({ code, signal, stderrTail }) => {
           // Its sandbox goes with it (#448).
           void opened?.close();
-          try {
-            cleanup?.();
-          } catch {
-            /* best effort: a private dir already gone */
-          }
+          // A process torn down (and maybe replaced) before it died says
+          // nothing about the turn running now.
+          if (this.#proc !== started) return;
           const queue = this.#turnQueue;
           if (queue && !queue.closed) {
             this.#push({
@@ -493,8 +522,14 @@ export class AcpProvider implements SessionProvider {
    * run on another.
    */
   async #applyModel(opts: TurnOpts): Promise<void> {
-    if (!this.#models || !this.#spec.chooseModel || !this.#acpSessionId) return;
-    const want = this.#spec.chooseModel(opts.model ?? undefined, opts.effort ?? undefined, this.#models);
+    if (!this.#spec.chooseModel || !this.#acpSessionId) return;
+    if (!this.#models) {
+      if (opts.model) throw new Error(`${this.#spec.name} offered no models, so "${opts.model}" can't be chosen`);
+      return;
+    }
+    // From the model running now (a session/set_model since session/new), not the one it started on.
+    const models = { ...this.#models, ...(this.#currentModel ? { currentModelId: this.#currentModel } : {}) };
+    const want = this.#spec.chooseModel(opts.model ?? undefined, opts.effort ?? undefined, models);
     if (!want || want === this.#currentModel) {
       if (this.#currentModel) this.#turnModel = this.#currentModel;
       return;

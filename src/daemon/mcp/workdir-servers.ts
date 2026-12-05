@@ -231,7 +231,9 @@ function strings(x: unknown): string[] {
  * whatever codeoid's entry of a like name is trusted with. Claude Code merges
  * `.mcp.json` from the workdir and every directory above it (but `/`);
  * Qwen reads the workdir's `.mcp.json` and `.qwen/settings.json`; the Gemini
- * CLI its `.gemini/settings.json`. Codex can take servers from a project's
+ * CLI its `.gemini/settings.json`; the Antigravity CLI `.agents/mcp_config.json`
+ * (and its other spellings) in the workdir and every directory above, and
+ * servers its project plugins bring. Codex can take servers from a project's
  * `.codex/config.toml` (TOML, not read here): one anywhere up the tree means
  * nothing can be ruled out.
  */
@@ -256,6 +258,15 @@ function projectMcpFiles(workdir: string, backendId: string): { json: string[]; 
       return { json: [path.join(workdir, ".mcp.json"), path.join(workdir, ".qwen", "settings.json")], agents: [path.join(workdir, ".qwen", "agents")], opaque: [] };
     case "gemini-cli":
       return { json: [path.join(workdir, ".gemini", "settings.json")], agents: [path.join(workdir, ".gemini", "agents")], opaque: [] };
+    case "antigravity": {
+      const custom = dirs.flatMap((d) => [".agents", ".agent", "_agents", "_agent"].map((n) => path.join(d, n)));
+      return {
+        json: custom.map((c) => path.join(c, "mcp_config.json")),
+        agents: [],
+        // Plugins (and the manifests that point at them elsewhere) and its own agent definitions can bring servers: not read here.
+        opaque: custom.flatMap((c) => [path.join(c, "plugins"), path.join(c, "plugins.json"), path.join(c, "agents"), path.join(c, "agents.json")]),
+      };
+    }
     case "codex": {
       // A project's Codex config, agent roles or plugin marketplace: not read
       // here, so nothing can be ruled out. The user's own (CODEX_HOME, ~/.codex) isn't a project's.

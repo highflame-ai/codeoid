@@ -55,6 +55,13 @@ export interface BackendHomeLayout {
   /** Files copied whatever their size (Claude's `.claude.json`, which it can't start well without). */
   always?: readonly string[];
   /**
+   * When set, the only other entries copied in (beside its login, code and
+   * `always`): for a backend that keeps data of every project in its home
+   * (the Antigravity CLI's chat index), so nothing of another session's —
+   * nor a file a later version adds — reaches this one.
+   */
+  copyOnly?: readonly string[];
+  /**
    * Login files the backend refreshes in place (an OAuth token), each with
    * what a refresh may change in it ({@link LoginRefresh}): a private copy
    * inside, the real file updated from it when the backend's process ends.
@@ -79,6 +86,12 @@ export interface LoginRefresh {
   tokens: readonly string[];
   /** A `*` at the top matches only entries whose `type` is this (pi: `oauth`, never an `api_key` entry). */
   entryType?: string;
+  /**
+   * A last check of the refreshed file (parsed), beyond which fields changed:
+   * why it is refused, or null. For what a field's shape can't say (an
+   * expiry too far ahead for a real refresh).
+   */
+  accept?: (now: Record<string, unknown>) => string | null;
 }
 
 function jsonObject(text: string): Record<string, unknown> | null {
@@ -214,6 +227,8 @@ export function refreshedLogin(held: string, now: string, rule: LoginRefresh): {
     }
   }
   if (!same(out, n)) return { refused: `${firstDifference(out, n)}, which a token refresh never does` };
+  const why = rule.accept?.(n);
+  if (why) return { refused: why };
   const indent = /^\{\r?\n([ \t]+)"/.exec(held)?.[1] ?? "";
   return { text: `${JSON.stringify(out, null, indent || undefined)}${held.endsWith("\n") ? "\n" : ""}` };
 }
@@ -279,14 +294,39 @@ export const QWEN_HOME_LAYOUT: BackendHomeLayout = {
 export const ANTIGRAVITY_HOME_LAYOUT: BackendHomeLayout = {
   login: ["antigravity-oauth-token"],
   refreshable: {
+    // A refresh renews the access token. Google's refresh token doesn't
+    // rotate, so a changed one is refused: written back, it would move the
+    // real login to another Google account (a prompt-injected agent's own).
+    // And a renewed access token lives about an hour: an expiry further out
+    // isn't a refresh's.
     "antigravity-oauth-token": {
       valid: antigravityCredentials,
-      tokens: ["token.access_token", "token.refresh_token", "token.expiry", "token.expires_in", "token.token_type"],
+      tokens: ["token.access_token", "token.expiry", "token.expires_in", "token.token_type"],
+      accept: antigravityRefreshAccepted,
     },
   },
   shared: ["conversations", "brain"],
   code: ["plugins", "skills"],
+  // Its chat index of every project (conversation_summaries.db), logs and
+  // caches stay out; its settings are copied (and then held to codeoid's
+  // approvals by the provider), its key bindings and install id harmless.
+  copyOnly: ["settings.json", "keybindings.json", "installation_id"],
 };
+
+/** Longest a refreshed Antigravity access token may be said to last, from now. */
+const ANTIGRAVITY_MAX_TOKEN_LIFE_MS = 2 * 60 * 60_000;
+
+export function antigravityRefreshAccepted(now: Record<string, unknown>, at: number = Date.now()): string | null {
+  const t = obj(now.token) ? now.token : {};
+  const expiry = typeof t.expiry === "string" ? Date.parse(t.expiry) : Number.NaN;
+  if (typeof t.expiry === "string" && (!Number.isFinite(expiry) || expiry > at + ANTIGRAVITY_MAX_TOKEN_LIFE_MS)) {
+    return "its token's expiry is further out than a refresh gives";
+  }
+  if (typeof t.expires_in === "number" && t.expires_in > ANTIGRAVITY_MAX_TOKEN_LIFE_MS / 1000) {
+    return "its token's lifetime is longer than a refresh gives";
+  }
+  return null;
+}
 
 /** What a private home gives the backend's sandbox. */
 export interface PrivateHome {
@@ -492,6 +532,7 @@ export function preparePrivateHome(
       out.readable.push(at);
       continue;
     }
+    if (layout.copyOnly && !layout.copyOnly.includes(name) && !layout.always?.includes(name)) continue;
     copyEntry(from, join(target, name), { anySize: layout.always?.includes(name) === true });
   }
   for (const [name, from] of Object.entries(extraFiles)) copyEntry(from, join(target, name), { fileOnly: true, anySize: true });

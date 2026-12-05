@@ -20,7 +20,7 @@
  * (which a mount namespace doesn't hide).
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 
 /** Variables that point a process at a session bus or a display it could autolaunch one from. */
 const BUS_VARIABLES = ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY"] as const;
@@ -36,6 +36,15 @@ export interface LoginConfinementInputs {
   /** The bwrap binary; default: the one on PATH. */
   bwrap?: string | null;
   exists?: (path: string) => boolean;
+  realpath?: (path: string) => string;
+}
+
+function realOr(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
 }
 
 /**
@@ -66,14 +75,26 @@ export function confineAntigravityLogin(argv: readonly string[], home: string, i
   const uid = inputs.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
   const runtimeDirs = new Set<string>();
   if (env.XDG_RUNTIME_DIR) runtimeDirs.add(env.XDG_RUNTIME_DIR);
-  if (uid !== undefined) runtimeDirs.add(`/run/user/${uid}`);
-  const hide = [...runtimeDirs].filter((d) => exists(d)).flatMap((d) => ["--tmpfs", d]);
+  if (uid !== undefined) {
+    runtimeDirs.add(`/run/user/${uid}`);
+    // Where /var/run isn't a link to /run, its own copy.
+    runtimeDirs.add(`/var/run/user/${uid}`);
+  }
+  // Each once, by where it really is (`/var/run` is a link to `/run` on most systems).
+  const real = inputs.realpath ?? realOr;
+  const hide = [...new Set([...runtimeDirs].filter((d) => exists(d)).map((d) => real(d)))].flatMap((d) => ["--tmpfs", d]);
   return [
     bwrap,
     "--die-with-parent",
+    // Its own process tree and /proc: no way into the desktop's through
+    // /proc/<pid>/root, where the runtime dir is still the real one.
+    "--unshare-pid",
+    "--unshare-ipc",
     "--dev-bind",
     "/",
     "/",
+    "--proc",
+    "/proc",
     ...hide,
     ...BUS_VARIABLES.flatMap((v) => ["--unsetenv", v]),
     "--setenv",

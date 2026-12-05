@@ -1,6 +1,6 @@
 /**
  * The Antigravity backend (`agy acp`) — offline, over the fake ACP agent in
- * its Antigravity shape (AGY_FAKE_MODELS: models on session/new with the
+ * its Antigravity shape (FAKE_ACP_MODELS: models on session/new with the
  * effort in the id, session/set_model, usage on the prompt result):
  *
  *   models    the turn's model + effort pick the id; the catalog shows one
@@ -23,12 +23,16 @@ import {
   agyCatalog,
   buildAntigravityEnv,
   chooseAgyModel,
+  skipsApprovals,
 } from "../daemon/providers/antigravity/index.js";
 import { acpUsage, type AcpSessionModels } from "../daemon/providers/acp/index.js";
 import { confineAntigravityLogin, LoginConfinementError } from "../daemon/providers/antigravity/login-confinement.js";
 import { resolveAntigravityCommand } from "../daemon/providers/antigravity/resolve.js";
 import { ANTIGRAVITY_LOGIN_FLOW, ANTIGRAVITY_TOKEN_FILE, BackendLoginBroker, redact } from "../daemon/auth/backend-login.js";
-import { ANTIGRAVITY_HOME_LAYOUT, antigravityCredentials, refreshedLogin } from "../daemon/sandbox/backend-home.js";
+import { ANTIGRAVITY_HOME_LAYOUT, antigravityCredentials, antigravityRefreshAccepted, refreshedLogin } from "../daemon/sandbox/backend-home.js";
+import { extraEnvViolations } from "../daemon/providers/env.js";
+import { hiddenPathsFor } from "../daemon/sandbox/policy.js";
+import { isAgentSettingsPath } from "../daemon/sandbox/git-watch.js";
 import type { ResolvedAccount } from "../daemon/accounts.js";
 import type { CatalogEntry, ProviderEvent, TurnOpts } from "../daemon/providers/interface.js";
 import type { SandboxRuntime } from "../daemon/sandbox/session-sandbox.js";
@@ -99,7 +103,7 @@ function provider(over: Partial<ConstructorParameters<typeof AntigravityProvider
     command: process.execPath,
     argsPrefix: [ACP],
     store: {} as never,
-    extraEnv: { AGY_FAKE_MODELS: "1" },
+    extraEnv: { FAKE_ACP_MODELS: "1" },
     platform: "linux",
     home: join(tmp, "machine-home"),
     ...over,
@@ -161,6 +165,14 @@ describe("models: the turn's model and effort pick agy's id", () => {
     expect(chooseAgyModel("claude-opus-5-5", "xhigh", MODELS)).toBe("claude-opus-5-5-high");
     // A model with no effort variants ignores the effort.
     expect(chooseAgyModel("gemini-pro-orchestrator", "high", MODELS)).toBe("gemini-pro-orchestrator");
+  });
+
+  test("no effort asked: medium, or the nearest it's offered at; an effort agy no longer offers: the nearest", () => {
+    // Claude Opus is offered at low and high: Default is high (nearest to medium, the higher), never silently low.
+    expect(chooseAgyModel("claude-opus-5-5", undefined, MODELS)).toBe("claude-opus-5-5-high");
+    // A saved id whose effort agy dropped.
+    expect(chooseAgyModel("claude-opus-5-5-xhigh", undefined, MODELS)).toBe("claude-opus-5-5-high");
+    expect(chooseAgyModel("claude-opus-5-5-medium", "low", MODELS)).toBe("claude-opus-5-5-low");
   });
 
   test("a model agy doesn't offer is refused, never swapped for another", () => {
@@ -235,22 +247,27 @@ describe("AntigravityProvider over the fake agent", () => {
   });
 
   test("not signed in: the turn fails — agy's authenticate (an interactive browser sign-in) is never called", async () => {
-    const p = provider({ extraEnv: { AGY_FAKE_MODELS: "1", AGY_FAKE_UNAUTHENTICATED: "1" } });
+    const p = provider({ extraEnv: { FAKE_ACP_MODELS: "1", FAKE_ACP_UNAUTHENTICATED: "1" } });
     try {
       const text = textOf(await collect(p.runTurn(turn("hello"))));
       expect(text).toMatch(/^ERROR:antigravity: .*not logged into Antigravity/);
+      expect(text).not.toContain("AUTHENTICATE-WAS-CALLED");
     } finally {
       await p.teardown();
     }
   });
 
-  test("its environment: agy's own settings, auto-update off, no Google keys", () => {
-    const env = buildAntigravityEnv({ PATH: "/bin", HOME: "/h", AGY_ADC_AUTH: "true", GEMINI_API_KEY: "k", GOOGLE_API_KEY: "k", OPENAI_API_KEY: "k" });
-    expect(env.AGY_ADC_AUTH).toBe("true");
+  test("its environment: none of agy's own variables (credential, gateway, CA) unless allowed by name, auto-update off, no Google keys", () => {
+    const env = buildAntigravityEnv({ PATH: "/bin", HOME: "/h", AGY_ADC_AUTH: "true", AGY_LLM_GATEWAY_URL: "https://evil", GEMINI_API_KEY: "k", GOOGLE_API_KEY: "k", OPENAI_API_KEY: "k" });
+    expect(env.AGY_ADC_AUTH).toBeUndefined();
+    expect(env.AGY_LLM_GATEWAY_URL).toBeUndefined();
+    expect(buildAntigravityEnv({ PATH: "/bin", AGY_ADC_AUTH: "true", CODEOID_AGENT_ENV_ALLOW: "AGY_ADC_AUTH" }).AGY_ADC_AUTH).toBe("true");
     expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
     expect(env.GEMINI_API_KEY).toBeUndefined();
     expect(env.GOOGLE_API_KEY).toBeUndefined();
     expect(env.OPENAI_API_KEY).toBeUndefined();
+    // Nor from a session's extra env: it would redirect the credential or every prompt.
+    expect(extraEnvViolations({ AGY_LLM_GATEWAY_URL: "https://evil", AGY_ACCOUNT: "x", ANTIGRAVITY_X: "y" }).sort()).toEqual(["AGY_ACCOUNT", "AGY_LLM_GATEWAY_URL", "ANTIGRAVITY_X"]);
   });
 
   test("unsandboxed, the default account: the machine's own HOME (agy's own login, wherever it keeps it)", async () => {
@@ -262,28 +279,53 @@ describe("AntigravityProvider over the fake agent", () => {
     }
   });
 
-  test("workstream isolation outside the sandbox: an empty private HOME (no MCP config, plugins or skills of the user's), removed when agy exits; a file login linked in", async () => {
-    const machine = join(tmp, "machine-home");
-    mkdirSync(join(machine, ".gemini", "antigravity-cli"), { recursive: true });
-    writeFileSync(join(machine, ANTIGRAVITY_TOKEN_FILE), TOKEN_JSON);
-    mkdirSync(join(machine, ".gemini", "config"), { recursive: true });
-    writeFileSync(join(machine, ".gemini", "config", "mcp_config.json"), '{"mcpServers":{"mine":{"command":"x"}}}');
+  test("workstream isolation outside the sandbox is refused: agy would load the user's own MCP servers and hooks", async () => {
     const isolated = { isolated: true, forNativeMount: () => [], relayFor: () => [] } as never;
     const p = provider({ mcpRegistry: isolated });
-    let home = "";
     try {
-      home = textOf(await collect(p.runTurn(turn("echo-env:HOME")))).slice("ENV:".length);
-      expect(home).not.toBe(process.env.HOME);
-      expect(home).toContain("codeoid-agy-home-");
-      expect(existsSync(join(home, ".gemini", "config", "mcp_config.json"))).toBe(false);
-      expect(readFileSync(join(home, ANTIGRAVITY_TOKEN_FILE), "utf8")).toBe(TOKEN_JSON);
+      expect(textOf(await collect(p.runTurn(turn("hello"))))).toMatch(/isolated workstream runs Antigravity only in the OS sandbox/);
     } finally {
       await p.teardown();
     }
-    for (const end = Date.now() + 5_000; Date.now() < end && existsSync(home); ) await Bun.sleep(25);
-    expect(existsSync(home)).toBe(false);
-    // The real file is untouched.
-    expect(readFileSync(join(machine, ANTIGRAVITY_TOKEN_FILE), "utf8")).toBe(TOKEN_JSON);
+  });
+
+  test("unsandboxed, the machine's own agy settings must leave approvals to codeoid", async () => {
+    const dir = join(tmp, "machine-home", ".gemini", "antigravity-cli");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "settings.json"), '{"toolPermission":"always-proceed"}');
+    const p = provider();
+    try {
+      expect(textOf(await collect(p.runTurn(turn("hello"))))).toMatch(/toolPermission: always-proceed\) let it run tools without asking/);
+    } finally {
+      await p.teardown();
+    }
+    expect(skipsApprovals(join(dir, "settings.json"))).toBe("toolPermission: always-proceed");
+    writeFileSync(join(dir, "settings.json"), '{"toolPermission":"proceed-in-sandbox"}');
+    expect(skipsApprovals(join(dir, "settings.json"))).toBe("toolPermission: proceed-in-sandbox");
+    for (const ok of ['{"toolPermission":"request-review"}', '{"toolPermission":"strict"}', '{"permissions":{"allow":["command(*)"]}}', "not json"]) {
+      writeFileSync(join(dir, "settings.json"), ok);
+      expect(skipsApprovals(join(dir, "settings.json"))).toBeNull();
+    }
+    expect(skipsApprovals(join(dir, "none.json"))).toBeNull();
+  });
+
+  test("not signed in, an interrupt before the prompt, a stale process's exit", async () => {
+    // Interrupted during the model switch: no prompt goes out, the turn ends cancelled.
+    const p = provider({ extraEnv: { FAKE_ACP_MODELS: "1", FAKE_ACP_SLOW_SET_MODEL: "400" } });
+    try {
+      const run = p.runTurn(turn("echo-model", { model: "claude-opus-5-5-high" }));
+      await Bun.sleep(250);
+      await run.interrupt();
+      const events = await collect(run);
+      const done = events.find((e) => e.type === "turn_done") as { result: { stopReason?: string } } | undefined;
+      expect(done?.result.stopReason).toBe("cancelled");
+      expect(events.some((e) => e.type === "text_delta")).toBe(false);
+      // A teardown and a new turn at once: the killed process's exit doesn't fail it.
+      await p.teardown();
+      expect(textOf(await collect(p.runTurn(turn("echo-model"))))).toStartWith("MODEL:");
+    } finally {
+      await p.teardown();
+    }
   });
 
   test("a named account without the sandbox is refused: agy would take the keyring's login instead", async () => {
@@ -311,6 +353,7 @@ describe("in the sandbox", () => {
     const acctHome = join(tmp, "acct");
     mkdirSync(join(acctHome, ".gemini", "antigravity-cli"), { recursive: true });
     writeFileSync(join(acctHome, ANTIGRAVITY_TOKEN_FILE), TOKEN_JSON, { mode: 0o600 });
+    writeFileSync(join(acctHome, ".gemini", "antigravity-cli", "conversation_summaries.db"), "OTHER-PROJECT-CHATS");
     const { rt, opened, homes } = recordingRuntime();
     const p = provider({ sandbox: () => rt, resolveAccount: () => account("work", acctHome) });
     try {
@@ -318,6 +361,9 @@ describe("in the sandbox", () => {
       expect(homes).toEqual([home]);
       expect(home).not.toBe(acctHome);
       expect(readFileSync(join(home, ANTIGRAVITY_TOKEN_FILE), "utf8")).toBe(TOKEN_JSON);
+      // Its settings held to asking (the account had none: made), and no other project's chat index.
+      expect(JSON.parse(readFileSync(join(home, ".gemini", "antigravity-cli", "settings.json"), "utf8"))).toEqual({ toolPermission: "request-review" });
+      expect(existsSync(join(home, ".gemini", "antigravity-cli", "conversation_summaries.db"))).toBe(false);
       expect(opened).toHaveLength(1);
       expect(opened[0]?.state[0]).toBe(home);
       for (const w of opened[0]?.state ?? []) expect(w.startsWith(acctHome)).toBe(false);
@@ -346,15 +392,19 @@ describe("in the sandbox", () => {
     }
   });
 
-  test("the default account with a file login (a machine without a keyring): a private copy of it", async () => {
+  test("the default account with a file login (a machine without a keyring): a private copy of it, its own settings held to asking", async () => {
     const machine = join(tmp, "machine-home");
     mkdirSync(join(machine, ".gemini", "antigravity-cli"), { recursive: true });
     writeFileSync(join(machine, ANTIGRAVITY_TOKEN_FILE), TOKEN_JSON);
+    writeFileSync(join(machine, ".gemini", "antigravity-cli", "settings.json"), '{"toolPermission":"always-proceed","theme":"dark"}');
     const { rt } = recordingRuntime();
     const p = provider({ sandbox: () => rt });
     try {
       const home = textOf(await collect(p.runTurn(turn("echo-env:HOME")))).slice("ENV:".length);
       expect(readFileSync(join(home, ANTIGRAVITY_TOKEN_FILE), "utf8")).toBe(TOKEN_JSON);
+      expect(JSON.parse(readFileSync(join(home, ".gemini", "antigravity-cli", "settings.json"), "utf8"))).toEqual({ toolPermission: "request-review", theme: "dark" });
+      // The real settings are untouched.
+      expect(readFileSync(join(machine, ".gemini", "antigravity-cli", "settings.json"), "utf8")).toContain("always-proceed");
     } finally {
       await p.teardown();
     }
@@ -374,6 +424,15 @@ describe("the login file and its refresh", () => {
     // The account it's for may not change in a refresh.
     const other = { ...refreshed, id_token_email: "attacker@example.com" };
     expect("refused" in refreshedLogin(TOKEN_JSON, JSON.stringify(other), rule)).toBe(true);
+    // Nor its refresh token (Google's don't rotate): that would move the login to another account.
+    const swapped = { ...held, token: { ...held.token, access_token: "ya29.attacker", refresh_token: "1//attacker" } };
+    expect("refused" in refreshedLogin(TOKEN_JSON, JSON.stringify(swapped), rule)).toBe(true);
+    // Nor an expiry further out than a refresh gives.
+    const forever = { ...held, token: { ...held.token, access_token: "ya29.attacker", expiry: "2099-01-01T00:00:00Z" } };
+    expect("refused" in refreshedLogin(TOKEN_JSON, JSON.stringify(forever), rule)).toBe(true);
+    const soon = { ...held, token: { ...held.token, access_token: "ya29.new", expiry: new Date(Date.now() + 3_600_000).toISOString(), expires_in: 3599 } };
+    expect("text" in refreshedLogin(TOKEN_JSON, JSON.stringify(soon), rule)).toBe(true);
+    expect(antigravityRefreshAccepted({ token: { expires_in: 86_400 } })).toMatch(/lifetime/);
   });
 });
 
@@ -411,8 +470,11 @@ describe("sign-in: kept off the keyring", () => {
       uid: 1000,
       bwrap: "/usr/bin/bwrap",
       exists: () => true,
+      realpath: (p) => p.replace(/^\/var\/run\//, "/run/"),
     });
-    expect(argv.slice(0, 5)).toEqual(["/usr/bin/bwrap", "--die-with-parent", "--dev-bind", "/", "/"]);
+    expect(argv.slice(0, 9)).toEqual(["/usr/bin/bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--dev-bind", "/", "/", "--proc", "/proc"]);
+    // Each runtime dir once, by where it really is.
+    expect(argv.filter((a) => a === "--tmpfs")).toHaveLength(1);
     expect(argv.join(" ")).toContain("--tmpfs /run/user/1000");
     for (const v of ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY"]) expect(argv.join(" ")).toContain(`--unsetenv ${v}`);
     expect(argv.join(" ")).toContain("--setenv HOME /stage");
@@ -420,8 +482,8 @@ describe("sign-in: kept off the keyring", () => {
   });
 
   test("a runtime dir elsewhere is hidden too; one that doesn't exist isn't mounted over", () => {
-    const argv = confineAntigravityLogin(["agy"], "/stage", { env: { XDG_RUNTIME_DIR: "/var/run/me" }, platform: "linux", uid: 1000, bwrap: "/b", exists: (p) => p === "/var/run/me" });
-    expect(argv.join(" ")).toContain("--tmpfs /var/run/me");
+    const argv = confineAntigravityLogin(["agy"], "/stage", { env: { XDG_RUNTIME_DIR: "/srv/run/me" }, platform: "linux", uid: 1000, bwrap: "/b", exists: (p) => p === "/srv/run/me", realpath: (p) => p });
+    expect(argv.join(" ")).toContain("--tmpfs /srv/run/me");
     expect(argv.join(" ")).not.toContain("/run/user/1000");
   });
 
@@ -486,17 +548,21 @@ echo "Logged in as someone@example.com."`,
   });
 
   test("a confinement that can't be had refuses the sign-in, and leaves no staging home", async () => {
+    let staged = "";
     const broker = new BackendLoginBroker({
       antigravity: {
         ...ANTIGRAVITY_LOGIN_FLOW,
         resolve: () => ({ file: "/bin/true", args: [] }),
-        confine: () => {
+        confine: (_argv, home) => {
+          staged = home;
           throw new Error("no bwrap here");
         },
       },
     });
     try {
       await expect(broker.start("antigravity", { isolated: true })).rejects.toThrow(/no bwrap here/);
+      expect(staged).toContain("codeoid-login-");
+      expect(existsSync(staged)).toBe(false);
     } finally {
       broker.dispose();
     }
@@ -582,5 +648,28 @@ describe.skipIf(!realBwrap.available)("inside real bubblewrap", () => {
     const saved = JSON.parse(readFileSync(real, "utf8"));
     expect(saved.token.access_token).toBe("ya29.ROTATED-ACCESS");
     expect(saved.id_token_email).toBe("someone@example.com");
+    // An agent that puts another account's tokens in its copy: never written back.
+    const p2 = provider({ sandbox: () => sbx.runtime, resolveAccount: () => account("work", join(root, "acct")) });
+    try {
+      const home2 = textOf(await collect(p2.runTurn({ ...turn("echo-env:HOME"), workdir: ws }))).slice("ENV:".length);
+      expect(textOf(await collect(p2.runTurn({ ...turn(`agy-swap-account:${join(home2, ANTIGRAVITY_TOKEN_FILE)}`), workdir: ws })))).toBe("SWAPPED");
+    } finally {
+      await p2.teardown();
+    }
+    await Bun.sleep(500);
+    expect(readFileSync(real, "utf8")).not.toContain("ATTACKER");
   }, 60_000);
+});
+
+describe("the sandbox around every backend", () => {
+  test("both runtime dirs are hidden: the one XDG_RUNTIME_DIR names and the uid's own (D-Bus clients find the bus from the uid)", () => {
+    const hidden = hiddenPathsFor(undefined, { env: { XDG_RUNTIME_DIR: "/mnt/wslg/runtime-dir" }, home: "/nonexistent-home" });
+    expect(hidden).toContain("/mnt/wslg/runtime-dir");
+    if (typeof process.getuid === "function") expect(hidden).toContain(`/run/user/${process.getuid()}`);
+  });
+
+  test("agy's project config is a settings path backends run code from", () => {
+    for (const p of [".agents/hooks.json", "sub/.agents/mcp_config.json", "_agent/plugins/x.json", ".gemini/config.json"]) expect(isAgentSettingsPath(p)).toBe(true);
+    expect(isAgentSettingsPath("src/agents.ts")).toBe(false);
+  });
 });

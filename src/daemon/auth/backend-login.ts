@@ -51,6 +51,7 @@ import { resolveCodexCommand } from "../providers/codex/resolve.js";
 import { isCodexCredentialVar } from "../account-apply.js";
 import { resolveAntigravityCommand } from "../providers/antigravity/resolve.js";
 import { confineAntigravityLogin } from "../providers/antigravity/login-confinement.js";
+import { antigravityCredentials } from "../sandbox/backend-home.js";
 import { daemonTempDir, sandboxRootsIn } from "../sandbox/root.js";
 
 /** Longest we hold a started attempt open before killing it. */
@@ -125,6 +126,12 @@ export interface LoginFlow {
    * handed back to be kept as the account's.
    */
   credentialFiles?: readonly string[];
+  /**
+   * Whether the first credential file's content is a whole credential yet —
+   * a sign-in isn't done while the command is still writing it. Absent: its
+   * being there is enough.
+   */
+  credentialComplete?(content: string): boolean;
   /** Only a named account may sign in this way — there is no daemon-wide login to replace. */
   isolatedOnly?: boolean;
   /**
@@ -251,15 +258,17 @@ export const ANTIGRAVITY_LOGIN_FLOW: LoginFlow = {
   failurePattern: /couldn't log in|token exchange failed|invalid_grant/i,
   codeHint: "Sign in with Google, then paste the code the page shows — or the full address of that page.",
   extractSecret: () => null,
-  envPrefixes: ["AGY_", "LC_"],
-  // Nothing of the daemon's own: an API key would make it a different credential.
+  envPrefixes: ["LC_"],
+  // Nothing of the daemon's own: a key, ADC or an agy variable (its account,
+  // gateway, CA) would make it a different credential or endpoint.
   stripCredentials: (env) => {
     const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(env)) if (!/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|AGY_ADC_AUTH)$/.test(k)) out[k] = v;
+    for (const [k, v] of Object.entries(env)) if (!/^(?:AGY_|ANTIGRAVITY_|GEMINI_|GOOGLE_)/.test(k)) out[k] = v;
     return out;
   },
   homeEnv: (home) => ({ HOME: home }),
   credentialFiles: [ANTIGRAVITY_TOKEN_FILE],
+  credentialComplete: antigravityCredentials,
   isolatedOnly: true,
   confine: (argv, home) => {
     try {
@@ -282,7 +291,7 @@ export function redact(text: string): string {
     .replace(/sk-ant-[A-Za-z0-9]+-[A-Za-z0-9_-]{8,}/g, "«redacted»")
     .replace(/sk-[A-Za-z0-9_-]{20,}/g, "«redacted»")
     // Google: an authorization code (`4/0A…`), an access token (`ya29.…`), a refresh token (`1//…`).
-    .replace(/\b4\/0[A-Za-z0-9_-]{20,}/g, "«redacted»")
+    .replace(/\b4(?:\/|%2[Ff])0[A-Za-z0-9_-]{20,}/g, "«redacted»")
     .replace(/\bya29\.[A-Za-z0-9._-]{20,}/g, "«redacted»")
     .replace(/\b1\/\/[A-Za-z0-9_-]{20,}/g, "«redacted»");
 }
@@ -536,10 +545,19 @@ export class BackendLoginBroker {
     };
   }
 
-  /** Has the command written the file that proves the sign-in (file-credential flows)? */
+  /** Has the command written the file that proves the sign-in (file-credential flows) — all of it? */
   #credentialReady(attempt: Attempt): boolean {
     const first = attempt.flow.credentialFiles?.[0];
-    return first !== undefined && attempt.isolatedDir !== undefined && existsSync(join(attempt.isolatedDir, first));
+    if (first === undefined || attempt.isolatedDir === undefined) return false;
+    const at = join(attempt.isolatedDir, first);
+    if (!existsSync(at)) return false;
+    const complete = attempt.flow.credentialComplete;
+    if (!complete) return true;
+    try {
+      return complete(readFileSync(at, "utf8"));
+    } catch {
+      return false;
+    }
   }
 
   /** The credential files the command wrote, or null when the first (required) one is missing. */
