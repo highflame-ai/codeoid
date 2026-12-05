@@ -124,6 +124,7 @@ const ANY_KIND_LABEL: Record<AccountInfo["kind"], string> = {
   gateway: "gateway",
   "api-key": "API key",
   "chatgpt-login": "ChatGPT sign-in",
+  "antigravity-login": "Google sign-in (Antigravity)",
   "api-keys": "provider keys",
   bedrock: "Amazon Bedrock",
 };

@@ -1064,6 +1064,17 @@ const ProvidersSchema = z
         command: z.string().default("gemini"),
       })
       .default({ enabled: true, command: "gemini" }),
+    /**
+     * Google's Antigravity CLI (`agy`) over ACP (`agy acp`): a Google AI
+     * Pro/Ultra subscription. Registered only when the binary is found.
+     */
+    antigravity: z
+      .object({
+        enabled: z.boolean().default(true),
+        /** Binary to spawn — override for a wrapper script or absolute path. */
+        command: z.string().default("agy"),
+      })
+      .default({ enabled: true, command: "agy" }),
     /** Alibaba Qwen Code, driven in-process via `@qwen-code/sdk`. */
     qwen: z
       .object({
@@ -1172,6 +1183,7 @@ const ProvidersSchema = z
     pi: { enabled: true, command: "pi" },
     codex: { enabled: true, command: "codex" },
     geminiCli: { enabled: true, command: "gemini" },
+    antigravity: { enabled: true, command: "agy" },
     qwen: { enabled: true },
     llamacpp: { enabled: false, baseUrl: "http://127.0.0.1:8080/v1", apiKey: "sk-local", mcpServers: [] },
     opencode: { enabled: true, command: "opencode", hostedModels: false },
@@ -1787,6 +1799,10 @@ export interface CodeoidConfig {
       command: string;
     };
     geminiCli: {
+      enabled: boolean;
+      command: string;
+    };
+    antigravity: {
       enabled: boolean;
       command: string;
     };

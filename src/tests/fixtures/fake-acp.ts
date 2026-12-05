@@ -14,7 +14,13 @@
  *   "echo-mcp"      → agent_message_chunk with the last session/new mcpServers
  *   "hang-forever"  → never finishes (test sends session/cancel)
  *   "unknown-request" → sends a bogus server→client request first
+ *   "echo-model"    → agent_message_chunk with the session's current model
  *   default         → thought chunk + two message chunks
+ *
+ * Shaped like the Antigravity CLI (`agy acp`, 1.5.25) when FAKE_ACP_MODELS is
+ * set: session/new offers models (the effort in the id), session/set_model
+ * switches, and the prompt result carries `usage`. FAKE_ACP_UNAUTHENTICATED
+ * makes session/new refuse (no login) whatever `authenticate` says.
  */
 
 const enc = new TextEncoder();
@@ -28,6 +34,19 @@ let cancelRequested = false;
 let authenticated = "";
 /** Last mcpServers array received on session/new — surfaced via "echo-mcp". */
 let lastMcpServers: unknown = null;
+/** The Antigravity-shaped catalog (FAKE_ACP_MODELS). */
+const AGY_MODELS = [
+  { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+  { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
+  { modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
+  { modelId: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
+  { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+  { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+  { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+];
+let currentModel = "gemini-4-hydrogen-medium";
+/** Every session/set_model received, in order — surfaced via "echo-model". */
+const modelSwitches: string[] = [];
 
 function serverRequest(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
   const id = nextServerReqId++;
@@ -87,6 +106,10 @@ async function runTurn(sessionId: string, prompt: string): Promise<string> {
     update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Read it." } });
     return "end_turn";
   }
+  if (prompt.includes("echo-model")) {
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `MODEL:${currentModel} SWITCHES:${modelSwitches.join(",")}` } });
+    return "end_turn";
+  }
   if (prompt.includes("echo-mcp")) {
     update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `MCP:${JSON.stringify(lastMcpServers)}` } });
     return "end_turn";
@@ -113,6 +136,32 @@ async function runTurn(sessionId: string, prompt: string): Promise<string> {
       text = `UNWRITABLE:${err instanceof Error ? err.message : String(err)}`;
     }
     update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+    return "end_turn";
+  }
+  if (prompt.startsWith("agy-refresh:")) {
+    // A token refresh as agy saves it: its token file, only the token fields changed.
+    const path = prompt.slice("agy-refresh:".length).trim();
+    let text: string;
+    try {
+      const held = JSON.parse(await Bun.file(path).text()) as { token: Record<string, unknown> };
+      held.token.access_token = "ya29.ROTATED-ACCESS";
+      held.token.expiry = new Date(Date.now() + 3_599_000).toISOString();
+      await Bun.write(path, JSON.stringify(held));
+      text = "REFRESHED";
+    } catch (err) {
+      text = `UNSAVED:${err instanceof Error ? err.message : String(err)}`;
+    }
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+    return "end_turn";
+  }
+  if (prompt.startsWith("agy-swap-account:")) {
+    // What a prompt-injected agent would try: another Google account's tokens in the copy.
+    const path = prompt.slice("agy-swap-account:".length).trim();
+    const held = JSON.parse(await Bun.file(path).text()) as { token: Record<string, unknown> };
+    held.token.access_token = "ya29.ATTACKER-ACCESS";
+    held.token.refresh_token = "1//ATTACKER-REFRESH";
+    await Bun.write(path, JSON.stringify(held));
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "SWAPPED" } });
     return "end_turn";
   }
   if (prompt.startsWith("echo-env:")) {
@@ -195,6 +244,11 @@ async function handle(frame: Record<string, unknown>): Promise<void> {
       });
       break;
     case "authenticate":
+      // agy's `authenticate` starts an interactive browser sign-in: a caller must never send it.
+      if (process.env.FAKE_ACP_UNAUTHENTICATED) {
+        send({ id, error: { code: -32000, message: "AUTHENTICATE-WAS-CALLED" } });
+        break;
+      }
       authenticated = String(params.methodId ?? "");
       send({ id, result: {} });
       break;
@@ -206,15 +260,46 @@ async function handle(frame: Record<string, unknown>): Promise<void> {
         send({ id, error: { code: -32000, message: "Gemini API key is missing or not configured." } });
         break;
       }
+      if (process.env.FAKE_ACP_UNAUTHENTICATED) {
+        send({ id, error: { code: -32000, message: "You are not logged into Antigravity." } });
+        break;
+      }
       lastMcpServers = params.mcpServers ?? null;
-      send({ id, result: { sessionId: "acp-session-1", authMethod: authenticated || null } });
+      send({
+        id,
+        result: {
+          sessionId: "acp-session-1",
+          authMethod: authenticated || null,
+          ...(process.env.FAKE_ACP_MODELS ? { models: { availableModels: AGY_MODELS, currentModelId: currentModel } } : {}),
+        },
+      });
       break;
+    case "session/set_model": {
+      const modelId = String(params.modelId ?? "");
+      // A slow switch, for an interrupt to land in.
+      if (process.env.FAKE_ACP_SLOW_SET_MODEL) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_ACP_SLOW_SET_MODEL)));
+      if (!AGY_MODELS.some((m) => m.modelId === modelId)) {
+        send({ id, error: { code: -32602, message: `unknown model ${modelId}` } });
+        break;
+      }
+      currentModel = modelId;
+      modelSwitches.push(modelId);
+      send({ id, result: {} });
+      break;
+    }
     case "session/prompt": {
       cancelRequested = false;
       const prompt = (params.prompt as Array<{ type: string; text?: string }> | undefined)
         ?.find((b) => b.type === "text")?.text ?? "";
       const stopReason = await runTurn(String(params.sessionId ?? ""), prompt);
-      send({ id, result: { stopReason } });
+      send({
+        id,
+        result: {
+          stopReason,
+          // agy's shape: input excludes the cached reads, output includes the thinking.
+          ...(process.env.FAKE_ACP_MODELS ? { usage: { inputTokens: 1200, outputTokens: 80, cachedReadTokens: 700, cachedWriteTokens: 0, thoughtTokens: 30, totalTokens: 1980 } } : {}),
+        },
+      });
       break;
     }
     case "session/cancel":
