@@ -60,6 +60,47 @@ export interface ClaudeTempDirs {
   commands: string;
 }
 
+/**
+ * The longest path a unix socket's `bind` takes on Linux: `sun_path` is 108
+ * bytes and a path may fill it without a terminating NUL (measured against the
+ * CLI's `socat`: sandbox-claude-real.test.ts).
+ */
+export const UNIX_SOCKET_PATH_MAX = 108;
+
+/**
+ * The longest socket path Claude Code's Linux sandbox makes in its temp dir,
+ * past the dir itself: `/claude-socks-<16 hex>.sock`, made when its SOCKS
+ * proxy has a port of its own (its HTTP bridge, `claude-http-…`, always made,
+ * is one shorter). It joins the name to `os.tmpdir()`, which
+ * is the `TMPDIR` or `CLAUDE_CODE_TMPDIR` codeoid hands it, and has `socat`
+ * listen there; a path past {@link UNIX_SOCKET_PATH_MAX} makes `socat` fail,
+ * and every command then fails with "Failed to create bridge sockets".
+ */
+export const CLAUDE_SOCKET_SUFFIX_MAX = "/claude-socks-0123456789abcdef.sock".length;
+
+/**
+ * Why the CLI's sockets wouldn't fit under these temp dirs, or null when they
+ * do. Checked where the dirs are made, so a long daemon temp dir is refused
+ * with its cause rather than every command failing later without one.
+ *
+ * Linux only: the socket bridge is the CLI's bubblewrap path. On macOS its
+ * sandbox is Seatbelt, which binds no sockets there, and the default temp dir
+ * (`/var/folders/…/T/`) is long enough that applying the check would refuse
+ * every native session that works today.
+ */
+export function claudeTempSocketProblem(t: Pick<ClaudeTempDirs, "cli" | "root">, platform: NodeJS.Platform = process.platform): string | null {
+  if (platform !== "linux") return null;
+  for (const dir of [t.cli, t.root]) {
+    const longest = Buffer.byteLength(dir) + CLAUDE_SOCKET_SUFFIX_MAX;
+    if (longest > UNIX_SOCKET_PATH_MAX)
+      return (
+        `Claude Code's sandbox can't make its sockets under ${dir}: their paths would be ${longest} bytes, ` +
+        `past the ${UNIX_SOCKET_PATH_MAX}-byte limit of a unix socket. Start the daemon with a shorter TMPDIR (e.g. /tmp).`
+      );
+  }
+  return null;
+}
+
 /** The CLI's environment for {@link ClaudeTempDirs}. */
 export function claudeTempEnv(t: ClaudeTempDirs): Record<string, string> {
   return { TMPDIR: t.root, CLAUDE_CODE_TMPDIR: t.cli };
