@@ -49,6 +49,8 @@ import { stripClaudeCredentials } from "../claude-accounts.js";
 import { buildSubprocessEnv } from "../providers/env.js";
 import { resolveCodexCommand } from "../providers/codex/resolve.js";
 import { isCodexCredentialVar } from "../account-apply.js";
+import { resolveAntigravityCommand } from "../providers/antigravity/resolve.js";
+import { confineAntigravityLogin } from "../providers/antigravity/login-confinement.js";
 import { daemonTempDir, sandboxRootsIn } from "../sandbox/root.js";
 
 /** Longest we hold a started attempt open before killing it. */
@@ -125,6 +127,13 @@ export interface LoginFlow {
   credentialFiles?: readonly string[];
   /** Only a named account may sign in this way — there is no daemon-wide login to replace. */
   isolatedOnly?: boolean;
+  /**
+   * Wrap the command's argv (an isolated login) in what keeps it writing only
+   * into its staging `home` — for a CLI that would otherwise store the login
+   * somewhere machine-wide (a keyring). Throws when that can't be guaranteed
+   * here: the sign-in is refused rather than run unconfined.
+   */
+  confine?(argv: readonly string[], home: string): string[];
 }
 
 const require_ = createRequire(import.meta.url);
@@ -220,16 +229,62 @@ export const CODEX_LOGIN_FLOW: LoginFlow = {
   isolatedOnly: true,
 };
 
+/** Where `agy` writes its login when it can't reach a keyring, relative to its HOME. */
+export const ANTIGRAVITY_TOKEN_FILE = ".gemini/antigravity-cli/antigravity-oauth-token";
+
+/**
+ * `agy acp --login` against the account's staging HOME, confined so it can't
+ * reach the keyring (login-confinement.ts) and writes its token file there.
+ * It prints a Google authorize link, reads the code (or the URL of the page
+ * the user lands on) from stdin, prints "Logged in as <email>." and exits 0;
+ * a bad code: `couldn't log in: token exchange failed: …`, exit 1. Verified
+ * headless (agy 1.5.25).
+ */
+export const ANTIGRAVITY_LOGIN_FLOW: LoginFlow = {
+  backend: "antigravity",
+  mode: "code",
+  resolve() {
+    const r = resolveAntigravityCommand(undefined);
+    return r ? { file: r.command, args: ["acp", "--login"] } : null;
+  },
+  urlPattern: /https:\/\/accounts\.google\.com\/o\/oauth2\/[A-Za-z0-9/_.~-]*\?[A-Za-z0-9_=&%.~+-]+/g,
+  failurePattern: /couldn't log in|token exchange failed|invalid_grant/i,
+  codeHint: "Sign in with Google, then paste the code the page shows — or the full address of that page.",
+  extractSecret: () => null,
+  envPrefixes: ["AGY_", "LC_"],
+  // Nothing of the daemon's own: an API key would make it a different credential.
+  stripCredentials: (env) => {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(env)) if (!/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|AGY_ADC_AUTH)$/.test(k)) out[k] = v;
+    return out;
+  },
+  homeEnv: (home) => ({ HOME: home }),
+  credentialFiles: [ANTIGRAVITY_TOKEN_FILE],
+  isolatedOnly: true,
+  confine: (argv, home) => {
+    try {
+      return confineAntigravityLogin(argv, home);
+    } catch (err) {
+      throw new BackendLoginError(err instanceof Error ? err.message : String(err));
+    }
+  },
+};
+
 const FLOWS: Record<LoginBackend, LoginFlow> = {
   claude: CLAUDE_LOGIN_FLOW,
   codex: CODEX_LOGIN_FLOW,
+  antigravity: ANTIGRAVITY_LOGIN_FLOW,
 };
 
 /** Anything credential-shaped, gone — applied to every string that leaves here. */
 export function redact(text: string): string {
   return text
     .replace(/sk-ant-[A-Za-z0-9]+-[A-Za-z0-9_-]{8,}/g, "«redacted»")
-    .replace(/sk-[A-Za-z0-9_-]{20,}/g, "«redacted»");
+    .replace(/sk-[A-Za-z0-9_-]{20,}/g, "«redacted»")
+    // Google: an authorization code (`4/0A…`), an access token (`ya29.…`), a refresh token (`1//…`).
+    .replace(/\b4\/0[A-Za-z0-9_-]{20,}/g, "«redacted»")
+    .replace(/\bya29\.[A-Za-z0-9._-]{20,}/g, "«redacted»")
+    .replace(/\b1\/\/[A-Za-z0-9_-]{20,}/g, "«redacted»");
 }
 
 export class BackendLoginError extends Error {}
@@ -354,7 +409,8 @@ export class BackendLoginBroker {
     let input: PtyInput;
     try {
       if (isolatedDir) flow.prepareHome?.(isolatedDir);
-      ({ child, input } = spawnUnderPty(resolved.file, resolved.args, flow, isolatedDir));
+      const [file, ...args] = isolatedDir && flow.confine ? flow.confine([resolved.file, ...resolved.args], isolatedDir) : [resolved.file, ...resolved.args];
+      ({ child, input } = spawnUnderPty(file!, args, flow, isolatedDir));
     } catch (err) {
       if (isolatedDir) rmSync(isolatedDir, { recursive: true, force: true });
       throw err;
@@ -469,7 +525,7 @@ export class BackendLoginBroker {
     if (!attempt.exited) await waitFor(attempt, 3_000, () => attempt.exited).catch(() => {});
     const files = this.#collectFiles(attempt);
     const rejected = attempt.flow.failurePattern.test(attempt.transcript);
-    const reason = rejected ? redact(vendorReason(attempt.transcript)) : null;
+    const reason = rejected ? redact(vendorReason(attempt.transcript, attempt.flow.failurePattern)) : null;
     const exitCode = attempt.exitCode;
     this.#dispose(attempt);
     if (files && !rejected) return { ok: true, files, ...(isolated ? { isolated: true } : {}) };
@@ -604,7 +660,7 @@ export class BackendLoginBroker {
       return { ok: false, error: `The ${attempt.backend} sign-in did not complete. Start again.` };
     }
     if (rejected) {
-      return { ok: false, error: `${redact(vendorReason(since))} Start the sign-in again.` };
+      return { ok: false, error: `${redact(vendorReason(since, attempt.flow.failurePattern))} Start the sign-in again.` };
     }
     // Exited with no credential in the output: trust the exit status. A command
     // that stores its credential on disk (and prints nothing) lands here, and
@@ -898,15 +954,18 @@ function append(attempt: Attempt, chunk: string): void {
   attempt.dropped += cut;
 }
 
-/** The vendor's own last words, stripped of terminal noise, for an error we show. */
-function vendorReason(text: string): string {
-  const plain = stripAnsi(text);
-  const line = plain
+/**
+ * The vendor's own last words, stripped of terminal noise, for an error we
+ * show: the line its failure pattern matched (not every vendor says "error":
+ * agy says "couldn't log in: …"), else one that says error.
+ */
+function vendorReason(text: string, failure?: RegExp): string {
+  const lines = stripAnsi(text)
     .split("\n")
     .map((l) => l.trim())
-    .filter(Boolean)
-    .find((l) => /error/i.test(l));
-  return line ?? "The provider rejected that code.";
+    .filter(Boolean);
+  const matched = failure ? lines.find((l) => new RegExp(failure.source, failure.flags.replace("g", "")).test(l)) : undefined;
+  return matched ?? lines.find((l) => /error/i.test(l)) ?? "The provider rejected that code.";
 }
 
 function lastLine(text: string): string {

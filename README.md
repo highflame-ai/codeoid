@@ -259,7 +259,7 @@ Rule of thumb: reach for Omnigent when you need OS-level isolation and the broad
 
 **Claude is the default and always available.** Every other backend is opt-in and auto-detected:
 
-- **CLI backends** (`codex`, `gemini-cli`, `pi`) run their own agent CLI. **Codex** and **pi** authenticate with their own login (your existing Codex / pi subscription); **`gemini-cli`** uses a Gemini API key or Vertex. `gemini-cli` and `pi` ship **bundled** with Codeoid (no separate install); `codex` you install yourself.
+- **CLI backends** (`codex`, `gemini-cli`, `antigravity`, `pi`) run their own agent CLI. **Codex** and **pi** authenticate with their own login (your existing Codex / pi subscription); **`antigravity`** with a Google AI Pro/Ultra subscription through Google's Antigravity CLI; **`gemini-cli`** uses a Gemini API key or Vertex. `gemini-cli` and `pi` ship **bundled** with Codeoid (no separate install); `codex` and `antigravity` you install yourself.
 - **In-daemon API backends** (`openai`, `gemini`) register only when their **API key** is set in `~/.codeoid/.env`. These bill against the key, not a subscription.
 
 Pick a backend per session with `codeoid new <name> --provider <id>`, or switch a live session with `/provider <id>`.
@@ -290,9 +290,9 @@ You can also enter `/provider oai:gpu-box` or `/model <id>` directly.
 `/new` (Ctrl-N) includes provider and account choices: Tab changes fields, arrow keys change a choice, and Enter creates the session.
 The account field lists the accounts of the provider you selected, and appears only for a backend that takes accounts.
 
-> **Gemini needs an API key (or Vertex) — a consumer Google (AI Pro/Ultra) subscription can't be used with Codeoid.**
-> Both Gemini backends authenticate with `GEMINI_API_KEY` / `GOOGLE_API_KEY` (from [AI Studio](https://aistudio.google.com/apikey)) or Vertex.
-> The difference is capability: `gemini-cli` runs the full Gemini CLI over ACP (streaming + its own tools/MCP), while `gemini` is a lightweight in-daemon API client.
+> **A consumer Google (AI Pro/Ultra) subscription runs on the `antigravity` backend** (Google's Antigravity CLI, below).
+> The two Gemini backends authenticate with `GEMINI_API_KEY` / `GOOGLE_API_KEY` (from [AI Studio](https://aistudio.google.com/apikey)) or Vertex.
+> The difference between those is capability: `gemini-cli` runs the full Gemini CLI over ACP (streaming + its own tools/MCP), while `gemini` is a lightweight in-daemon API client.
 
 <details>
 <summary><b>Claude</b> — default, always on (Anthropic)</summary>
@@ -315,6 +315,20 @@ Runs the full Gemini CLI over ACP — streaming plus its own tools/MCP — so it
 - **No install needed** — Codeoid **bundles the Gemini CLI**; at runtime it uses `gemini` from your `PATH` if present, otherwise its bundled copy.
 
 Override the binary with `providers.geminiCli.command`, or disable it with `providers.geminiCli.enabled: false` in `config.json`. Driven over ACP (`gemini --acp`).
+</details>
+
+<details>
+<summary><b>Antigravity</b> (<code>antigravity</code>) — a Google AI Pro/Ultra subscription, through Google's Antigravity CLI</summary>
+
+Runs Google's own Antigravity CLI (`agy`) over ACP (`agy acp`): your subscription's models — Gemini 4, and the Claude models Antigravity offers — with agy's own agent and tools, each tool call through Codeoid's approvals.
+
+1. Install the **Antigravity CLI** with Google's installer ([antigravity.google/download](https://antigravity.google/download)); it puts `agy` in `~/.local/bin`, which Codeoid looks in even when that isn't on the daemon's `PATH`.
+2. **Unsandboxed sessions** use agy's own login — run `agy` once and sign in.
+3. **Sandboxed sessions** need a named account: `codeoid account login work --backend antigravity` (or Settings → Accounts). Your own agy login lives in the desktop keyring, which the sandbox hides; the account's sign-in is kept as agy's token file in the account's own home, and a sandboxed session gets a private copy of it. Signing in needs Linux with bubblewrap — Codeoid runs the sign-in with the keyring hidden, so it can never replace your own login.
+
+Models are listed once a session starts. Pick one with `/model gemini-4-hydrogen` (or a full id such as `claude-opus-5-5-high`); the thinking effort picks agy's variant of it (low…xhigh) from the next turn.
+Google's [Antigravity terms](https://antigravity.google/terms) allow running the unmodified CLI from another harness through its supported interfaces (ACP is one); Codeoid only starts Google's binary and never reads or reuses its login.
+Override the binary with `providers.antigravity.command`, disable with `providers.antigravity.enabled: false`.
 </details>
 
 <details>
@@ -350,7 +364,7 @@ A lightweight in-daemon backend that talks to the Gemini API. Set `GOOGLE_API_KE
 
 ### Accounts
 
-Every backend that takes credentials can hold several named accounts: Claude subscriptions, gateways and API keys, ChatGPT sign-ins or API keys for Codex, and API keys for the Gemini CLI, OpenAI, Gemini, Qwen, pi, llama.cpp and each `oai:<name>` endpoint.
+Every backend that takes credentials can hold several named accounts: Claude subscriptions, gateways and API keys, ChatGPT sign-ins or API keys for Codex, Google sign-ins for Antigravity, and API keys for the Gemini CLI, OpenAI, Gemini, Qwen, pi, llama.cpp and each `oai:<name>` endpoint.
 An account is only the credential, so a session switched to another account keeps its conversation.
 Each backend has a built-in `default` account (the daemon's own login or environment) and a daemon default that sessions follow unless they pin one.
 A change applies from the session's next turn.
@@ -358,7 +372,7 @@ See [docs/backend-accounts-design.md](docs/backend-accounts-design.md) for what 
 
 ```bash
 codeoid account ls [--backend <id>]                  # names and kinds per backend — never a key
-codeoid account login work --backend codex           # sign in (claude or codex); --replace to redo one
+codeoid account login work --backend codex           # sign in (claude, codex or antigravity); --replace to redo one
 codeoid account add-key team --backend qwen --base-url dashscope-intl   # key asked for without echo
 codeoid account add-key box-key --backend oai:gpu-box --header x-team --no-key
 codeoid account add-key keys --backend pi --key-var OPENROUTER_API_KEY
@@ -389,7 +403,7 @@ Listing accounts requires `settings:read`; adding, removing, signing in, setting
        alt="Codeoid architecture: stateless clients (Terminal TUI, Web UI, Telegram) attach to one Bun daemon that owns every session — Session Manager, Memory Engine, MCP server and ZeroID client — driving a provider backend per session over SQLite memory, with a ZeroID identity stamped on every action.">
 </p>
 <p align="center">
-  <sub>Claude is the default backend; Codex, Gemini, OpenAI, pi, and the Gemini CLI plug into the same session interface.</sub>
+  <sub>Claude is the default backend; Codex, Gemini, OpenAI, pi, the Gemini CLI and Antigravity plug into the same session interface.</sub>
 </p>
 
 In one Bun process the daemon brokers everything between your clients and Claude, and owns three subsystems:
@@ -420,7 +434,7 @@ Full detail — keybindings, slash commands, ranking weights, rotation threshold
 
 **Sessions & control**
 
-- **[Multiple harnesses](docs/FEATURES.md#harnesses)** — Claude Code by default; Codex, Gemini, OpenAI, pi, and the Gemini CLI drop in behind one provider interface. Fork a session onto a different backend and it resumes with the full conversation.
+- **[Multiple harnesses](docs/FEATURES.md#harnesses)** — Claude Code by default; Codex, Gemini, OpenAI, pi, the Gemini CLI and Antigravity drop in behind one provider interface. Fork a session onto a different backend and it resumes with the full conversation.
 - **[Parallel sessions + git worktrees](docs/FEATURES.md#parallel-sessions--git-worktrees)** — run features side by side; branches share one workspace memory, anchored on `git-common-dir`.
 - **[Execution modes](docs/FEATURES.md#execution-modes)** — `guarded` / `interactive` / `autonomous`, the last with a write-action budget that reverts to guarded when spent.
 - **[Mid-turn streaming input](docs/FEATURES.md#mid-turn-streaming-input-vscode-parity)** — send a follow-up while Claude is still responding; `now` / `next` / `later` priority.

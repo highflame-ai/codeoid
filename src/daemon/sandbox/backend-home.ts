@@ -121,6 +121,16 @@ export function oauthCredentials(text: string): boolean {
   return !!o && str(o.access_token) && str(o.refresh_token);
 }
 
+/**
+ * The Antigravity CLI's `antigravity-oauth-token` (its file store, used when
+ * no keyring is reachable): `{ token: { access_token, refresh_token, … },
+ * auth_method, id_token_email }`.
+ */
+export function antigravityCredentials(text: string): boolean {
+  const t = jsonObject(text)?.token;
+  return obj(t) && str(t.access_token) && str(t.refresh_token);
+}
+
 /** Larger files aren't copied (databases, logs): the backend starts without them. */
 export const COPY_LIMIT = 1024 * 1024;
 
@@ -257,6 +267,25 @@ export const QWEN_HOME_LAYOUT: BackendHomeLayout = {
   refreshable: { "oauth_creds.json": { valid: oauthCredentials, tokens: ["access_token", "refresh_token", "id_token", "expiry_date", "token_type"] } },
   shared: ["projects", "tmp"],
   code: ["extensions", "commands", "skills", "agents"],
+};
+
+/**
+ * The Antigravity CLI's `~/.gemini/antigravity-cli`. Its login is the token
+ * file, which it writes only when it can't reach a keyring — which inside the
+ * sandbox it never can (the session's runtime dir is hidden), so it is the
+ * only login a sandboxed `agy` has. `conversations` and `brain` hold its
+ * chats; `plugins` and `skills` the code it loads.
+ */
+export const ANTIGRAVITY_HOME_LAYOUT: BackendHomeLayout = {
+  login: ["antigravity-oauth-token"],
+  refreshable: {
+    "antigravity-oauth-token": {
+      valid: antigravityCredentials,
+      tokens: ["token.access_token", "token.refresh_token", "token.expiry", "token.expires_in", "token.token_type"],
+    },
+  },
+  shared: ["conversations", "brain"],
+  code: ["plugins", "skills"],
 };
 
 /** What a private home gives the backend's sandbox. */

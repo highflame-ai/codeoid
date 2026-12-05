@@ -95,7 +95,7 @@ CODEOID_IDLE_RELEASE_MINUTES=30         # minutes idle before a session's backen
                                         #   running) are stopped; the next message resumes it
                                         #   and re-reads project MCP/hook files (#451). 0 = keep.
 CODEOID_DEFAULT_PROVIDER=claude         # backend for sessions created without --provider
-                                        #   (claude | codex | pi | qwen | gemini-cli | opencode | openai |
+                                        #   (claude | codex | pi | qwen | gemini-cli | antigravity | opencode | openai |
                                         #    gemini | llamacpp — see docs/local-models.md, docs/opencode.md).
                                         #   An unknown, disabled or uninstalled backend stops the
                                         #   daemon at startup. Resumed sessions and the conductor
@@ -709,6 +709,7 @@ The design is in [backend-accounts-design.md](backend-accounts-design.md).
 ```bash
 codeoid account login work --backend codex          # ChatGPT sign-in: open the link, enter the code shown
 codeoid account add-key personal --backend gemini-cli   # a Gemini API key, asked for without echo
+codeoid account login ultra --backend antigravity   # Google AI Pro/Ultra: open the link, paste back the code (Linux + bubblewrap)
 codeoid account add-key team --backend qwen --base-url bailian-plan-intl   # a Coding Plan key, asked for without echo
 codeoid account add-key team --backend openai
 codeoid account add-key team --backend pi --key-var OPENROUTER_API_KEY     # pi: one or more provider keys
@@ -726,6 +727,7 @@ What each backend's account is:
 |---|---|---|
 | `codex` | ChatGPT sign-in, API key | its own `CODEX_HOME` |
 | `gemini-cli` | API key | its own `GEMINI_CLI_HOME`, selecting API-key auth |
+| `antigravity` | Google sign-in | a private copy of agy's token file, in the session's sandbox only |
 | `openai`, `gemini`, `llamacpp` | API key | the request's key, every turn |
 | `qwen` | API key with its endpoint (a preset or a URL) | the key and base URL of the query |
 | `pi` | provider keys (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, …) | those variables, without pi's own stored logins |
@@ -748,8 +750,10 @@ A named Qwen account does the same for `.qwen/settings.json` (a `modelProviders`
 A backend's default account can't be removed until you set another default (`codeoid account default <name> --backend <id>`, or `default`), so the sessions following it never move to another credential.
 
 **Signing in never touches your own login.**
-`codeoid account login` runs the vendor's own command (`claude setup-token`, `codex login --device-auth`) against a staging directory, and only a completed sign-in becomes the account's.
-A Gemini CLI account is an API key: a consumer Google (AI Pro/Ultra) subscription can't be used with codeoid, so there is no Google sign-in.
+`codeoid account login` runs the vendor's own command (`claude setup-token`, `codex login --device-auth`, `agy acp --login`) against a staging directory, and only a completed sign-in becomes the account's.
+An Antigravity sign-in also runs with the desktop session's runtime dir (its keyring and D-Bus) hidden: agy keeps its login in the keyring whenever it can reach one, so without this it would replace your own Antigravity login; where codeoid can't hide it (off Linux, no bubblewrap, an abstract session bus) the sign-in is refused.
+An Antigravity account runs only in a sandboxed session: outside the sandbox agy reads the keyring's login before the account's file, so codeoid refuses rather than run on another credential.
+A Gemini CLI account is an API key: the Gemini CLI can't use a consumer Google (AI Pro/Ultra) subscription — the Antigravity backend can.
 An existing account is only replaced with `--replace`.
 
 **A key-only backend needs no key in the environment** once it has an account: OpenAI and Gemini appear as backends as soon as one is added.

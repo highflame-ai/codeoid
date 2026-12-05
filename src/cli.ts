@@ -52,6 +52,8 @@ import {
   type RoutineSpecWire,
   ENDPOINT_TEMPLATES,
   endpointTemplate,
+  LOGIN_CAPABLE_BACKENDS,
+  type LoginBackend,
   routineFirePath,
 } from "./protocol/types.js";
 import { ALL_SCOPES_STRING } from "./protocol/scopes.js";
@@ -608,7 +610,7 @@ async function accountRequest(build: (id: string) => ClientMessage, onOk?: (resp
 }
 
 const backendOption = "--backend <id>";
-const backendHelp = "the backend the account is for: claude, codex, gemini-cli, openai, gemini, qwen, pi, llamacpp, or oai:<endpoint> (default: claude)";
+const backendHelp = "the backend the account is for: claude, codex, gemini-cli, antigravity, openai, gemini, qwen, pi, llamacpp, or oai:<endpoint> (default: claude)";
 
 account
   .command("ls")
@@ -619,12 +621,16 @@ account
 account
   .command("login <name>")
   .description(
-    "Sign in as account <name>: a Claude Pro/Max subscription (claude setup-token), or a ChatGPT account for codex (device code). Never touches your own login.",
+    "Sign in as account <name>: a Claude Pro/Max subscription (claude setup-token), a ChatGPT account for codex (device code), or a Google AI Pro/Ultra subscription for antigravity (agy, Linux with bubblewrap). Never touches your own login.",
   )
-  .option(backendOption, "claude (default) or codex")
+  .option(backendOption, "claude (default), codex or antigravity")
   .option("--replace", "replace an existing account of that name")
   .action(async (name: string, o: { backend?: string; replace?: boolean }) => {
-    const backend = (o.backend ?? "claude") as "claude" | "codex";
+    const backend = (o.backend ?? "claude") as LoginBackend;
+    if (!LOGIN_CAPABLE_BACKENDS.includes(backend)) {
+      console.error(`Error: ${backend} has no sign-in — one of: ${LOGIN_CAPABLE_BACKENDS.join(", ")}`);
+      process.exit(1);
+    }
     const config = loadConfig();
     const client = new TerminalClient(config);
     await client.connect();
@@ -1156,7 +1162,7 @@ program
   )
   .option(
     "--provider <id>",
-    "Agent backend for this session (claude | codex | gemini-cli | pi | openai | gemini). Default: the daemon's default.",
+    "Agent backend for this session (claude | codex | gemini-cli | antigravity | pi | openai | gemini). Default: the daemon's default.",
   )
   .option(
     "--account <name>",

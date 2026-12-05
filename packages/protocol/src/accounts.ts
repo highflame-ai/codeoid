@@ -34,12 +34,14 @@ export const DEFAULT_ACCOUNT = "default";
  * - `gateway` (claude): an Anthropic-compatible gateway — base URL, token, headers.
  * - `api-key`: the backend's API key (and, for an endpoint, optional headers).
  * - `chatgpt-login` (codex): a ChatGPT sign-in, kept in the account's own Codex home.
+ * - `antigravity-login` (antigravity): a Google sign-in to Antigravity, kept in
+ *   the account's own home as the file the Antigravity CLI writes.
  * - `api-keys` (pi): a set of model-provider key variables pi reads.
  * - `bedrock` (claude): Amazon Bedrock with a bearer token — AWS directly, or
  *   a Bedrock-compatible endpoint — plus the model mappings and settings that
  *   go with it.
  */
-export type AccountKind = "subscription" | "gateway" | "api-key" | "chatgpt-login" | "api-keys" | "bedrock";
+export type AccountKind = "subscription" | "gateway" | "api-key" | "chatgpt-login" | "antigravity-login" | "api-keys" | "bedrock";
 
 /** How a kind's credential is obtained when it isn't typed in. */
 export type AccountLoginMode =
@@ -187,9 +189,19 @@ const KINDS: Record<string, AccountKindInfo[]> = {
   openai: [{ kind: "api-key", label: "OpenAI API key", token: { label: "API key", required: true } }],
   llamacpp: [{ kind: "api-key", label: "llama-server API key", token: { label: "API key", required: true } }],
   gemini: [{ kind: "api-key", label: "Gemini API key", token: { label: "API key", required: true } }],
-  // API keys only: a consumer Google (AI Pro/Ultra) subscription can't be
-  // used with codeoid (#192), so there is no Google sign-in kind.
+  // API keys only: the Gemini CLI can't use a consumer Google (AI Pro/Ultra)
+  // subscription (#192). The `antigravity` backend is the one that can.
   "gemini-cli": [{ kind: "api-key", label: "Gemini API key", token: { label: "API key", required: true } }],
+  // A Google AI Pro/Ultra subscription, through Google's own Antigravity CLI
+  // (`agy`). Sign-in only: the CLI keeps the login, codeoid never reads it.
+  antigravity: [
+    {
+      kind: "antigravity-login",
+      label: "Google sign-in (Antigravity)",
+      hint: "Signs in to Antigravity with Google into this account only; paste back the code the page shows.",
+      login: "code",
+    },
+  ],
   codex: [
     {
       kind: "chatgpt-login",
