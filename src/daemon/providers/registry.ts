@@ -35,6 +35,8 @@ import { CODEX_INSTALL_HINT, resolveCodexCommand } from "./codex/resolve.js";
 import { GeminiAcpProvider } from "./acp/index.js";
 import { GEMINI_CLI_INSTALL_HINT, resolveGeminiCliCommand } from "./acp/resolve.js";
 import { QwenProvider } from "./qwen/index.js";
+import { AntigravityProvider, ANTIGRAVITY_PROVIDER_ID } from "./antigravity/index.js";
+import { ANTIGRAVITY_INSTALL_HINT, resolveAntigravityCommand } from "./antigravity/resolve.js";
 import { OPENCODE_DISPLAY_NAME, OPENCODE_PROVIDER_ID, OpencodeProvider } from "./opencode/index.js";
 import { opencodeCredentialInputs } from "./opencode/credentials.js";
 import { OPENCODE_INSTALL_HINT, opencodeDataDir, opencodeDbPath, opencodeLocationsFile, opencodeRefusedPaths, resolveOpencodeCommand } from "./opencode/resolve.js";
@@ -355,6 +357,7 @@ const ENABLE_KEY: Record<string, string> = {
   pi: "pi",
   codex: "codex",
   "gemini-cli": "geminiCli",
+  antigravity: "antigravity",
   qwen: "qwen",
   llamacpp: "llamacpp",
   opencode: "opencode",
@@ -636,6 +639,41 @@ export function createDefaultProviderRegistry(
         configured !== undefined && configured !== "gemini"
           ? `providers.geminiCli.command (${JSON.stringify(configured)}) does not exist or is not on PATH`
           : GEMINI_CLI_INSTALL_HINT,
+      );
+    }
+  }
+  if (config?.providers?.antigravity?.enabled !== false) {
+    const configured = config?.providers?.antigravity?.command;
+    const resolution = resolveAntigravityCommand(configured === "agy" ? undefined : configured, env);
+    if (resolution) {
+      registry.register({
+        id: ANTIGRAVITY_PROVIDER_ID,
+        displayName: "Antigravity (Google)",
+        create: (init) =>
+          new AntigravityProvider({
+            sessionId: init.sessionId,
+            initialBackingId: init.initialBackingId,
+            command: resolution.command,
+            store: init.store,
+            workspaceId: init.workspaceId,
+            tenant: init.tenant,
+            memoryMcp: init.memoryMcp,
+            mcpProxy: init.mcpHub?.proxy ?? undefined,
+            blackboardMcp: init.blackboardMcp,
+            sandboxMcp: init.sandboxMcp,
+            mcpRegistry: init.mcpRegistry,
+            onModels: init.onModels,
+            resolveAccount: init.resolveAccount,
+            extraEnv: init.extraEnv,
+            sandbox: init.sandbox,
+          }),
+      });
+    } else {
+      registry.markUnavailable(
+        ANTIGRAVITY_PROVIDER_ID,
+        configured !== undefined && configured !== "agy"
+          ? `providers.antigravity.command (${JSON.stringify(configured)}) does not exist or is not on PATH`
+          : ANTIGRAVITY_INSTALL_HINT,
       );
     }
   }

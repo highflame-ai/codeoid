@@ -40,6 +40,7 @@ const PROVIDER_DEFAULT_WINDOW: Readonly<Record<string, number>> = {
   openai: 128_000, // gpt-4o floor; larger models refined per-model below.
   gemini: 1_000_000,
   "gemini-cli": 1_000_000,
+  antigravity: 1_048_576, // what `agy acp` reports as the window (usage_update.size)
   pi: 200_000, // pi is multi-provider (defaults to google/1M); 200k is a safe middle.
   // opencode is multi-provider too; its catalog states each model's window (`limit.context`).
   opencode: 200_000,
