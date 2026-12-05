@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { GeminiAcpProvider } from "../daemon/providers/acp/index.js";
 import type { ProviderEvent, TurnOpts } from "../daemon/providers/interface.js";
 import { PiProvider } from "../daemon/providers/pi/index.js";
-import { qwenCliArgv, qwenExecutableOption } from "../daemon/providers/qwen/index.js";
+import { QWEN_DEFAULTS_ENV, qwenCliArgv, qwenExecutableOption, writeQwenDefaults } from "../daemon/providers/qwen/index.js";
 import { BwrapSandboxProvider } from "../daemon/sandbox/bwrap.js";
 import { programLocations } from "../daemon/sandbox/policy.js";
 import { SandboxRegistry } from "../daemon/sandbox/registry.js";
@@ -164,6 +164,25 @@ describe("each backend's own state, and how it is started", () => {
     expect(opened[0]?.state[0]).toBe(opt.env?.QWEN_HOME ?? "missing");
     expect(opened[0]?.state).not.toContain("/h/.qwen");
     rmSync(join(opt.pathToQwenExecutable ?? "", ".."), { recursive: true, force: true });
+  });
+
+  test("Qwen's settings defaults: no per-turn tool-call cap unless configured, and a copy reaches the sandboxed CLI", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qwen-defaults-"));
+    try {
+      // Qwen Code's own default (100) halts long agentic turns; codeoid's budgets bound a session instead.
+      const file = writeQwenDefaults(join(dir, "daemon"), undefined);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ model: { maxToolCallsPerTurn: 0 } });
+      expect(JSON.parse(readFileSync(writeQwenDefaults(join(dir, "daemon"), 250), "utf8"))).toEqual({ model: { maxToolCallsPerTurn: 250 } });
+      // Sandboxed: the daemon's home is hidden, so the CLI is pointed at a copy in its private home.
+      const { rt } = recordingRuntime();
+      const opt = qwenExecutableOption(rt, undefined, { HOME: "/h", [QWEN_DEFAULTS_ENV]: file });
+      const copy = opt.env?.[QWEN_DEFAULTS_ENV] ?? "";
+      expect(copy.startsWith(opt.env?.QWEN_HOME ?? "missing")).toBe(true);
+      expect(readFileSync(copy, "utf8")).toBe(readFileSync(file, "utf8"));
+      rmSync(join(opt.pathToQwenExecutable ?? "", ".."), { recursive: true, force: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("a launcher quotes every word: nothing in it is read as shell", () => {
