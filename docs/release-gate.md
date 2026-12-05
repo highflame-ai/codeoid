@@ -2,8 +2,14 @@
 
 Status: tiers 0 and 1 implemented (`.github/workflows/release.yml`,
 `scripts/check-artifact.ts`, `scripts/check-upgrade.ts`, the `release-gate` CI
-job); tier 2 started (`e2e/specs/backends-aimock.spec.ts`: claude and codex,
-journeys 1–3 and 6); tiers 3–5 designed. Owner of the go/no-go: the release owner.
+job); tier 2 started for claude and codex (`e2e/specs/backends-aimock*.spec.ts`):
+journeys 1, 2, 5 and 6, the file edit of journey 3, journey 7 from Claude onto
+Codex at the latest turn, the model chosen at create (journey 8), and the
+reported tokens with a non-zero cost (journey 9). Not yet: the checkpoint of
+journey 3, the sandbox journey 4, forking at an earlier turn or onto Claude,
+switching model or effort mid-session, the 429 of journey 10, or the other
+backends;
+tiers 3–5 designed. Owner of the go/no-go: the release owner.
 
 codeoid has a strong per-PR gate (unit suite, e2e against a scripted backend,
 real bubblewrap and Claude-sandbox tests) and almost nothing between "main is
@@ -48,9 +54,10 @@ as well, and does the artifact users install actually work?**
 
 The release workflow must publish what main tested, and fail loudly otherwise.
 
-- **Stop rewriting versions in the workflow.** `RELEASING.md` already says the
-  bump lands in a PR (`bun run version:set`, both lockfiles refreshed); the
-  workflow then only *checks* `check:versions <tag>`. Rewriting in the workflow
+- **Stop rewriting versions in the workflow.** The bump is made before the tag
+  (now by the Semantic Version workflow, with `bun run version:set` and both
+  lockfiles: RELEASING.md); the release workflow only *checks*
+  `check:versions <tag>`. Rewriting in the workflow
   is what broke v0.5.0 (the bump changed the lockfile, then `--frozen-lockfile`
   refused) and makes the version checks pass by construction.
 - **Require the tagged commit to be on main, and run every PR check on it
@@ -62,8 +69,10 @@ The release workflow must publish what main tested, and fail loudly otherwise.
   string before: `${{ env.GITHUB_REF_NAME }}` is not an expression that exists).
 - **Use `scripts/publish-if-new.sh`** (it tells a 404 from a registry error and
   adds provenance), as RELEASING.md describes.
-- **Create the GitHub Release** from the CHANGELOG section (the gate report
-  attached, once tier 5's report exists).
+- **The GitHub Release** is semantic-release's (RELEASING.md), created when it
+  tags, before the tag's checks finish; its notes come from the commits. Having it
+  wait for the gate (a draft the release workflow publishes) is a change to the
+  org's semantic-release template.
 
 ### Tier 1: the artifact users install
 
