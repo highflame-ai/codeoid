@@ -178,12 +178,15 @@ export function claudeSandboxSettings(
   const problem = pinsProblem(spec.pins);
   if (problem) throw new SandboxPinError(pinRefusal(problem));
   const tempDir = temp?.commands ?? spec.tempDir;
+  // The CLI's sandbox only lets a command reach domains it was told to allow, and asks about any other. Nobody is
+  // there to answer in an unattended (routine, autonomous) session, so "on" with no list behaved like "off": every
+  // connection failed with "Proxy CONNECT aborted". "on" means every host, so it says so, and doesn't ask.
   const network: NonNullable<SandboxSettings["network"]> =
     spec.network.mode === "off"
       ? { allowedDomains: [], deniedDomains: ["*"], strictAllowlist: true }
       : spec.network.mode === "allowlist"
         ? { allowedDomains: [...(spec.network.allow ?? [])], strictAllowlist: true }
-        : {};
+        : { allowedDomains: ["*"] };
   // Container runtime sockets the owner let in (spec.dockerSockets): the CLI's macOS sandbox allows them by path; its
   // Linux one can't, and blocks every unix socket a command makes unless all are allowed: there the filesystem holds
   // which are reachable (every other runtime socket, the desktop's runtime dir, the system bus, the agent's are denied
