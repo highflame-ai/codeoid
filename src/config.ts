@@ -2052,7 +2052,11 @@ export function loadConfig(opts: LoadOptions = {}): CodeoidConfig {
       `Invalid config at ${configPath}:\n${issues}\n(Delete or fix the file and retry.)`,
     );
   }
-  const parsed: ParsedConfig = parseResult.data;
+  // A copy: zod 4 returns a `.default()` value as is, the schema's own object,
+  // so writing an override into it would change every later load's default
+  // (one load with CODEOID_SANDBOX_DOCKER_SOCKET=true made the next default
+  // load report the socket on).
+  const parsed: ParsedConfig = structuredClone(parseResult.data);
 
   // 3. Apply env overrides in declaration order.
   for (const ov of ENV_OVERRIDES) {

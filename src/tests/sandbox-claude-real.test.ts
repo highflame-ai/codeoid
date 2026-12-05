@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { BwrapSandboxProvider } from "../daemon/sandbox/bwrap.js";
+import { CLAUDE_SOCKET_SUFFIX_MAX, claudeTempSocketProblem, UNIX_SOCKET_PATH_MAX } from "../daemon/sandbox/claude-native.js";
 
 const PROBE = join(import.meta.dir, "fixtures", "claude-sandbox-probe.ts");
 const cli = (() => {
@@ -88,6 +89,40 @@ describe.skipIf(!ready)("Claude Code's sandbox with codeoid's policy, for real",
     expect(r.toolResult).not.toContain("http=200");
     expect(r.toolResult).toContain("sandbox_violations");
   }, 120_000);
+
+  test("the CLI binds its sandbox's sockets in a temp dir right at codeoid's limit and fails just past it, so UNIX_SOCKET_PATH_MAX and CLAUDE_SOCKET_SUFFIX_MAX match the CLI", async () => {
+    // At the limit the dir fits even the SOCKS socket; two bytes past, even the shorter HTTP one
+    // (one byte past can still work: when the CLI's two proxies share a port it makes only the HTTP socket).
+    for (const [over, works] of [
+      [0, true],
+      [2, false],
+    ] as const) {
+      const base = realpathSync(mkdtempSync(join(scratchParent(), "cs-")));
+      try {
+        // <base>/<pad>/sbx/cli is the CLI's temp dir (the probe's policy layout); size <pad> so its
+        // longest socket path is exactly the limit, or two bytes past it.
+        const fixed = Buffer.byteLength(join(base, "p", "sbx", "cli")) - 1;
+        const pad = UNIX_SOCKET_PATH_MAX + over - CLAUDE_SOCKET_SUFFIX_MAX - fixed;
+        expect(pad).toBeGreaterThan(0);
+        const at = join(base, "p".repeat(pad));
+        for (const d of ["tmp", join("home", "proj")]) mkdirSync(join(at, d), { recursive: true });
+        expect(claudeTempSocketProblem({ cli: join(at, "sbx", "cli"), root: join(at, "sbx", "cmd") }) === null).toBe(over === 0);
+        const file = join(base, "cmd.txt");
+        writeFileSync(file, "echo SOCKETS-BOUND");
+        const p = Bun.spawn([process.execPath, PROBE, at, "off", file, "policy"], { stdout: "pipe", stderr: "pipe", timeout: 90_000 });
+        const out = await new Response(p.stdout).text();
+        await p.exited;
+        const said = out.trim().split("\n").at(-1) ?? "{}";
+        if (works) expect(said).toContain("SOCKETS-BOUND");
+        else {
+          expect(said).not.toContain("SOCKETS-BOUND");
+          expect(said).toContain("bridge sockets");
+        }
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+      }
+    }
+  }, 240_000);
 
   test("codeoid's own policy (#448 round 1): the home is hidden whole, even what is made or replaced while the command runs; the allowlist and the workspace in it are there; $TMPDIR is the session's, and the CLI's own temp files are out of reach", async () => {
     const home = join(root, "home");
