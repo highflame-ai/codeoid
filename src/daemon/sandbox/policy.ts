@@ -1158,7 +1158,11 @@ function validWorktree(gitDir: string, common: string, dotgit: string): boolean 
  * each CLI reads as nothing ({@link PROJECT_CONFIG_PLACEHOLDERS}; an empty
  * dir there breaks opencode's config load).
  */
-export const PROJECT_CONFIG_DIRS: readonly string[] = [".claude", ".gemini", ".qwen", ".codex", ".pi", ".opencode", ".agents", ".agent", "_agents", "_agent"];
+// `.agents`: the Antigravity CLI's (hooks, MCP servers, plugins) and others'
+// (Codex's plugins). agy also reads `.agent/`, `_agents/` and `_agent/`; an
+// Antigravity session refuses a workspace where any of them would run code
+// (providers/antigravity/project-config.ts), so they aren't made here.
+export const PROJECT_CONFIG_DIRS: readonly string[] = [".claude", ".gemini", ".qwen", ".codex", ".pi", ".opencode", ".agents"];
 export const PROJECT_CONFIG_FILES: readonly string[] = [".mcp.json", "opencode.json", "opencode.jsonc"];
 /** What a project config file is made with where missing: an empty config, read by its CLI as none (checked: Claude's CLI, opencode 2.2.5). */
 export const PROJECT_CONFIG_PLACEHOLDERS: Readonly<Record<string, string>> = {

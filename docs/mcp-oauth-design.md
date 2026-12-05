@@ -89,11 +89,11 @@ Backends mount MCP servers two ways (see `provider-mcp-registry-design.md` §3):
 | --- | --- | --- |
 | openai, gemini, pi | daemon-owned client (`McpHub`) | `HttpMcpClient` asks the credential source for a token per request; one client per (server, tenant) |
 | claude | native mount, header baked at start | an in-process server per OAuth server, in front of `McpHub` as the session's tenant (#390); the CLI's own copy of the URL is denied |
-| codex, gemini-cli, qwen | native mount, header baked at start | a loopback MCP relay in front of `McpOAuth`, with a per-session proxy token (§5.1, #396) |
+| codex, gemini-cli, antigravity, qwen | native mount, header baked at start | a loopback MCP relay in front of `McpOAuth`, with a per-session proxy token (§5.1, #396) |
 
 A baked-in token cannot work for native backends: an access token lives about an hour, a warm Claude loop lives for hours, and a token in the backend's config is readable by the agent subprocess.
 
-**Status.** OAuth servers are never baked into a native backend's config; every backend reaches them, Claude in-process (below) and Codex, the Gemini CLI and Qwen through the relay (§5.1).
+**Status.** OAuth servers are never baked into a native backend's config; every backend reaches them, Claude in-process (below) and Codex, the Gemini and Antigravity CLIs and Qwen through the relay (§5.1).
 
 **Claude (#390)** takes them in-process: for each OAuth registry server the tenant has signed in to, the provider mounts an SDK server under the server's own name (so tools stay `mcp__<server>__<tool>`) whose `tools/list` and `tools/call` go to `McpHub` with the session's tenant (`providers/claude/oauth-bridge.ts`).
 The token stays in the daemon, refresh and the `401` retry are the hub's, and nothing listens on a port.

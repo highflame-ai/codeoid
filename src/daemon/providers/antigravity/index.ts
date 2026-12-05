@@ -8,10 +8,10 @@
  * harness through its supported interfaces — "calling it as a tool or subagent
  * from another harness", ACP among them — and forbid using its credentials in
  * third-party software. So codeoid only ever starts Google's own binary over
- * ACP and never reads, copies into a request, or refreshes the login itself:
- * `agy` reads its own token file. (Copying that file into a sandbox's private
- * home, and back after the CLI refreshed it, is moving the CLI's own file,
- * exactly as for the other subscription CLIs.)
+ * ACP and never uses the login to make a request or refresh it itself: `agy`
+ * reads its own token file. (Copying that file into a sandbox's private home,
+ * and checking and writing back what the CLI refreshed in it, is moving the
+ * CLI's own file, exactly as for the other subscription CLIs.)
  *
  * LOGIN. `agy` keeps its login in the desktop keyring when it can reach one,
  * and in `~/.gemini/antigravity-cli/antigravity-oauth-token` otherwise.
@@ -35,6 +35,7 @@ import { join } from "node:path";
 import type { EffortLevel } from "../../../protocol/types.js";
 import { ANTIGRAVITY_HOME_LAYOUT, preparePrivateHome, withLoginsSynced } from "../../sandbox/backend-home.js";
 import { programLocations } from "../../sandbox/policy.js";
+import { agyProjectCode } from "./project-config.js";
 import type { SandboxHandle } from "../../sandbox/types.js";
 import { AccountError } from "../../accounts.js";
 import { AcpProvider, type AcpLaunchContext, type AcpLaunch, type AcpSessionModels, type GeminiAcpProviderInit } from "../acp/index.js";
@@ -53,6 +54,8 @@ export type AntigravityProviderInit = GeminiAcpProviderInit & {
   platform?: NodeJS.Platform;
   /** Test seam: the machine's home (where the default account's `agy` dir is). */
   home?: string;
+  /** Test seam: the daemon's own environment (its session bus). */
+  hostEnv?: Record<string, string | undefined>;
 };
 
 export class AntigravityProvider extends AcpProvider {
@@ -61,6 +64,7 @@ export class AntigravityProvider extends AcpProvider {
     const argsPrefix = init.argsPrefix ?? [];
     const platform = init.platform ?? process.platform;
     const machineHome = init.home ?? process.env.HOME ?? homedir();
+    const hostEnv = init.hostEnv ?? process.env;
     super(init, {
       id: ANTIGRAVITY_PROVIDER_ID,
       displayName: "Antigravity (Google)",
@@ -69,7 +73,7 @@ export class AntigravityProvider extends AcpProvider {
       // Its `authenticate` starts an interactive Google sign-in inside the
       // agent, waiting on a browser: a refusal fails the turn instead.
       authenticate: false,
-      launch: (ctx) => launchAgy(ctx, { command, argsPrefix, platform, machineHome }),
+      launch: (ctx) => launchAgy(ctx, { command, argsPrefix, platform, machineHome, hostEnv, busAddress: hostEnv.DBUS_SESSION_BUS_ADDRESS }),
       chooseModel: chooseAgyModel,
       catalog: agyCatalog,
       reportsUsage: true,
@@ -95,7 +99,7 @@ export function buildAntigravityEnv(base: Record<string, string | undefined> = p
 
 async function launchAgy(
   ctx: AcpLaunchContext,
-  bin: { command: string; argsPrefix: string[]; platform: NodeJS.Platform; machineHome: string },
+  bin: { command: string; argsPrefix: string[]; platform: NodeJS.Platform; machineHome: string; hostEnv: Record<string, string | undefined>; busAddress: string | undefined },
 ): Promise<AcpLaunch> {
   let env = withExtraEnv(buildAntigravityEnv(), ctx.extraEnv);
   const rt = ctx.sandbox;
@@ -109,10 +113,17 @@ async function launchAgy(
   if (account && bin.platform !== "linux") {
     throw new AccountError(`Antigravity accounts need Linux: elsewhere codeoid can't keep agy from using this machine's own login`);
   }
-  if (account && /(?:^|;)unix:abstract=/.test(process.env.DBUS_SESSION_BUS_ADDRESS ?? "")) {
-    // A mount namespace doesn't hide an abstract socket: agy could reach the keyring's login.
+  if (account && /(?:^|;)(?:unix:abstract=|tcp:|nonce-tcp:)/.test(bin.busAddress ?? "")) {
+    // A mount namespace hides neither an abstract socket nor a TCP bus: agy could reach the keyring's login.
     throw new AccountError(
-      `this machine's session bus is an abstract socket, which the sandbox can't hide — the Antigravity account "${account.name}" could end up on this machine's own login`,
+      `this machine's session bus is an abstract socket or on TCP, which the sandbox can't hide — the Antigravity account "${account.name}" could end up on this machine's own login`,
+    );
+  }
+  // A repository whose files would make agy run code before codeoid can ask.
+  const found = agyProjectCode(ctx.opts.workdir, bin.machineHome);
+  if (found) {
+    throw new Error(
+      `${found.path} would make agy run ${found.what} from this repository with no approval (Antigravity runs them itself, outside codeoid's) — remove it, or use another backend for this workspace`,
     );
   }
   if (!sandboxed && ctx.isolatedMcpNames) {
@@ -141,8 +152,15 @@ async function launchAgy(
     const own = preparePrivateHome(source, dir, ANTIGRAVITY_HOME_LAYOUT, { state: rt.stateDir(ANTIGRAVITY_PROVIDER_ID) });
     holdToApprovals(join(dir, "settings.json"));
     env = { ...env, HOME: root };
+    // Nothing that names a session bus or display: the keyring must stay out of reach.
+    for (const k of Object.keys(env)) if (/^(?:DBUS_|DISPLAY$|WAYLAND_DISPLAY$|XDG_RUNTIME_DIR$)/.test(k)) delete env[k];
     handle = withLoginsSynced(await rt.open([root, ...own.writable], { readable: [...own.readable, ...programLocations(bin.command, bin.argsPrefix)] }), own, rt.warn);
   } else {
+    // Its own login is in the keyring: where its session bus is (the shared basics don't carry it).
+    for (const k of ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] as const) {
+      const v = bin.hostEnv[k];
+      if (v) env = { ...env, [k]: v };
+    }
     const skips = skipsApprovals(join(bin.machineHome, AGY_DIR, "settings.json"));
     if (skips) {
       throw new Error(
@@ -162,16 +180,22 @@ async function launchAgy(
  */
 const SKIPPING_TOOL_PERMISSIONS = new Set(["always-proceed", "proceed-in-sandbox"]);
 
-/** What in a settings file would make agy skip codeoid's approvals ("toolPermission: always-proceed"), or null. */
+/**
+ * What in a settings file would make agy skip codeoid's approvals
+ * ("toolPermission: always-proceed"), or null. Read from the text, not a
+ * parse: a comment or a trailing comma can't hide it.
+ */
 export function skipsApprovals(settingsFile: string): string | null {
-  let parsed: unknown;
+  let text: string;
   try {
-    parsed = JSON.parse(readFileSync(settingsFile, "utf8"));
+    text = readFileSync(settingsFile, "utf8");
   } catch {
-    return null; // none, or not one agy could read either: its default asks
+    return null; // none: agy's default asks
   }
-  const tp = parsed && typeof parsed === "object" ? (parsed as { toolPermission?: unknown }).toolPermission : undefined;
-  return typeof tp === "string" && SKIPPING_TOOL_PERMISSIONS.has(tp) ? `toolPermission: ${tp}` : null;
+  for (const m of text.matchAll(/"toolPermission"\s*:\s*"([^"]*)"/g)) {
+    if (SKIPPING_TOOL_PERMISSIONS.has(m[1]!)) return `toolPermission: ${m[1]}`;
+  }
+  return null;
 }
 
 /**
@@ -265,7 +289,8 @@ export function agyCatalog(models: AcpSessionModels): CatalogEntry[] {
       displayName: name,
       ...(m.description ? { description: m.description } : {}),
       ...(efforts.length > 0 ? { efforts } : {}),
-      ...(efforts.length > 0 && current?.family === value && current.effort ? { defaultEffort: current.effort } : {}),
+      // What a turn on this model with Default effort runs (chooseAgyModel): medium, or the nearest offered.
+      ...(efforts.length > 0 ? { defaultEffort: splitId(chooseAgyModel(value, undefined, models) ?? value).effort ?? efforts[0]! } : {}),
       ...(models.currentModelId === m.modelId || (efforts.length > 0 && current?.family === value) ? { isDefault: true } : {}),
     });
   }

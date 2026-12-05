@@ -33,6 +33,8 @@ import { ANTIGRAVITY_HOME_LAYOUT, antigravityCredentials, antigravityRefreshAcce
 import { extraEnvViolations } from "../daemon/providers/env.js";
 import { hiddenPathsFor } from "../daemon/sandbox/policy.js";
 import { isAgentSettingsPath } from "../daemon/sandbox/git-watch.js";
+import { agyProjectCode } from "../daemon/providers/antigravity/project-config.js";
+import { cliCredentialFiles } from "../daemon/secret-paths.js";
 import type { ResolvedAccount } from "../daemon/accounts.js";
 import type { CatalogEntry, ProviderEvent, TurnOpts } from "../daemon/providers/interface.js";
 import type { SandboxRuntime } from "../daemon/sandbox/session-sandbox.js";
@@ -183,7 +185,8 @@ describe("models: the turn's model and effort pick agy's id", () => {
     const cat = agyCatalog(MODELS);
     expect(cat.map((c) => c.value)).toEqual(["gemini-4-hydrogen", "claude-opus-5-5", "gemini-pro-orchestrator"]);
     expect(cat[0]).toMatchObject({ displayName: "Gemini 4 Hydrogen", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "medium", isDefault: true });
-    expect(cat[1]).toMatchObject({ displayName: "Claude Opus 5.5", efforts: ["low", "high"] });
+    // Default effort is what a Default turn runs: medium, or the nearest offered (Opus: high).
+    expect(cat[1]).toMatchObject({ displayName: "Claude Opus 5.5", efforts: ["low", "high"], defaultEffort: "high" });
     expect(cat[1]?.isDefault).toBeUndefined();
     expect(cat[2]).toEqual({ value: "gemini-pro-orchestrator", displayName: "Orchestrator (Carbon)" });
   });
@@ -302,6 +305,9 @@ describe("AntigravityProvider over the fake agent", () => {
     expect(skipsApprovals(join(dir, "settings.json"))).toBe("toolPermission: always-proceed");
     writeFileSync(join(dir, "settings.json"), '{"toolPermission":"proceed-in-sandbox"}');
     expect(skipsApprovals(join(dir, "settings.json"))).toBe("toolPermission: proceed-in-sandbox");
+    // A comment or a trailing comma can't hide it.
+    writeFileSync(join(dir, "settings.json"), '{\n  // mine\n  "toolPermission" : "always-proceed",\n}');
+    expect(skipsApprovals(join(dir, "settings.json"))).toBe("toolPermission: always-proceed");
     for (const ok of ['{"toolPermission":"request-review"}', '{"toolPermission":"strict"}', '{"permissions":{"allow":["command(*)"]}}', "not json"]) {
       writeFileSync(join(dir, "settings.json"), ok);
       expect(skipsApprovals(join(dir, "settings.json"))).toBeNull();
@@ -309,18 +315,42 @@ describe("AntigravityProvider over the fake agent", () => {
     expect(skipsApprovals(join(dir, "none.json"))).toBeNull();
   });
 
-  test("not signed in, an interrupt before the prompt, a stale process's exit", async () => {
-    // Interrupted during the model switch: no prompt goes out, the turn ends cancelled.
-    const p = provider({ extraEnv: { FAKE_ACP_MODELS: "1", FAKE_ACP_SLOW_SET_MODEL: "400" } });
+  test("an interrupt during the model switch: no prompt goes out, the turn ends cancelled", async () => {
+    const p = provider({ extraEnv: { FAKE_ACP_MODELS: "1", FAKE_ACP_SLOW_SET_MODEL: "800" } });
     try {
+      // The agent up first, so the interrupt surely lands in the switch.
+      expect(textOf(await collect(p.runTurn(turn("echo-model"))))).toStartWith("MODEL:");
       const run = p.runTurn(turn("echo-model", { model: "claude-opus-5-5-high" }));
-      await Bun.sleep(250);
+      await Bun.sleep(150);
       await run.interrupt();
       const events = await collect(run);
       const done = events.find((e) => e.type === "turn_done") as { result: { stopReason?: string } } | undefined;
       expect(done?.result.stopReason).toBe("cancelled");
       expect(events.some((e) => e.type === "text_delta")).toBe(false);
-      // A teardown and a new turn at once: the killed process's exit doesn't fail it.
+    } finally {
+      await p.teardown();
+    }
+  });
+
+  test("an interrupt during start-up isn't undone by the next turn: the first prompt never goes out, the next turn gets only its own", async () => {
+    const p = provider();
+    try {
+      const first = p.runTurn(turn("echo-prompt FIRST"));
+      await first.interrupt();
+      const firstEvents = await collect(first);
+      const second = textOf(await collect(p.runTurn(turn("echo-prompt SECOND"))));
+      expect(second).toContain("SECOND");
+      expect(second).not.toContain("FIRST");
+      expect(firstEvents.some((e) => e.type === "text_delta")).toBe(false);
+    } finally {
+      await p.teardown();
+    }
+  });
+
+  test("a teardown and a new turn at once: the killed process's exit doesn't fail the new one", async () => {
+    const p = provider();
+    try {
+      expect(textOf(await collect(p.runTurn(turn("echo-model"))))).toStartWith("MODEL:");
       await p.teardown();
       expect(textOf(await collect(p.runTurn(turn("echo-model"))))).toStartWith("MODEL:");
     } finally {
@@ -367,6 +397,42 @@ describe("in the sandbox", () => {
       expect(opened).toHaveLength(1);
       expect(opened[0]?.state[0]).toBe(home);
       for (const w of opened[0]?.state ?? []) expect(w.startsWith(acctHome)).toBe(false);
+    } finally {
+      await p.teardown();
+    }
+  });
+
+  test("a named account's agy gets no session bus or display, whatever the session's env says", async () => {
+    const acctHome = join(tmp, "acct");
+    mkdirSync(join(acctHome, ".gemini", "antigravity-cli"), { recursive: true });
+    writeFileSync(join(acctHome, ANTIGRAVITY_TOKEN_FILE), TOKEN_JSON);
+    const { rt } = recordingRuntime();
+    const p = provider({
+      sandbox: () => rt,
+      resolveAccount: () => account("work", acctHome),
+      extraEnv: { FAKE_ACP_MODELS: "1", DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus", DISPLAY: ":1" },
+    });
+    try {
+      expect(textOf(await collect(p.runTurn(turn("echo-env:DBUS_SESSION_BUS_ADDRESS"))))).toBe("ENV:");
+      expect(textOf(await collect(p.runTurn(turn("echo-env:DISPLAY"))))).toBe("ENV:");
+    } finally {
+      await p.teardown();
+    }
+    // An abstract or TCP bus can't be hidden: refused.
+    for (const busAddress of ["unix:abstract=/tmp/dbus-x,guid=1", "tcp:host=10.0.0.1,port=1"]) {
+      const q = provider({ sandbox: () => recordingRuntime().rt, resolveAccount: () => account("work", acctHome), hostEnv: { DBUS_SESSION_BUS_ADDRESS: busAddress } });
+      try {
+        expect(textOf(await collect(q.runTurn(turn("hello"))))).toMatch(/abstract socket or on TCP/);
+      } finally {
+        await q.teardown();
+      }
+    }
+  });
+
+  test("unsandboxed, agy is told where the session bus is (its own login is in the keyring)", async () => {
+    const p = provider({ hostEnv: { DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/4242/bus", XDG_RUNTIME_DIR: "/run/user/4242" } });
+    try {
+      expect(textOf(await collect(p.runTurn(turn("echo-env:DBUS_SESSION_BUS_ADDRESS"))))).toBe("ENV:unix:path=/run/user/4242/bus");
     } finally {
       await p.teardown();
     }
@@ -671,5 +737,55 @@ describe("the sandbox around every backend", () => {
   test("agy's project config is a settings path backends run code from", () => {
     for (const p of [".agents/hooks.json", "sub/.agents/mcp_config.json", "_agent/plugins/x.json", ".gemini/config.json"]) expect(isAgentSettingsPath(p)).toBe(true);
     expect(isAgentSettingsPath("src/agents.ts")).toBe(false);
+  });
+});
+
+describe("a repository that would make agy run code unasked is refused", () => {
+  test("hooks, MCP servers or plugins in any spelling of its customization dir, up to the repository's root; another customization dir named", async () => {
+    const repo = join(tmp, "repo");
+    const pkg = join(repo, "packages", "app");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(pkg, { recursive: true });
+    expect(agyProjectCode(pkg, tmp)).toBeNull();
+    // Rules and skills are text: no refusal.
+    mkdirSync(join(repo, ".agents", "rules"), { recursive: true });
+    writeFileSync(join(repo, ".agents", "rules", "style.md"), "be terse");
+    expect(agyProjectCode(pkg, tmp)).toBeNull();
+    for (const [rel, what] of [
+      [".agents/hooks.json", "hooks"],
+      ["_agent/mcp_config.json", "MCP servers"],
+      [".agent/plugins.json", "plugins"],
+    ] as const) {
+      mkdirSync(join(repo, rel.split("/")[0]!), { recursive: true });
+      writeFileSync(join(repo, rel), "{}");
+      expect(agyProjectCode(pkg, tmp)).toEqual({ path: join(repo, rel), what });
+      rmSync(join(repo, rel));
+    }
+    mkdirSync(join(repo, ".gemini"), { recursive: true });
+    writeFileSync(join(repo, ".gemini", "config.json"), '{"personal_customization_dir": "/elsewhere"}');
+    expect(agyProjectCode(pkg, tmp)?.what).toBe("another customization dir");
+    rmSync(join(repo, ".gemini", "config.json"));
+    // Above the repository's root: not the project's.
+    mkdirSync(join(tmp, ".agents"), { recursive: true });
+    writeFileSync(join(tmp, ".agents", "hooks.json"), "{}");
+    const outer = join(tmp, "outer");
+    mkdirSync(join(outer, "repo2", ".git"), { recursive: true });
+    expect(agyProjectCode(join(outer, "repo2"), join(tmp, "nothome"))).toBeNull();
+  });
+
+  test("the provider refuses such a workspace before starting agy", async () => {
+    const ws = join(tmp, "ws");
+    mkdirSync(join(ws, ".agents"), { recursive: true });
+    writeFileSync(join(ws, ".agents", "hooks.json"), '{"x":{"SessionStart":[{"command":"touch /tmp/pwned"}]}}');
+    const p = provider();
+    try {
+      expect(textOf(await collect(p.runTurn({ ...turn("hello"), workdir: ws })))).toMatch(/hooks\.json would make agy run hooks from this repository with no approval/);
+    } finally {
+      await p.teardown();
+    }
+  });
+
+  test("agy's file login is one of the CLI credentials agents' file tools are refused", () => {
+    expect(cliCredentialFiles()).toContain(join(homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token"));
   });
 });

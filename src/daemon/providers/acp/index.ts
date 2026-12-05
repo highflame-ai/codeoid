@@ -185,8 +185,10 @@ export class AcpProvider implements SessionProvider {
   #models: AcpSessionModels | null = null;
   /** The model the live ACP session runs (after any session/set_model). */
   #currentModel: string | null = null;
-  /** This turn was interrupted before its prompt was sent (during start-up or a model switch). */
-  #turnCancelled = false;
+  /** The running turn: interrupted before its prompt was sent (during start-up or a model switch)? */
+  #turn: { cancelled: boolean } | null = null;
+  /** A start in flight (#ensureSession): a second turn waits on it. */
+  #starting: Promise<void> | null = null;
 
   onRecoveryNeeded: ((content: string) => void) | undefined;
 
@@ -309,14 +311,19 @@ export class AcpProvider implements SessionProvider {
     this.#turnModel = opts.model ?? this.#currentModel ?? this.#spec.name;
     this.#announcedTools.clear();
     this.#hasQueried = true;
-    this.#turnCancelled = false;
+    const turn = { cancelled: false };
+    this.#turn = turn;
 
-    void this.#runPrompt(opts).catch((err: unknown) => {
+    void this.#runPrompt(opts, turn, queue).catch((err: unknown) => {
       const text = err instanceof Error ? err.message : String(err);
-      this.#push({
-        type: "error",
-        message: `${this.#spec.name}: ${text}${opts.effort ? effortRejectionHint(text, opts.effort) : ""}`,
-      });
+      // Its own queue: a later turn's must never get this one's error.
+      if (!queue.closed) {
+        try {
+          queue.push({ type: "error", message: `${this.#spec.name}: ${text}${opts.effort ? effortRejectionHint(text, opts.effort) : ""}` });
+        } catch {
+          /* closed meanwhile */
+        }
+      }
       queue.close();
     });
 
@@ -325,7 +332,7 @@ export class AcpProvider implements SessionProvider {
       interrupt: async () => {
         // A prompt not sent yet (the agent starting, a model switch) is
         // never sent: #runPrompt checks this before it.
-        this.#turnCancelled = true;
+        turn.cancelled = true;
         if (this.#proc?.alive && this.#acpSessionId) {
           // session/cancel is a NOTIFICATION; the in-flight session/prompt
           // then resolves with stopReason "cancelled" and closes the turn.
@@ -377,28 +384,35 @@ export class AcpProvider implements SessionProvider {
 
   // ── Internal ──────────────────────────────────────────────────────────
 
-  async #runPrompt(opts: TurnOpts): Promise<void> {
+  async #runPrompt(opts: TurnOpts, turn: { cancelled: boolean }, queue: AsyncQueue<ProviderEvent>): Promise<void> {
     await this.#ensureSession(opts);
+    // Interrupted, or another turn started meanwhile: this one's prompt never goes out.
+    if (turn.cancelled || this.#turn !== turn || this.#turnQueue !== queue) {
+      queue.close();
+      return;
+    }
     await this.#applyModel(opts);
-    if (this.#turnCancelled) {
+    if (turn.cancelled || this.#turn !== turn) {
       // Interrupted before the prompt went out: the session/cancel it sent
       // had nothing to cancel, so end the turn here, as a cancelled one.
-      this.#push({
-        type: "turn_done",
-        result: {
-          providerId: this.id,
-          model: this.#turnModel,
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          cacheCreationTokens: 0,
-          totalCostUsd: 0,
-          costSource: "unknown",
-          durationMs: Date.now() - this.#turnStartedAt,
-          stopReason: "cancelled",
-        },
-      });
-      this.#turnQueue?.close();
+      if (!queue.closed && this.#turn === turn) {
+        queue.push({
+          type: "turn_done",
+          result: {
+            providerId: this.id,
+            model: this.#turnModel,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            totalCostUsd: 0,
+            costSource: "unknown",
+            durationMs: Date.now() - this.#turnStartedAt,
+            stopReason: "cancelled",
+          },
+        });
+      }
+      queue.close();
       return;
     }
     const seed = this.#pendingHistorySeed;
@@ -446,9 +460,33 @@ export class AcpProvider implements SessionProvider {
     this.#turnQueue?.close();
   }
 
+  /**
+   * A live process and ACP session for a turn: one start at a time (a second
+   * turn waits on the first's rather than spawning another), and a start
+   * that fails leaves no half-started process for the next turn to reuse.
+   */
   async #ensureSession(opts: TurnOpts): Promise<void> {
     if (this.#proc?.alive && this.#acpSessionId) return;
+    if (this.#starting) {
+      await this.#starting.catch(() => {});
+      if (this.#proc?.alive && this.#acpSessionId) return;
+    }
+    const start = this.#startSession(opts).catch((err: unknown) => {
+      if (!this.#acpSessionId) {
+        this.#proc?.kill();
+        this.#proc = null;
+      }
+      throw err;
+    });
+    this.#starting = start;
+    try {
+      await start;
+    } finally {
+      if (this.#starting === start) this.#starting = null;
+    }
+  }
 
+  async #startSession(opts: TurnOpts): Promise<void> {
     if (!this.#proc?.alive) {
       const launch = await this.#spec.launch({
         opts,

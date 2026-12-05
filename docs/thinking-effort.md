@@ -69,6 +69,7 @@ Notes:
 - **The Gemini CLI** gets values every model of the family accepts, since its settings can't know which model runs: 2.5 budgets from 512 (Flash-Lite's floor; Pro can't turn thinking off, so Off is the lowest budget) to 24576 (Flash's ceiling), and for 3.x only Low and High (all that Pro takes).
   It runs with a settings overlay of its usual home (an account's, or yours) whose `chat-base-2.5` and `chat-base-3` aliases carry the budget or level; logins and chats are linked, so nothing else changes.
   The overlays live under `~/.codeoid/accounts/gemini-cli-effort/`.
+- **Antigravity** has the effort in the model's id (`gemini-4-hydrogen-high`): codeoid lists each model once with the efforts agy offers it at (low, medium, high, xhigh), and a turn's level picks the id, switched with `session/set_model` before the prompt. Off and Minimal run at low, Max at xhigh; a level the model isn't offered at runs at the nearest one (the higher of two as near). Default runs at medium, or the nearest offered.
 - **llama.cpp** sends both through the model's chat template (`chat_template_kwargs`): `enable_thinking` for Qwen3-style templates, `reasoning_effort` (low / medium / high) for gpt-oss-style ones.
   A template that reads neither ignores them.
 - **pi** saves a thinking-level change as your global default in its settings, so codeoid runs it from an overlay of its agent directory: your logins and sessions are linked, and `settings.json` is a fresh copy at each start, so one session's effort never changes your own pi or other sessions.

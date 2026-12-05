@@ -264,7 +264,11 @@ function projectMcpFiles(workdir: string, backendId: string): { json: string[]; 
         json: custom.map((c) => path.join(c, "mcp_config.json")),
         agents: [],
         // Plugins (and the manifests that point at them elsewhere) and its own agent definitions can bring servers: not read here.
-        opaque: custom.flatMap((c) => [path.join(c, "plugins"), path.join(c, "plugins.json"), path.join(c, "agents"), path.join(c, "agents.json")]),
+        // A `.gemini/config.json` can point it at another customization dir.
+        opaque: [
+          ...custom.flatMap((c) => [path.join(c, "plugins"), path.join(c, "plugins.json"), path.join(c, "agents"), path.join(c, "agents.json")]),
+          ...dirs.map((d) => path.join(d, ".gemini", "config.json")),
+        ],
       };
     }
     case "codex": {

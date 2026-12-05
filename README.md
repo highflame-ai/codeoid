@@ -320,14 +320,16 @@ Override the binary with `providers.geminiCli.command`, or disable it with `prov
 <details>
 <summary><b>Antigravity</b> (<code>antigravity</code>) — a Google AI Pro/Ultra subscription, through Google's Antigravity CLI</summary>
 
-Runs Google's own Antigravity CLI (`agy`) over ACP (`agy acp`): your subscription's models — Gemini 4, and the Claude models Antigravity offers — with agy's own agent and tools, each tool call through Codeoid's approvals.
+Runs Google's own Antigravity CLI (`agy`) over ACP (`agy acp`): your subscription's models — Gemini 4, and the Claude models Antigravity offers — with agy's own agent and tools.
+Its commands and file edits are asked about through Codeoid's approvals; agy reads workspace files and searches the web (on Google's side) without asking, like the Gemini CLI.
 
 1. Install the **Antigravity CLI** with Google's installer ([antigravity.google/download](https://antigravity.google/download)); it puts `agy` in `~/.local/bin`, which Codeoid looks in even when that isn't on the daemon's `PATH`.
-2. **Unsandboxed sessions** use agy's own login — run `agy` once and sign in.
-3. **Sandboxed sessions** need a named account: `codeoid account login work --backend antigravity` (or Settings → Accounts). Your own agy login lives in the desktop keyring, which the sandbox hides; the account's sign-in is kept as agy's token file in the account's own home, and a sandboxed session gets a private copy of it. Signing in needs Linux with bubblewrap — Codeoid runs the sign-in with the keyring hidden, so it can never replace your own login.
+2. **Unsandboxed sessions** use agy's own login — run `agy` once and sign in. Codeoid refuses to start one while your `~/.gemini/antigravity-cli/settings.json` sets `toolPermission` to `always-proceed` or `proceed-in-sandbox`, under which agy would run tools without asking.
+3. **Sandboxed sessions** run on a private copy of agy's token file: a named account's — `codeoid account login work --backend antigravity` (or Settings → Accounts) — or, on a machine whose agy login is that file rather than the desktop keyring, your own. A keyring login can't be used there: the sandbox hides the keyring. Signing in needs Linux with bubblewrap — Codeoid runs the sign-in with the keyring hidden, so it can never replace your own login. A sandboxed session's agy settings are held to asking.
 
+A workspace whose `.agents/` (or `.agent/`, `_agents/`, `_agent/`, up to the repository's root) holds hooks, MCP servers or plugins is refused: agy runs those itself, before Codeoid could ask.
 Models are listed once a session starts. Pick one with `/model gemini-4-hydrogen` (or a full id such as `claude-opus-5-5-high`); the thinking effort picks agy's variant of it (low…xhigh) from the next turn.
-Google's [Antigravity terms](https://antigravity.google/terms) allow running the unmodified CLI from another harness through its supported interfaces (ACP is one); Codeoid only starts Google's binary and never reads or reuses its login.
+Google's [Antigravity terms](https://antigravity.google/terms) allow running the unmodified CLI from another harness through its supported interfaces (ACP is one); Codeoid only starts Google's binary, and never uses its login to make requests itself.
 Override the binary with `providers.antigravity.command`, disable with `providers.antigravity.enabled: false`.
 </details>
 
