@@ -49,7 +49,7 @@ import { readWorkdirServers } from "./mcp/workdir-servers.js";
 import { cleanMcpError, commandSummary, MAX_SHOWN_KEYS, quotedVisible, redactMcpUrl, serverProgram, urlHasHiddenParts, shownLabel, visibleCompact, visibleVerbatim } from "./mcp/redact.js";
 import { BackendLoginBroker, BackendLoginError, type LoginOutcome, redact } from "./auth/backend-login.js";
 import { ClaudeAccountError, ClaudeAccountStore } from "./claude-accounts.js";
-import { AccountError, type AccountStore, LOGIN_KINDS, validateAccountName } from "./accounts.js";
+import { AccountError, type AccountStore, LOGIN_KIND_FOR, LOGIN_KINDS, validateAccountName } from "./accounts.js";
 import { configuredContextWindow, draftConnection, EndpointError, EndpointStore, isSafeModelId } from "./openai-endpoints.js";
 import {
   EndpointCatalog,
@@ -3055,7 +3055,8 @@ mcpHub: this.#mcpHub,
           this.#claudeAccounts.upsert({ name: pending.name, kind: "subscription", token: outcome.secret.value });
         } else {
           if (!outcome.files || Object.keys(outcome.files).length === 0) return `Signed in, but the ${pending.backend} sign-in left no credential to keep.`;
-          const kind: AccountKind = "chatgpt-login";
+          const kind: AccountKind | undefined = LOGIN_KIND_FOR[pending.backend];
+          if (!kind) return `Signed in, but ${pending.backend} sign-ins don't create accounts.`;
           this.#accounts.upsert({ backend: pending.backend, name: pending.name, kind, replace: pending.replace });
           this.#writeAccountFiles(pending.backend, pending.name, outcome.files);
         }

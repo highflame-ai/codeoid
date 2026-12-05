@@ -127,6 +127,8 @@ const EXTRA_ENV_DENY_PREFIXES = [
   // Every backend's credential / home / endpoint namespace the account
   // appliers set or scrub (claude-accounts.ts, account-apply.ts).
   "ANTHROPIC_", "CLAUDE_", "CODEX_", "OPENAI_", "GEMINI_", "GOOGLE_", "QWEN_", "DASHSCOPE_", "BAILIAN_", "PI_",
+  // The Antigravity CLI's: its gateway URL, headers and key, CA, account and ADC switch.
+  "AGY_", "ANTIGRAVITY_",
   // Cloud credentials (Bedrock, Vertex, Azure) and where telemetry goes.
   "AWS_", "AZURE_", "VERTEX_", "OTEL_",
   // Dynamic-loader injection.

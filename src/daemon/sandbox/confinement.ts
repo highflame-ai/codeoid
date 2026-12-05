@@ -162,6 +162,7 @@ export function confinementFor(backendId: string, provider: SandboxProvider | nu
     }
     case "pi":
     case "gemini-cli":
+    case "antigravity":
     case "qwen": {
       if (caps.stdioProcess && caps.wrapsArgv) {
         return { ok: true, plan: { kind: "process", via: `${backendId} runs inside ${name}`, network: ["on"], fileTools: true, wrapsBackend: true, limits: PROCESS_LIMITS(backendId) } };

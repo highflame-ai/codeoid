@@ -642,7 +642,7 @@ const geminiCli: SettingsTab = {
   id: "gemini-cli",
   title: "Gemini CLI",
   icon: "◆",
-  description: "Google gemini-cli over ACP (streaming + tools). Auth: a Gemini API key or Vertex — a consumer Google subscription can't be used.",
+  description: "Google gemini-cli over ACP (streaming + tools). Auth: a Gemini API key or Vertex — for a consumer Google subscription, use the Antigravity backend.",
   groups: [
     {
       id: "gemini-cli-provider",
@@ -650,6 +650,24 @@ const geminiCli: SettingsTab = {
       fields: [
         cfg("providers.geminiCli.enabled", "Enable Gemini CLI", "Register the gemini-cli backend in the provider catalog.", { kind: "boolean", default: true }),
         cfg("providers.geminiCli.command", "Gemini command", "Binary to spawn — a wrapper script or absolute path.", { default: "gemini", advanced: true }),
+      ],
+    },
+  ],
+};
+
+const antigravity: SettingsTab = {
+  id: "antigravity",
+  title: "Antigravity",
+  icon: "◇",
+  description:
+    "Google's Antigravity CLI (agy) over ACP: a Google AI Pro/Ultra subscription's models with agy's own agent and tools. Sign in with Google under Accounts; a sandboxed session needs such an account (the machine's own agy login lives in the desktop keyring, which the sandbox hides).",
+  groups: [
+    {
+      id: "antigravity-provider",
+      title: "Backend",
+      fields: [
+        cfg("providers.antigravity.enabled", "Enable Antigravity", "Register the antigravity backend in the provider catalog (when agy is installed).", { kind: "boolean", default: true }),
+        cfg("providers.antigravity.command", "agy command", "Binary to spawn — a wrapper script or absolute path.", { default: "agy", advanced: true }),
       ],
     },
   ],
@@ -892,7 +910,7 @@ const hooks: SettingsTab = {
 
 export const SETTINGS_MANIFEST: SettingsManifest = {
   version: MANIFEST_VERSION,
-  tabs: [general, sandbox, memory, fleet, claude, codex, geminiCli, pi, opencode, openai, gemini, llamacpp, identity, frontends, hooks],
+  tabs: [general, sandbox, memory, fleet, claude, codex, geminiCli, antigravity, pi, opencode, openai, gemini, llamacpp, identity, frontends, hooks],
 };
 
 // ── Derived accessors ─────────────────────────────────────────────────────────

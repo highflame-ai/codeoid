@@ -385,9 +385,12 @@ export function hiddenPathsFor(config: CodeoidConfig | undefined, inputs: Hidden
   const registered = registeredSecretLocations();
   out.push(...registered.dirs, ...registered.files);
   for (const rel of HOME_CREDENTIAL_PATHS) out.push(join(home, rel));
-  // The desktop session's runtime dir: keyring, D-Bus, agent sockets.
-  const runtime = env.XDG_RUNTIME_DIR || (typeof process.getuid === "function" ? `/run/user/${process.getuid()}` : "");
-  if (runtime) out.push(runtime);
+  // The desktop session's runtime dir: keyring, D-Bus, agent sockets. Both
+  // the one XDG_RUNTIME_DIR names and the uid's own: a D-Bus client finds
+  // `/run/user/<uid>/bus` from the uid whatever the variable says (the
+  // Antigravity CLI does), and the variable can point elsewhere (WSLg, su).
+  if (env.XDG_RUNTIME_DIR) out.push(env.XDG_RUNTIME_DIR);
+  if (typeof process.getuid === "function") out.push(`/run/user/${process.getuid()}`);
   // An agent socket wherever it is.
   if (env.SSH_AUTH_SOCK) out.push(dirname(env.SSH_AUTH_SOCK));
   // The system bus and screen's sessions (#448 round 10).
@@ -1155,7 +1158,11 @@ function validWorktree(gitDir: string, common: string, dotgit: string): boolean 
  * each CLI reads as nothing ({@link PROJECT_CONFIG_PLACEHOLDERS}; an empty
  * dir there breaks opencode's config load).
  */
-export const PROJECT_CONFIG_DIRS: readonly string[] = [".claude", ".gemini", ".qwen", ".codex", ".pi", ".opencode"];
+// `.agents`: the Antigravity CLI's (hooks, MCP servers, plugins) and others'
+// (Codex's plugins). agy also reads `.agent/`, `_agents/` and `_agent/`; an
+// Antigravity session refuses a workspace where any of them would run code
+// (providers/antigravity/project-config.ts), so they aren't made here.
+export const PROJECT_CONFIG_DIRS: readonly string[] = [".claude", ".gemini", ".qwen", ".codex", ".pi", ".opencode", ".agents"];
 export const PROJECT_CONFIG_FILES: readonly string[] = [".mcp.json", "opencode.json", "opencode.jsonc"];
 /** What a project config file is made with where missing: an empty config, read by its CLI as none (checked: Claude's CLI, opencode 2.2.5). */
 export const PROJECT_CONFIG_PLACEHOLDERS: Readonly<Record<string, string>> = {

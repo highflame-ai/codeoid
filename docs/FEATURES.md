@@ -14,6 +14,7 @@ A session's *harness* (the agent backend it drives) is chosen when the session i
 | `codex` | Codex CLI (app-server) | `codex` resolves on `PATH` (or the bundled binary) |
 | `pi` | pi CLI | `pi` resolves on `PATH` (or the bundled binary) |
 | `gemini-cli` | Gemini CLI (ACP) | `gemini` resolves on `PATH` |
+| `antigravity` | Antigravity CLI (ACP), a Google AI Pro/Ultra subscription | `agy` resolves on `PATH` or in `~/.local/bin` |
 
 Pick a harness when you create a session — the New Session modal in the web UI or TUI shows the choice whenever more than one backend is registered — or **fork across backends**: fork a Claude session onto Codex and it resumes with the parent's full conversation, so one backend can pick up exactly where another left off. A backend that isn't authenticated or installed simply doesn't appear as an option (no cryptic first-turn 401s).
 
@@ -27,7 +28,7 @@ The conversation is handed over in the backend's own form wherever the backend a
 | `claude` | Claude forks its own session at that turn: nothing converted or cut, reasoning included | codeoid writes the conversation as a Claude session, real tool calls and results, and checks it with the SDK's own reader before using it |
 | `codex` | Codex forks its own thread through that turn | codeoid injects the conversation into a new thread as Codex's own history items |
 | `openai`, `gemini`, `llamacpp` | the full history, natively, every turn | the full history, natively, every turn |
-| `pi`, `gemini-cli`, `qwen` | a text transcript in the first prompt | a text transcript in the first prompt |
+| `pi`, `gemini-cli`, `antigravity`, `qwen` | a text transcript in the first prompt | a text transcript in the first prompt |
 
 Reasoning never crosses vendors (Claude's is signed, OpenAI's encrypted).
 History codeoid builds that doesn't fit the target's window loses its oldest turns, with a notice; a native fork isn't used when the source was already running near the target's window, nor from a turn that ended in an error, so a fork is the way out of an overflowed session rather than a copy of it.

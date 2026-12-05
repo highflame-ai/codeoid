@@ -35,7 +35,8 @@
  *
  * LIMITS. A command a backend runs without asking codeoid isn't seen: Codex's
  * `untrusted` policy and qwen run commands they consider read-only without
- * asking, and Codex in autonomous mode asks about nothing (#442). And code the workdir itself
+ * asking, and Codex in autonomous mode asks about nothing (#442); the
+ * Antigravity CLI reads workspace files without asking. And code the workdir itself
  * runs (a project's Claude hooks, MCP servers) runs with the daemon user's
  * full rights; nothing here contains it. See docs/CONFIGURATION.md.
  *
@@ -107,6 +108,8 @@ export function cliCredentialFiles(): string[] {
     join(defaultGeminiCliRoot(), ".gemini", "oauth_creds.json"),
     join(defaultGeminiCliRoot(), ".gemini", "google_accounts.json"),
     join(defaultGeminiCliRoot(), ".gemini", "gemini-credentials.json"),
+    // The Antigravity CLI's file login (where it has no keyring): a Google token with the cloud-platform scope.
+    join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
     join(piAgentDirOf(process.env), "auth.json"), // ~ read as pi reads it
   ];
 }
