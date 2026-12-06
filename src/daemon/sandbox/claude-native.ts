@@ -201,14 +201,16 @@ export function claudeSandboxSettings(
   // is denied too (#448 round 10): only what the sandbox shows of it (the session's own temp dirs) is there.
   // Network "on" allows them too: other sandboxes (bwrap, Seatbelt, Docker) let a command connect to any unix socket
   // it can see, and without this a socket in the workspace (a dev server's, a test's) refused every connect with
-  // EPERM in a Claude session only. Not for "off" or "allowlist": a socket can lead to a host the network policy keeps out.
+  // EPERM in a Claude session only. Not for "off" or "allowlist" by itself: a socket can lead to a host the network
+  // policy keeps out. A session whose owner let in Docker or connected a git remote (the gateway) has every socket
+  // allowed whatever its network (the CLI can't let in just one), as before: that is the owner's choice.
   const sockets = physical([...(spec.dockerSockets ?? []), ...(spec.gatewaySockets ?? [])]);
   const allSockets = platform === "linux" && (sockets.length > 0 || spec.network.mode === "on");
   if (allSockets) network.allowAllUnixSockets = true;
   else if (sockets.length > 0) network.allowUnixSockets = sockets;
   // With every socket allowed, local services' sockets (Postgres, MySQL, Redis) stay as unreachable as the CLI's
   // socket block kept them: hidden. Not where the owner let in a container runtime only (root-equivalent anyway).
-  const hideServices = allSockets && !spec.serviceSockets && ((spec.gatewaySockets?.length ?? 0) > 0 || (spec.dockerSockets?.length ?? 0) === 0);
+  const hideServices = allSockets && (spec.serviceSockets?.length ?? 0) === 0 && ((spec.gatewaySockets?.length ?? 0) > 0 || (spec.dockerSockets?.length ?? 0) === 0);
   const envVars = credentialEnvNames(env, spec.unsetEnv).map((name) => ({ name, mode: "deny" as const }));
   const roots = new Set(spec.projectRoots ?? []);
   return {
