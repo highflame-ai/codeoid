@@ -3583,7 +3583,8 @@ describe("ClaudeProvider — the OS sandbox", () => {
     expect((options().env as Record<string, string>).PATH?.split(":")[0]).toBe("/codeoid/launch-test/git-bin");
     // The CLI's settings (hooks, excluded commands) aren't its commands' to write.
     expect((sb.filesystem as { denyWrite: string[] }).denyWrite).toContain("/work/repo/.claude");
-    expect(sb.network).toEqual({});
+    // Network on: every host, without the CLI asking (nobody answers in an unattended session).
+    expect(sb.network).toEqual({ allowedDomains: ["*"] });
     // The CLI's credential variables aren't its commands'.
     const denied = (sb.credentials as { envVars: Array<{ name: string; mode: string }> } | undefined)?.envVars ?? [];
     expect(denied.every((v) => v.mode === "deny")).toBe(true);

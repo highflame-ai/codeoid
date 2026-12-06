@@ -146,6 +146,9 @@ const spec = policy
       network: network === "allowlist" ? { mode: network, allow: [allowHost] } : { mode: network },
       unsetEnv: [],
     };
+// CODEOID_PROBE_GATEWAY_SOCKET: a gateway socket the session's commands reach (codeoid's git or memory gateway), as
+// every real session has: it turns on every unix socket and hides the host's /tmp (claudeSandboxSettings).
+if (process.env.CODEOID_PROBE_GATEWAY_SOCKET) (spec as { gatewaySockets?: string[] }).gatewaySockets = [process.env.CODEOID_PROBE_GATEWAY_SOCKET];
 const sandbox = claudeSandboxSettings({ spec, config } as never, env, policy ? temp : undefined);
 /** The session's git shim, as SessionSandbox makes it: a launcher for its spec (the command sandbox, offline, a fresh temp dir per git), in a daemon-private dir. */
 function gitShim(): string {
