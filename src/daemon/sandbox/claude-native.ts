@@ -24,9 +24,10 @@
  *     only part writable, and `CLAUDE_CODE_TMPDIR` another, so the CLI's own
  *     transient files (its settings, sockets) are out of the commands'
  *     reach and no session shares a temp dir with another ({@link claudeTempEnv});
- *   - network: `on` leaves hosts to the CLI's ask, which codeoid's gate
- *     allows; `off` denies every host; `allowlist` allows only those hosts,
- *     without asking;
+ *   - network: `on` allows every host and (Linux) every unix socket a
+ *     command can see; `off` denies every host; `allowlist` allows only
+ *     those hosts, without asking; the CLI's proxy bridge sockets are shown
+ *     to commands unless it is `off`;
  *   - credentials: the credential variables the CLI runs with are denied to
  *     its commands.
  */
@@ -198,9 +199,16 @@ export function claudeSandboxSettings(
   // which are reachable (every other runtime socket, the desktop's runtime dir, the system bus, the agent's are denied
   // or hidden), and the host's /tmp (tmux, X11, ssh-agent, an IDE's sockets), which the CLI's sandbox otherwise keeps,
   // is denied too (#448 round 10): only what the sandbox shows of it (the session's own temp dirs) is there.
+  // Network "on" allows them too: other sandboxes (bwrap, Seatbelt, Docker) let a command connect to any unix socket
+  // it can see, and without this a socket in the workspace (a dev server's, a test's) refused every connect with
+  // EPERM in a Claude session only. Not for "off" or "allowlist": a socket can lead to a host the network policy keeps out.
   const sockets = physical([...(spec.dockerSockets ?? []), ...(spec.gatewaySockets ?? [])]);
-  const allSockets = sockets.length > 0 && platform === "linux";
-  if (sockets.length > 0) Object.assign(network, allSockets ? { allowAllUnixSockets: true } : { allowUnixSockets: sockets });
+  const allSockets = platform === "linux" && (sockets.length > 0 || spec.network.mode === "on");
+  if (allSockets) network.allowAllUnixSockets = true;
+  else if (sockets.length > 0) network.allowUnixSockets = sockets;
+  // With every socket allowed, local services' sockets (Postgres, MySQL, Redis) stay as unreachable as the CLI's
+  // socket block kept them: hidden. Not where the owner let in a container runtime only (root-equivalent anyway).
+  const hideServices = allSockets && !spec.serviceSockets && ((spec.gatewaySockets?.length ?? 0) > 0 || (spec.dockerSockets?.length ?? 0) === 0);
   const envVars = credentialEnvNames(env, spec.unsetEnv).map((name) => ({ name, mode: "deny" as const }));
   const roots = new Set(spec.projectRoots ?? []);
   return {
@@ -225,7 +233,7 @@ export function claudeSandboxSettings(
       denyWrite: physical([...claudeSettingsPaths(spec.workspace, env), ...denyAround(spec.readOnly ?? [], spec.writable), ...(spec.pinned ?? []).filter((p) => !holdsWritable(p, [spec.workspace, ...spec.writable]))]),
       // Local services' sockets too while the network is off (spec.serviceSockets): those in the host's /tmp are
       // behind its seccomp's unix socket block, or the denied /tmp with every socket allowed.
-      denyRead: physical([...spec.hidden, ...spec.containerSockets, ...(spec.serviceSockets ?? []).filter((p) => !HOST_SHARED_TEMP.some((t) => p === t || p.startsWith(`${t}/`)) && !p.startsWith("/private/tmp/")), ...(allSockets ? HOST_SHARED_TEMP : []), ...(allSockets && (spec.gatewaySockets?.length ?? 0) > 0 && !spec.serviceSockets ? localServiceSocketPaths() : [])]),
+      denyRead: physical([...spec.hidden, ...spec.containerSockets, ...(spec.serviceSockets ?? []).filter((p) => !HOST_SHARED_TEMP.some((t) => p === t || p.startsWith(`${t}/`)) && !p.startsWith("/private/tmp/")), ...(allSockets ? HOST_SHARED_TEMP : []), ...(hideServices ? localServiceSocketPaths() : [])]),
       // Inside the denied home: the allowlist, and what is written (a workspace in it). Not a worktree location
       // holding the session's folder: the CLI lays what is readable over what is writable, which would make the
       // folder read-only (#448 round 10); the location stays the denied home's scratch dir there.
@@ -240,12 +248,13 @@ export function claudeSandboxSettings(
           ...sockets,
         ]),
         // The CLI's network proxy bridge sockets (CLAUDE_BRIDGE_SOCKETS), which it
-        // binds in its TMPDIR beside the commands' own dir when it starts. With the host's /tmp denied (every socket
-        // allowed, above) commands couldn't reach them, and every connection failed with "Proxy CONNECT aborted":
-        // network "on" behaved like "off" for any session with a gateway. The CLI expands these patterns when it
-        // builds each command's sandbox, after the sockets exist; the whole TMPDIR can't be shown instead, since
-        // that would lay a read-only mount over the commands' writable dir in it (checked on the real CLI).
-        ...(temp && allSockets && spec.network.mode !== "off" ? CLAUDE_BRIDGE_SOCKETS.map((name) => join(physicalOf(temp.root), name)) : []),
+        // binds in its TMPDIR beside the commands' own dir when it starts. That TMPDIR is in the daemon's private
+        // temp dir, which every sandbox hides (root.ts), and with every socket allowed the host's /tmp is denied
+        // too: either way commands couldn't reach them, and every connection failed with "Proxy CONNECT aborted"
+        // (network "on" and "allowlist" behaved like "off"). The CLI expands these patterns when it builds each
+        // command's sandbox, after the sockets exist; the whole TMPDIR can't be shown instead, since that would lay
+        // a read-only mount over the commands' writable dir in it (checked on the real CLI).
+        ...(temp && spec.network.mode !== "off" ? CLAUDE_BRIDGE_SOCKETS.map((name) => join(physicalOf(temp.root), name)) : []),
       ],
     },
     network,

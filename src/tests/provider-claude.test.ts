@@ -3576,15 +3576,21 @@ describe("ClaudeProvider — the OS sandbox", () => {
     const sb = options().sandbox as Record<string, unknown>;
     expect(sb).toMatchObject({ enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: true });
     // Its commands' temp dir is the session's (#448 round 1), the CLI's own elsewhere.
-    expect(sb.filesystem).toMatchObject({ allowWrite: ["/work/repo", temp.commands].map(physicalOf), denyRead: ["/home/u/.ssh", "/home/u/.codeoid", "/run/docker.sock"].map(physicalOf) });
+    expect(sb.filesystem).toMatchObject({ allowWrite: ["/work/repo", temp.commands].map(physicalOf) });
+    const denyRead = (sb.filesystem as { denyRead: string[] }).denyRead;
+    expect(denyRead.slice(0, 3)).toEqual(["/home/u/.ssh", "/home/u/.codeoid", "/run/docker.sock"].map(physicalOf));
+    // Network on, on Linux, lets commands connect to the unix sockets they can see: the host's /tmp is denied with it.
+    if (process.platform === "linux") expect(denyRead).toEqual(expect.arrayContaining(["/tmp", "/var/tmp"]));
+    // The CLI's proxy bridge sockets in its TMPDIR (in the daemon's hidden dir) are its commands' way out.
+    expect((sb.filesystem as { allowRead: string[] }).allowRead).toEqual(expect.arrayContaining([join(physicalOf(temp.root), "claude-http-*.sock")]));
     expect((options().env as Record<string, string>).TMPDIR).toBe(temp.root);
     expect((options().env as Record<string, string>).CLAUDE_CODE_TMPDIR).toBe(temp.cli);
     // The CLI's own git is the session's shim (#448 round 4: its `git status` at every start runs inside the sandbox).
     expect((options().env as Record<string, string>).PATH?.split(":")[0]).toBe("/codeoid/launch-test/git-bin");
     // The CLI's settings (hooks, excluded commands) aren't its commands' to write.
     expect((sb.filesystem as { denyWrite: string[] }).denyWrite).toContain("/work/repo/.claude");
-    // Network on: every host, without the CLI asking (nobody answers in an unattended session).
-    expect(sb.network).toEqual({ allowedDomains: ["*"] });
+    // Network on: every host, without the CLI asking (nobody answers in an unattended session); on Linux every unix socket.
+    expect(sb.network).toEqual({ allowedDomains: ["*"], ...(process.platform === "linux" ? { allowAllUnixSockets: true } : {}) });
     // The CLI's credential variables aren't its commands'.
     const denied = (sb.credentials as { envVars: Array<{ name: string; mode: string }> } | undefined)?.envVars ?? [];
     expect(denied.every((v) => v.mode === "deny")).toBe(true);

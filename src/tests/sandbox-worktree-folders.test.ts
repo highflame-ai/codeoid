@@ -16,7 +16,7 @@ import { loadConfig, validateConfigObject } from "../config.js";
 import type { CodeoidConfig } from "../config.js";
 import { MockSessionProvider } from "../daemon/providers/mock/session-provider.js";
 import type { ProviderEvent } from "../daemon/providers/interface.js";
-import { claudeSandboxSettings, HOST_SHARED_TEMP, physicalOf } from "../daemon/sandbox/claude-native.js";
+import { CLAUDE_BRIDGE_SOCKETS, claudeSandboxSettings, HOST_SHARED_TEMP, physicalOf } from "../daemon/sandbox/claude-native.js";
 import { LocalSandboxHandle } from "../daemon/sandbox/local-handle.js";
 import { buildSandboxSpec, containerSocketPaths, dockerSocketPaths, gitLayoutOf, HOST_SOCKET_DIRS, hiddenPathsFor, LOCAL_SERVICE_SOCKET_DIRS, localServiceSocketPaths, unconnectableDockerSockets } from "../daemon/sandbox/policy.js";
 import { SandboxRegistry } from "../daemon/sandbox/registry.js";
@@ -225,6 +225,35 @@ describe("Docker access on Claude's own sandbox (#448 round 10)", () => {
     const mac = claudeSandboxSettings({ spec: spec(["/nonexistent/docker.sock"]), config }, {}, undefined, "darwin");
     expect(mac.network?.allowUnixSockets).toEqual(["/nonexistent/docker.sock"]);
     for (const t of HOST_SHARED_TEMP) expect(mac.filesystem?.denyRead).not.toContain(t);
+  });
+  test("Linux, network on with no Docker access or gateway: every unix socket allowed (a dev server's in the workspace connects), so the host's /tmp and /var/tmp are denied and local services' sockets hidden; off and allowlist keep the block, as macOS does", () => {
+    const net = (mode: "on" | "off" | "allowlist"): SandboxSpec => ({ ...spec(), network: mode === "allowlist" ? { mode, allow: ["example.com"] } : { mode } });
+    const on = claudeSandboxSettings({ spec: net("on"), config }, {}, undefined, "linux");
+    expect(on.network).toMatchObject({ allowedDomains: ["*"], allowAllUnixSockets: true });
+    expect(on.network?.allowUnixSockets).toBeUndefined();
+    for (const t of HOST_SHARED_TEMP) expect(on.filesystem?.denyRead).toContain(t);
+    for (const p of localServiceSocketPaths().filter((p) => !HOST_SHARED_TEMP.some((t) => p.startsWith(`${t}/`)))) expect(on.filesystem?.denyRead).toContain(physicalOf(p));
+    for (const mode of ["off", "allowlist"] as const) {
+      const s = claudeSandboxSettings({ spec: net(mode), config }, {}, undefined, "linux");
+      expect(s.network?.allowAllUnixSockets).toBeUndefined();
+      for (const t of HOST_SHARED_TEMP) expect(s.filesystem?.denyRead).not.toContain(t);
+    }
+    const mac = claudeSandboxSettings({ spec: net("on"), config }, {}, undefined, "darwin");
+    expect(mac.network?.allowAllUnixSockets).toBeUndefined();
+    expect(mac.network?.allowUnixSockets).toBeUndefined();
+  });
+  test("the CLI's proxy bridge sockets are shown in its TMPDIR (inside the daemon's hidden dir) whenever a host can be reached, gateway or not; never with the network off", () => {
+    const temp = { cli: "/d/c-1/cli", root: "/d/c-1/cmd", commands: "/d/c-1/cmd/claude-1" };
+    const bridges = CLAUDE_BRIDGE_SOCKETS.map((n) => `/d/c-1/cmd/${n}`);
+    for (const [mode, platform] of [["on", "linux"], ["allowlist", "linux"], ["on", "darwin"], ["allowlist", "darwin"]] as const) {
+      const s = claudeSandboxSettings({ spec: { ...spec(), network: mode === "allowlist" ? { mode, allow: ["example.com"] } : { mode } }, config }, {}, temp, platform);
+      expect(s.filesystem?.allowRead).toEqual(expect.arrayContaining(bridges));
+    }
+    const off = claudeSandboxSettings({ spec: spec(), config }, {}, temp, "linux");
+    for (const b of bridges) expect(off.filesystem?.allowRead).not.toContain(b);
+    // Only the sockets: never the TMPDIR itself (a read-only mount over the commands' writable dir in it).
+    const on = claudeSandboxSettings({ spec: { ...spec(), network: { mode: "on" } }, config }, {}, temp, "linux");
+    expect(on.filesystem?.allowRead).not.toContain(temp.root);
   });
   test("a worktree location isn't readable there (the CLI would lay it over the session's writable folder); the folder is writable", () => {
     const s = claudeSandboxSettings({ spec: spec(), config }, {}, undefined, "linux");
