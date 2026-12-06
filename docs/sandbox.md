@@ -1499,8 +1499,8 @@ Per provider:
   limits line and in the confirm: a socket in the workspace or the session's
   worktree folders, in what your home shows (`sandbox.homeReadable`), or in a
   system dir open to every user outside the home and `/tmp` (systemd's
-  journal, printing, snapd's; a local database's only with the network `on`,
-  [above](#what-is-protected)). A runtime socket you can't connect to (not in
+  journal, printing, snapd's). Local databases' sockets are hidden there
+  whatever the network. A runtime socket you can't connect to (not in
   its group) isn't counted: Docker access then says it found one you can't
   use, and nothing is opened up.
 - **Seatbelt**: the socket's file (read, and written as data: never removed or

@@ -246,25 +246,32 @@ describe("Docker access on Claude's own sandbox (#448 round 10)", () => {
     const g = ["/gw/git.sock"];
     const d = ["/run/user/1/docker.sock"];
     const svc = ["/run/postgresql"];
-    const rows: Array<[boolean, string[] | undefined, string[] | undefined, string[] | undefined, boolean]> = [
-      [false, undefined, undefined, undefined, false],
-      [false, undefined, g, undefined, false],
-      [true, svc, g, d, false],
-      [true, undefined, g, undefined, true],
-      [true, [], g, d, true],
-      [true, undefined, undefined, undefined, true],
-      [true, [], undefined, undefined, true],
-      [true, undefined, undefined, d, false],
+    const rows: Array<[boolean, string[] | undefined, boolean]> = [
+      [false, undefined, false],
+      [false, [], false],
+      [true, svc, false],
+      [true, undefined, true],
+      [true, [], true],
     ];
-    for (const [all, serviceSockets, gatewaySockets, dockerSockets, hide] of rows)
-      expect([all, serviceSockets, gatewaySockets, dockerSockets, hidesLocalServices({ serviceSockets, gatewaySockets, dockerSockets }, all)]).toEqual([all, serviceSockets, gatewaySockets, dockerSockets, hide]);
+    for (const [all, serviceSockets, hide] of rows) expect([all, serviceSockets, hidesLocalServices({ serviceSockets }, all)]).toEqual([all, serviceSockets, hide]);
+    // Through the settings: every kind of session that allows every socket hides them, Docker access alone included.
+    const on = { ...spec(), network: { mode: "on" as const } };
+    for (const extra of [{}, { gatewaySockets: g }, { dockerSockets: d }, { dockerSockets: d, gatewaySockets: g }]) {
+      const s = claudeSandboxSettings({ spec: { ...on, ...extra }, config }, {}, undefined, "linux");
+      expect(s.network?.allowAllUnixSockets).toBe(true);
+      expect(s.filesystem?.denyRead).toContain(physicalOf("/run/postgresql"));
+    }
   });
-  test("the CLI's proxy bridge sockets are shown in its TMPDIR (inside the daemon's hidden dir) whenever a host can be reached, gateway or not; never with the network off", () => {
+  test("the CLI's proxy bridge sockets are shown in its TMPDIR (inside the daemon's hidden dir) on Linux whenever a host can be reached, gateway or not; never with the network off", () => {
     const temp = { cli: "/d/c-1/cli", root: "/d/c-1/cmd", commands: "/d/c-1/cmd/claude-1" };
     const bridges = CLAUDE_BRIDGE_SOCKETS.map((n) => `/d/c-1/cmd/${n}`);
-    for (const [mode, platform] of [["on", "linux"], ["allowlist", "linux"], ["on", "darwin"], ["allowlist", "darwin"]] as const) {
-      const s = claudeSandboxSettings({ spec: { ...spec(), network: mode === "allowlist" ? { mode, allow: ["example.com"] } : { mode } }, config }, {}, temp, platform);
+    for (const mode of ["on", "allowlist"] as const) {
+      const net = mode === "allowlist" ? { mode, allow: ["example.com"] } : { mode };
+      const s = claudeSandboxSettings({ spec: { ...spec(), network: net }, config }, {}, temp, "linux");
       expect(s.filesystem?.allowRead).toEqual(expect.arrayContaining(bridges));
+      // macOS: its Seatbelt reaches the proxy by port; no bridge socket to show.
+      const mac = claudeSandboxSettings({ spec: { ...spec(), network: net }, config }, {}, temp, "darwin");
+      for (const b of bridges) expect(mac.filesystem?.allowRead).not.toContain(b);
     }
     const off = claudeSandboxSettings({ spec: spec(), config }, {}, temp, "linux");
     for (const b of bridges) expect(off.filesystem?.allowRead).not.toContain(b);

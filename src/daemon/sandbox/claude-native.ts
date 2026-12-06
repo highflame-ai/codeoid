@@ -204,6 +204,10 @@ export function claudeSandboxSettings(
   // EPERM in a Claude session only. Not for "off" or "allowlist" by itself: a socket can lead to a host the network
   // policy keeps out. A session whose owner let in Docker or connected a git remote (the gateway) has every socket
   // allowed whatever its network (the CLI can't let in just one), as before: that is the owner's choice.
+  // Abstract sockets (D-Bus, X11, systemd's) are named by no path, so no denyRead holds them: they stay out of reach
+  // only because the CLI's bubblewrap gives its commands a network namespace of their own, and abstract sockets are
+  // per namespace (checked on the real CLI: sandbox-claude-real.test.ts plants a host abstract socket). Should the CLI
+  // ever run a command in the host's namespace, every host abstract socket would be reachable with this on.
   const sockets = physical([...(spec.dockerSockets ?? []), ...(spec.gatewaySockets ?? [])]);
   const allSockets = platform === "linux" && (sockets.length > 0 || spec.network.mode === "on");
   if (allSockets) network.allowAllUnixSockets = true;
@@ -254,7 +258,8 @@ export function claudeSandboxSettings(
         // (network "on" and "allowlist" behaved like "off"). The CLI expands these patterns when it builds each
         // command's sandbox, after the sockets exist; the whole TMPDIR can't be shown instead, since that would lay
         // a read-only mount over the commands' writable dir in it (checked on the real CLI).
-        ...(temp && spec.network.mode !== "off" ? CLAUDE_BRIDGE_SOCKETS.map((name) => join(physicalOf(temp.root), name)) : []),
+        // Linux only: the socat bridge is its bubblewrap's; on macOS its Seatbelt reaches the proxy by port.
+        ...(temp && platform === "linux" && spec.network.mode !== "off" ? CLAUDE_BRIDGE_SOCKETS.map((name) => join(physicalOf(temp.root), name)) : []),
       ],
     },
     network,
@@ -265,21 +270,17 @@ export function claudeSandboxSettings(
 
 /**
  * Whether Claude's settings must hide local services' sockets (Postgres, MySQL, Redis: localServiceSocketPaths) on top
- * of what the spec hides. Only with every unix socket allowed (`allSockets`): otherwise the CLI's socket block keeps
- * them out. Not when the spec already hides them (`serviceSockets`, the network off or an allowlist). Then: hidden,
- * so allowing every socket (network "on", a gateway) reaches no more of them than the block did; except where the
- * owner let in a container runtime and no gateway, which is root-equivalent anyway and reached them before.
+ * of what the spec hides: whenever every unix socket is allowed (`allSockets`: network "on", a gateway, Docker access)
+ * and the spec doesn't already hide them (`serviceSockets`, set for the network off or an allowlist). So allowing every
+ * socket reaches none of them, as the CLI's socket block didn't. Without `allSockets` that block keeps them out.
  *
- *   allSockets  serviceSockets  gateway  docker  →  hide
- *   no          any             any      any        no
- *   yes         non-empty       any      any        no (already in denyRead)
- *   yes         none/empty      yes      any        yes
- *   yes         none/empty      no       no         yes (network "on")
- *   yes         none/empty      no       yes        no (Docker access only)
+ *   allSockets  serviceSockets  →  hide
+ *   no          any                no (the CLI's socket block)
+ *   yes         non-empty          no (already in denyRead)
+ *   yes         none/empty         yes
  */
-export function hidesLocalServices(spec: Pick<SandboxSpec, "serviceSockets" | "gatewaySockets" | "dockerSockets">, allSockets: boolean): boolean {
-  if (!allSockets || (spec.serviceSockets?.length ?? 0) > 0) return false;
-  return (spec.gatewaySockets?.length ?? 0) > 0 || (spec.dockerSockets?.length ?? 0) === 0;
+export function hidesLocalServices(spec: Pick<SandboxSpec, "serviceSockets">, allSockets: boolean): boolean {
+  return allSockets && (spec.serviceSockets?.length ?? 0) === 0;
 }
 
 /** Whether `dir` holds one of `writable` (strictly). */
