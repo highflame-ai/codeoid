@@ -166,6 +166,12 @@ export function claudeNativeEnv(
  */
 export const HOST_SHARED_TEMP: readonly string[] = ["/tmp", "/var/tmp"];
 
+/**
+ * The CLI's network proxy bridge sockets in its TMPDIR, as patterns: `claude-http-<hex>.sock` and
+ * `claude-socks-<hex>.sock` (random ids), and the multiplexed bridge `srt-mux-<pid>-<n>.sock`.
+ */
+export const CLAUDE_BRIDGE_SOCKETS: readonly string[] = ["claude-http-*.sock", "claude-socks-*.sock", "srt-mux-*.sock"];
+
 /** The SDK's `sandbox` option for a session whose sandbox is on and native. */
 export function claudeSandboxSettings(
   rt: Pick<SandboxRuntime, "spec" | "config">,
@@ -224,14 +230,23 @@ export function claudeSandboxSettings(
       // holding the session's folder: the CLI lays what is readable over what is writable, which would make the
       // folder read-only (#448 round 10); the location stays the denied home's scratch dir there.
       // The project roots the same way (they hold the workspace): each split around what is writable in it (readAround).
-      allowRead: physical([
-        spec.workspace,
-        tempDir,
-        ...spec.writable,
-        ...spec.reexposed.filter((r) => !roots.has(r) && !holdsFolder(r, spec.worktreeFolders ?? [])),
-        ...readAround([...roots], [spec.workspace, tempDir, ...spec.writable], undefined, [...spec.hidden, ...spec.containerSockets, ...(spec.serviceSockets ?? [])]),
-        ...sockets,
-      ]),
+      allowRead: [
+        ...physical([
+          spec.workspace,
+          tempDir,
+          ...spec.writable,
+          ...spec.reexposed.filter((r) => !roots.has(r) && !holdsFolder(r, spec.worktreeFolders ?? [])),
+          ...readAround([...roots], [spec.workspace, tempDir, ...spec.writable], undefined, [...spec.hidden, ...spec.containerSockets, ...(spec.serviceSockets ?? [])]),
+          ...sockets,
+        ]),
+        // The CLI's network proxy bridge sockets (CLAUDE_BRIDGE_SOCKETS), which it
+        // binds in its TMPDIR beside the commands' own dir when it starts. With the host's /tmp denied (every socket
+        // allowed, above) commands couldn't reach them, and every connection failed with "Proxy CONNECT aborted":
+        // network "on" behaved like "off" for any session with a gateway. The CLI expands these patterns when it
+        // builds each command's sandbox, after the sockets exist; the whole TMPDIR can't be shown instead, since
+        // that would lay a read-only mount over the commands' writable dir in it (checked on the real CLI).
+        ...(temp && allSockets && spec.network.mode !== "off" ? CLAUDE_BRIDGE_SOCKETS.map((name) => join(physicalOf(temp.root), name)) : []),
+      ],
     },
     network,
     ...(envVars.length > 0 ? { credentials: { envVars } } : {}),
