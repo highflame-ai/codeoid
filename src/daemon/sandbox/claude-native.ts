@@ -166,8 +166,11 @@ export function claudeNativeEnv(
  */
 export const HOST_SHARED_TEMP: readonly string[] = ["/tmp", "/var/tmp"];
 
-/** The CLI's network proxy bridge sockets in its TMPDIR, as patterns (their names end in a random hex id). */
-export const CLAUDE_BRIDGE_SOCKETS: readonly string[] = ["claude-http-*.sock", "claude-socks-*.sock"];
+/**
+ * The CLI's network proxy bridge sockets in its TMPDIR, as patterns: `claude-http-<hex>.sock` and
+ * `claude-socks-<hex>.sock` (random ids), and the multiplexed bridge `srt-mux-<pid>-<n>.sock`.
+ */
+export const CLAUDE_BRIDGE_SOCKETS: readonly string[] = ["claude-http-*.sock", "claude-socks-*.sock", "srt-mux-*.sock"];
 
 /** The SDK's `sandbox` option for a session whose sandbox is on and native. */
 export function claudeSandboxSettings(
@@ -236,7 +239,7 @@ export function claudeSandboxSettings(
           ...readAround([...roots], [spec.workspace, tempDir, ...spec.writable], undefined, [...spec.hidden, ...spec.containerSockets, ...(spec.serviceSockets ?? [])]),
           ...sockets,
         ]),
-        // The CLI's network proxy bridge sockets (`claude-http-<random>.sock`, `claude-socks-<random>.sock`), which it
+        // The CLI's network proxy bridge sockets (CLAUDE_BRIDGE_SOCKETS), which it
         // binds in its TMPDIR beside the commands' own dir when it starts. With the host's /tmp denied (every socket
         // allowed, above) commands couldn't reach them, and every connection failed with "Proxy CONNECT aborted":
         // network "on" behaved like "off" for any session with a gateway. The CLI expands these patterns when it
