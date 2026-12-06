@@ -67,7 +67,7 @@ import {
  * limits line says it (docs/sandbox.md, Docker access).
  */
 export const CLAUDE_ALL_SOCKETS_NOTE =
-  "on Claude's Linux sandbox that lets a command connect to any unix socket it can see: the host's /tmp, the desktop's runtime dir, the system bus and every other runtime's socket are hidden, and local databases' (Postgres, MySQL, Redis), but a socket in the workspace, in what your home shows (sandbox.homeReadable) or in a system dir open to every user (systemd's journal, printing) is reachable";
+  "on Claude's Linux sandbox that lets a command connect to any unix socket it can see: the host's /tmp and /var/tmp, the desktop's runtime dir, the system bus and every other runtime's socket are hidden, and local databases' (Postgres, MySQL, Redis), but a socket in the workspace, in what your home shows (sandbox.homeReadable) or in a system dir open to every user (systemd's journal, printing) is reachable";
 
 /** A session's sandbox can't satisfy what an unattended or autonomous run needs. */
 export class SandboxRequiredError extends Error {

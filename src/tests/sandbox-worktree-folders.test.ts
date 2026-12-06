@@ -233,6 +233,9 @@ describe("Docker access on Claude's own sandbox (#448 round 10)", () => {
     expect(on.network?.allowUnixSockets).toBeUndefined();
     for (const t of HOST_SHARED_TEMP) expect(on.filesystem?.denyRead).toContain(t);
     for (const p of localServiceSocketPaths().filter((p) => !HOST_SHARED_TEMP.some((t) => p.startsWith(`${t}/`)))) expect(on.filesystem?.denyRead).toContain(physicalOf(p));
+    // Those in the host's shared temp dirs (`.s.PGSQL.*`, `mysql.sock` found there) are held by the dirs' own denial.
+    for (const p of localServiceSocketPaths().filter((p) => HOST_SHARED_TEMP.some((t) => p.startsWith(`${t}/`))))
+      expect(HOST_SHARED_TEMP.some((t) => on.filesystem?.denyRead?.includes(t) && p.startsWith(`${t}/`))).toBe(true);
     for (const mode of ["off", "allowlist"] as const) {
       const s = claudeSandboxSettings({ spec: net(mode), config }, {}, undefined, "linux");
       expect(s.network?.allowAllUnixSockets).toBeUndefined();
@@ -276,8 +279,12 @@ describe("Docker access on Claude's own sandbox (#448 round 10)", () => {
     const off = claudeSandboxSettings({ spec: spec(), config }, {}, temp, "linux");
     for (const b of bridges) expect(off.filesystem?.allowRead).not.toContain(b);
     // Only the sockets: never the TMPDIR itself (a read-only mount over the commands' writable dir in it).
-    const on = claudeSandboxSettings({ spec: { ...spec(), network: { mode: "on" } }, config }, {}, temp, "linux");
+    const on = claudeSandboxSettings({ spec: { ...spec(), hidden: ["/h", "/d"], network: { mode: "on" } }, config }, {}, temp, "linux");
     expect(on.filesystem?.allowRead).not.toContain(temp.root);
+    // What they are shown through: the daemon's hidden temp dir, named the same way (physicalOf) on both lists, so the
+    // CLI lays the patterns over that denial (checked on the real CLI: sandbox-claude-real.test.ts, CODEOID_PROBE_DAEMON_TMP).
+    expect(on.filesystem?.denyRead).toContain(physicalOf("/d"));
+    for (const b of bridges) expect(b.startsWith(`${physicalOf("/d")}/`)).toBe(true);
   });
   test("a worktree location isn't readable there (the CLI would lay it over the session's writable folder); the folder is writable", () => {
     const s = claudeSandboxSettings({ spec: spec(), config }, {}, undefined, "linux");
