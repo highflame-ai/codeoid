@@ -90,6 +90,28 @@ describe.skipIf(!ready)("Claude Code's sandbox with codeoid's policy, for real",
     expect(r.toolResult).toContain("sandbox_violations");
   }, 120_000);
 
+  // Every real session has a gateway socket (git, memory), which allows every unix socket and hides the host's /tmp.
+  // The CLI's proxy bridge sockets in its TMPDIR were hidden with it: every connection failed "Proxy CONNECT aborted".
+  const internet = process.env.CODEOID_TEST_NO_INTERNET !== "1";
+  test.skipIf(!internet)("network on, in a session with a gateway: a command reaches a host through the CLI's proxy, and its temp dir stays writable", async () => {
+    const gw = join(root, "gw");
+    mkdirSync(gw, { recursive: true });
+    const sock = join(gw, "gateway.sock");
+    const server = Bun.listen({ unix: sock, socket: { data() {} } });
+    try {
+      const cmd = `curl -sS -m 15 -o /dev/null -w "http=%{http_code}" https://example.com/ 2>&1; echo; touch "$TMPDIR/w" && echo TMP-WRITABLE; echo done`;
+      const on = await probe("on", cmd, ["policy"], { CODEOID_PROBE_GATEWAY_SOCKET: sock });
+      expect(on.toolResult).toContain("http=200");
+      expect(on.toolResult).toContain("TMP-WRITABLE");
+      // The bridge sockets shown for "on" don't open a way out for "off".
+      const off = await probe("off", cmd, ["policy"], { CODEOID_PROBE_GATEWAY_SOCKET: sock });
+      expect(off.toolResult).not.toContain("http=200");
+      expect(off.toolResult).toContain("TMP-WRITABLE");
+    } finally {
+      server.stop(true);
+    }
+  }, 300_000);
+
   test("the CLI binds its sandbox's sockets in a temp dir right at codeoid's limit and fails just past it, so UNIX_SOCKET_PATH_MAX and CLAUDE_SOCKET_SUFFIX_MAX match the CLI", async () => {
     // At the limit the dir fits even the SOCKS socket; two bytes past, even the shorter HTTP one
     // (one byte past can still work: when the CLI's two proxies share a port it makes only the HTTP socket).
