@@ -208,9 +208,7 @@ export function claudeSandboxSettings(
   const allSockets = platform === "linux" && (sockets.length > 0 || spec.network.mode === "on");
   if (allSockets) network.allowAllUnixSockets = true;
   else if (sockets.length > 0) network.allowUnixSockets = sockets;
-  // With every socket allowed, local services' sockets (Postgres, MySQL, Redis) stay as unreachable as the CLI's
-  // socket block kept them: hidden. Not where the owner let in a container runtime only (root-equivalent anyway).
-  const hideServices = allSockets && (spec.serviceSockets?.length ?? 0) === 0 && ((spec.gatewaySockets?.length ?? 0) > 0 || (spec.dockerSockets?.length ?? 0) === 0);
+  const hideServices = hidesLocalServices(spec, allSockets);
   const envVars = credentialEnvNames(env, spec.unsetEnv).map((name) => ({ name, mode: "deny" as const }));
   const roots = new Set(spec.projectRoots ?? []);
   return {
@@ -263,6 +261,25 @@ export function claudeSandboxSettings(
     ...(envVars.length > 0 ? { credentials: { envVars } } : {}),
     ...(rt.config.bwrapPath ? { bwrapPath: rt.config.bwrapPath } : {}),
   };
+}
+
+/**
+ * Whether Claude's settings must hide local services' sockets (Postgres, MySQL, Redis: localServiceSocketPaths) on top
+ * of what the spec hides. Only with every unix socket allowed (`allSockets`): otherwise the CLI's socket block keeps
+ * them out. Not when the spec already hides them (`serviceSockets`, the network off or an allowlist). Then: hidden,
+ * so allowing every socket (network "on", a gateway) reaches no more of them than the block did; except where the
+ * owner let in a container runtime and no gateway, which is root-equivalent anyway and reached them before.
+ *
+ *   allSockets  serviceSockets  gateway  docker  →  hide
+ *   no          any             any      any        no
+ *   yes         non-empty       any      any        no (already in denyRead)
+ *   yes         none/empty      yes      any        yes
+ *   yes         none/empty      no       no         yes (network "on")
+ *   yes         none/empty      no       yes        no (Docker access only)
+ */
+export function hidesLocalServices(spec: Pick<SandboxSpec, "serviceSockets" | "gatewaySockets" | "dockerSockets">, allSockets: boolean): boolean {
+  if (!allSockets || (spec.serviceSockets?.length ?? 0) > 0) return false;
+  return (spec.gatewaySockets?.length ?? 0) > 0 || (spec.dockerSockets?.length ?? 0) === 0;
 }
 
 /** Whether `dir` holds one of `writable` (strictly). */

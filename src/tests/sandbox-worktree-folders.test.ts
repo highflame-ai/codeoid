@@ -16,7 +16,7 @@ import { loadConfig, validateConfigObject } from "../config.js";
 import type { CodeoidConfig } from "../config.js";
 import { MockSessionProvider } from "../daemon/providers/mock/session-provider.js";
 import type { ProviderEvent } from "../daemon/providers/interface.js";
-import { CLAUDE_BRIDGE_SOCKETS, claudeSandboxSettings, HOST_SHARED_TEMP, physicalOf } from "../daemon/sandbox/claude-native.js";
+import { CLAUDE_BRIDGE_SOCKETS, claudeSandboxSettings, HOST_SHARED_TEMP, hidesLocalServices, physicalOf } from "../daemon/sandbox/claude-native.js";
 import { LocalSandboxHandle } from "../daemon/sandbox/local-handle.js";
 import { buildSandboxSpec, containerSocketPaths, dockerSocketPaths, gitLayoutOf, HOST_SOCKET_DIRS, hiddenPathsFor, LOCAL_SERVICE_SOCKET_DIRS, localServiceSocketPaths, unconnectableDockerSockets } from "../daemon/sandbox/policy.js";
 import { SandboxRegistry } from "../daemon/sandbox/registry.js";
@@ -241,6 +241,23 @@ describe("Docker access on Claude's own sandbox (#448 round 10)", () => {
     const mac = claudeSandboxSettings({ spec: net("on"), config }, {}, undefined, "darwin");
     expect(mac.network?.allowAllUnixSockets).toBeUndefined();
     expect(mac.network?.allowUnixSockets).toBeUndefined();
+  });
+  test("which sessions hide local services' sockets once every unix socket is allowed (hidesLocalServices' table)", () => {
+    const g = ["/gw/git.sock"];
+    const d = ["/run/user/1/docker.sock"];
+    const svc = ["/run/postgresql"];
+    const rows: Array<[boolean, string[] | undefined, string[] | undefined, string[] | undefined, boolean]> = [
+      [false, undefined, undefined, undefined, false],
+      [false, undefined, g, undefined, false],
+      [true, svc, g, d, false],
+      [true, undefined, g, undefined, true],
+      [true, [], g, d, true],
+      [true, undefined, undefined, undefined, true],
+      [true, [], undefined, undefined, true],
+      [true, undefined, undefined, d, false],
+    ];
+    for (const [all, serviceSockets, gatewaySockets, dockerSockets, hide] of rows)
+      expect([all, serviceSockets, gatewaySockets, dockerSockets, hidesLocalServices({ serviceSockets, gatewaySockets, dockerSockets }, all)]).toEqual([all, serviceSockets, gatewaySockets, dockerSockets, hide]);
   });
   test("the CLI's proxy bridge sockets are shown in its TMPDIR (inside the daemon's hidden dir) whenever a host can be reached, gateway or not; never with the network off", () => {
     const temp = { cli: "/d/c-1/cli", root: "/d/c-1/cmd", commands: "/d/c-1/cmd/claude-1" };
