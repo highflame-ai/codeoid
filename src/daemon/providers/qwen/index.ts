@@ -33,7 +33,7 @@ import type { McpTenant } from "../../mcp/oauth.js";
 import { allowedMcpNames } from "../acp/index.js";
 import { query, type Query, type SDKMessage, type SDKUserMessage } from "@qwen-code/sdk";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, join, resolve as resolvePath } from "node:path";
@@ -464,6 +464,8 @@ export class QwenProvider implements SessionProvider {
         ...(account ? qwenAccountEnv(account, buildQwenEnv()) : {}),
         ...(baseUrl ? { OPENAI_BASE_URL: baseUrl } : {}),
         ...(model ? { OPENAI_MODEL: model } : {}),
+        // codeoid's settings defaults (writeQwenDefaults), unless the owner already points Qwen at their own.
+        [QWEN_DEFAULTS_ENV]: process.env[QWEN_DEFAULTS_ENV] || writeQwenDefaults(join(homedir(), ".codeoid", "qwen"), qwenCfg?.maxToolCallsPerTurn),
       },
       init.extraEnv,
     );
@@ -1217,6 +1219,24 @@ export function qwenCliArgv(configured: string | undefined): string[] {
   return /\.(?:m?js|cjs)$/i.test(abs) ? [process.execPath, abs] : [abs];
 }
 
+/** Qwen Code's lowest-precedence settings file: a user's or project's own settings override it. */
+export const QWEN_DEFAULTS_ENV = "QWEN_CODE_SYSTEM_DEFAULTS_PATH";
+const QWEN_DEFAULTS_FILE = "codeoid-qwen-defaults.json";
+
+/**
+ * Settings codeoid gives every Qwen session as system defaults. Today one:
+ * no per-turn tool-call cap (Qwen's default of 100 halts long agentic turns;
+ * codeoid's tool budgets and time limits bound the session instead), unless
+ * `providers.qwen.maxToolCallsPerTurn` says otherwise. Written once per
+ * session start; returns the file's path.
+ */
+export function writeQwenDefaults(dir: string, maxToolCallsPerTurn: number | undefined): string {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, QWEN_DEFAULTS_FILE);
+  writeFileSync(file, `${JSON.stringify({ model: { maxToolCallsPerTurn: maxToolCallsPerTurn ?? 0 } }, null, 2)}\n`);
+  return file;
+}
+
 /**
  * The SDK's `pathToQwenExecutable` (#448): with the session's sandbox
  * around the process, a launcher that starts the CLI inside it, in a private
@@ -1233,7 +1253,14 @@ export function qwenExecutableOption<E extends Record<string, string | undefined
   if (!rt?.plan.wrapsBackend) return configured ? { pathToQwenExecutable: configured } : {};
   const argv = qwenCliArgv(configured);
   const own = preparePrivateHome(env.QWEN_HOME || join(env.HOME || homedir(), ".qwen"), rt.privateHome("qwen"), QWEN_HOME_LAYOUT, { state: rt.stateDir("qwen") });
-  const withHome = { ...env, QWEN_HOME: own.home };
+  const withHome: E & { QWEN_HOME: string } = { ...env, QWEN_HOME: own.home };
+  // The settings defaults file lives in the daemon's home, which the sandbox hides: the CLI gets a copy in its private home.
+  const defaults = env[QWEN_DEFAULTS_ENV];
+  if (defaults && existsSync(defaults)) {
+    const copy = join(own.home, QWEN_DEFAULTS_FILE);
+    writeFileSync(copy, readFileSync(defaults));
+    (withHome as Record<string, string | undefined>)[QWEN_DEFAULTS_ENV] = copy;
+  }
   // Closed when the query is replaced or torn down: a login the CLI refreshed is written back then.
   const handle = withLoginsSynced(rt.openSync(own.writable, { readable: [...own.readable, ...programLocations(argv[0] ?? "", argv.slice(1))] }), own, rt.warn);
   return { pathToQwenExecutable: rt.launcher(handle, argv, Object.keys(withHome), "qwen"), env: withHome, handle };
