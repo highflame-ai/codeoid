@@ -203,15 +203,16 @@ const GATEWAY_HEADER = "x-highflame-apikey";
  *
  * Forge launches a sandbox with the per-sandbox BADGE wired in as the gateway
  * credential (`x-highflame-apikey`, plus `ANTHROPIC_AUTH_TOKEN` when the user
- * brought no key of their own). The badge is deliberately narrow — `nhi:manage`
- * so codeoid can register its own identities, plus the `session:*` / `fs:read`
- * / `pipeline:*` web-operator set — and it holds no `tools:*` at all.
+ * brought no key of their own). The badge is the sandbox's own identity:
+ * codeoid registers its per-session identities with it, which needs no scope
+ * since Forge v1.34.0, and its ceiling is the `session:*` / `fs:read` /
+ * `pipeline:*` web-operator set.
  *
- * Shield checks the privilege ceiling before Cedar and before any detector:
- * `process_prompt` requires `tools:read`. So every LLM call a sandbox made was
- * denied outright — "token missing required scope tools:read" — while the
- * correct credential, the per-session identity registered with the full
- * `tools:*` set, sat unused a few hundred milliseconds away (forge#111).
+ * An LLM call should name the identity doing the work, so the gateway
+ * credential moves from the badge to the per-session identity. The move first
+ * fixed forge#111: Shield then checked a `tools:read` scope before Cedar and
+ * refused every prompt the badge sent. Shield dropped that check
+ * (highflame-shield#574), so today the move is about attribution.
  *
  * Widening the badge would have been the wrong repair: those scopes would then
  * be held sandbox-wide for the badge's whole life, which is exactly what the
