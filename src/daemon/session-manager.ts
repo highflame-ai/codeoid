@@ -640,6 +640,13 @@ export class SessionManager {
   /** Loop watches: repository events → repair runs (docs/loops.md "Watches"). */
   #watches?: WatchService;
   #evidenceTimers: ReturnType<typeof setTimeout>[] = [];
+  #evidenceSweep: (() => void) | null = null;
+
+  /** Test seam: run the evidence retention sweep now; how many sweep timers are still set. */
+  _evidenceSweepForTest(): number {
+    this.#evidenceSweep?.();
+    return this.#evidenceTimers.length;
+  }
   /** Routines (docs/routines.md); undefined when `routines.enabled` is off. */
   #routines?: RoutineService;
   /** Pack curation surface (registries + install/trust/select) — always present,
@@ -866,12 +873,20 @@ export class SessionManager {
       this.#evidence = evidence;
       // Retention: off the boot path, then daily.
       const sweep = (): void => {
+        // drain() stops these before the store closes; a manager never drained (a test's)
+        // may still have them: once the store is gone, stop instead of failing each time.
+        if (store.closed) {
+          for (const t of this.#evidenceTimers) clearTimeout(t);
+          this.#evidenceTimers = [];
+          return;
+        }
         try {
           evidence.sweep();
         } catch (err) {
           console.error(`[evidence] retention sweep failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       };
+      this.#evidenceSweep = sweep;
       this.#evidenceTimers.push(setTimeout(sweep, 60_000).unref(), setInterval(sweep, 24 * 60 * 60 * 1000).unref());
       const loops = new LoopService(new LoopStore(store.database), this.#makeLoopHost(evidence, join(dirname(opts.config.dbPath), "loop-checks"), opts._testGithubRemote));
       loops.setEvidenceLookup((run, ids) =>
