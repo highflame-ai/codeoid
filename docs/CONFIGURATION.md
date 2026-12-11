@@ -227,6 +227,16 @@ codeoid settings set <key> <value>          # a secret is prompted for (or read 
 codeoid settings unset <key>                # back to the default
 ```
 
+### Qwen Code
+
+Qwen Code stops a turn after 100 tool calls of its own accord ("turn_tool_call_cap"), which cuts long agentic turns short. codeoid's tool budgets and run time limits already bound a session, so every Qwen session codeoid starts gets no per-turn cap:
+
+```json
+{ "providers": { "qwen": { "maxToolCallsPerTurn": 0 } } }
+```
+
+That is the default; set a positive number to restore a cap. codeoid passes it as a Qwen *system default* (`QWEN_CODE_SYSTEM_DEFAULTS_PATH`), the lowest-precedence settings file, so a `model.maxToolCallsPerTurn` in your own `~/.qwen/settings.json` or a project's `.qwen/settings.json` still wins. If you already point `QWEN_CODE_SYSTEM_DEFAULTS_PATH` at a file of your own, codeoid uses yours instead.
+
 ### opencode
 
 The opencode backend (opencode 2.2.5 or a later 2.2.x) is on by default when an `opencode` binary resolves. codeoid runs one private `opencode serve` per daemon, with its own database; docs/opencode.md has setup, credentials, and what it supports.

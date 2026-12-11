@@ -1100,6 +1100,14 @@ const ProvidersSchema = z
          * against — the same posture as the pinned gemini-cli dependency.
          */
         command: z.string().optional(),
+        /**
+         * Qwen Code's own cap on tool calls in one turn (`model.maxToolCallsPerTurn`;
+         * its default, 100, halts long agentic turns with "turn_tool_call_cap").
+         * codeoid's tool budgets and run time limits already bound a session, so
+         * codeoid passes 0 (no cap) unless this says otherwise. Given as a system
+         * *default*: a user's or project's own Qwen setting still wins.
+         */
+        maxToolCallsPerTurn: z.number().int().optional(),
       })
       .default({ enabled: true }),
     /**
@@ -1812,6 +1820,7 @@ export interface CodeoidConfig {
       baseUrl?: string;
       model?: string;
       command?: string;
+      maxToolCallsPerTurn?: number;
     };
     llamacpp: {
       enabled: boolean;
