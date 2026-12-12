@@ -244,6 +244,13 @@ export interface NormalizedTurnResult {
    * enforces, which a model-id table is not.
    */
   contextWindow?: number;
+  /**
+   * Tokens in the model's context at the END of this turn, as the backend
+   * measured it. For backends that send no per-call usage (`llm_call` events):
+   * without it the session can only sum the turn's calls, and a turn with
+   * several model calls then reads as a full window.
+   */
+  contextTokens?: number;
   stopReason?: string;
   isError?: boolean;
   errorMessage?: string;
