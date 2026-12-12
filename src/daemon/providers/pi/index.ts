@@ -114,6 +114,8 @@ interface PiSessionStats {
   cost: number;
   /** `contextUsage.contextWindow` — pi's window for its current model. */
   contextWindow?: number;
+  /** `contextUsage.tokens` — what is in pi's context now (absent right after a compaction). */
+  contextTokens?: number;
 }
 
 const EMPTY_STATS: PiSessionStats = {
@@ -538,7 +540,7 @@ export class PiProvider implements SessionProvider {
         | {
             tokens?: Partial<PiSessionStats["tokens"]>;
             cost?: number;
-            contextUsage?: { contextWindow?: number };
+            contextUsage?: { contextWindow?: number; tokens?: number | null };
           }
         | undefined;
       // pi reports the window of the model it is running on the same stats
@@ -546,8 +548,10 @@ export class PiProvider implements SessionProvider {
       // `contextUsage: { tokens, contextWindow, percent }`). It was dropped
       // here, which left pi on a model-id guess — 200k for a 1M Gemini.
       const window = data?.contextUsage?.contextWindow;
+      const ctxTokens = data?.contextUsage?.tokens;
       return {
         ...(typeof window === "number" && window > 0 ? { contextWindow: window } : {}),
+        ...(typeof ctxTokens === "number" && ctxTokens > 0 ? { contextTokens: ctxTokens } : {}),
         tokens: {
           input: data?.tokens?.input ?? 0,
           output: data?.tokens?.output ?? 0,
@@ -621,6 +625,10 @@ export class PiProvider implements SessionProvider {
       ...(stats.cost - prev.cost > 0 ? { costSource: "backend" as const } : {}),
       durationMs: Date.now() - this.#turnStartedAt,
       ...(stats.contextWindow !== undefined ? { contextWindow: stats.contextWindow } : {}),
+      // The occupancy pi measured, not the turn's summed input: `tokens.input`
+      // is cumulative over every model call, so the delta above counts the
+      // same context once per call.
+      ...(stats.contextTokens !== undefined ? { contextTokens: stats.contextTokens } : {}),
       stopReason: this.#lastStopReason,
     };
     queue.push({ type: "turn_done", result });
