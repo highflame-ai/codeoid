@@ -2303,10 +2303,10 @@ connections
 connections
   .command("approve <code>")
   .description("Approve the sign-in whose page shows <code> (only one you opened yourself): it acts as you (delegated) and can create, prompt and stop sessions")
-  .option("--autonomous", "also let it start sessions in autonomous mode (they run inside their OS sandbox, without asking you)")
+  .option("--autonomous", "also let it start autonomous sessions, and prompt yours, only where the OS sandbox is on and enforced, without Docker access, and not in your home directory")
   .action((code: string, opts: { autonomous?: boolean }) =>
     withClient(async (c) => {
-      const resp = await c.request({ type: "mcp.connections.approve", id: randomUUID(), code, ...(opts.autonomous ? { autonomous: true } : {}) });
+      const resp = await c.request({ type: "mcp.connections.approve", id: randomUUID(), code: code.trim(), ...(opts.autonomous ? { autonomous: true } : {}) });
       if (resp.type !== "mcp.connections.approve.result") {
         process.exitCode = 1;
         return c.printError(resp);
@@ -2321,7 +2321,7 @@ connections
   .description("Decline the sign-in showing <code>")
   .action((code: string) =>
     withClient(async (c) => {
-      const resp = await c.request({ type: "mcp.connections.deny", id: randomUUID(), code });
+      const resp = await c.request({ type: "mcp.connections.deny", id: randomUUID(), code: code.trim() });
       if (resp.type !== "response.ok") {
         process.exitCode = 1;
         return c.printError(resp);

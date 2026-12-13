@@ -908,7 +908,19 @@ const McpControlOAuthSchema = z
      * More redirect URIs a client may register, beyond claude.ai's own and
      * loopback ones. Exact strings, https only.
      */
-    redirectUris: z.array(z.string().refine((u) => URL.canParse(u) && new URL(u).protocol === "https:", "an https URL")).default([]),
+    redirectUris: z
+      .array(
+        z
+          .string()
+          .max(2048)
+          .refine((u) => {
+            if (!URL.canParse(u)) return false;
+            const x = new URL(u);
+            return x.protocol === "https:" && !x.username && !x.password && !x.hash;
+          }, "an https URL without credentials or a fragment"),
+      )
+      .max(64)
+      .default([]),
     /** Access token lifetime. */
     accessTokenMinutes: z.number().int().min(5).max(24 * 60).default(60),
     /** Refresh token lifetime (rotated at each use). */
