@@ -69,7 +69,7 @@ An allowed `Write` really writes (inside the workdir only, never through a symli
 
 ## Real backends against aimock
 
-`specs/backends-aimock.spec.ts` runs each backend's real CLI (the Claude Code
+`specs/backends-aimock.spec.ts` and `specs/backends-aimock-turns.spec.ts` run each backend's real CLI (the Claude Code
 CLI, Codex) in the daemon, with its model played by
 [aimock](https://github.com/CopilotKit/aimock): a local server that answers as
 the Anthropic and OpenAI APIs, from fixtures each test scripts. No credentials,
@@ -77,3 +77,5 @@ no spend. `e2e/aimock.ts` says how each backend is pointed at it and how its
 model calls a tool. A backend whose CLI isn't installed is skipped, unless
 `CODEOID_E2E_REQUIRE_BACKENDS` names it (CI: `claude,codex`), which fails
 instead. Release gate tier 2, docs/release-gate.md.
+aimock's own journal cuts request bodies over 64 KB (Claude's are bigger), so
+`requestWith` reads the requests `script`'s fixtures were handed instead.

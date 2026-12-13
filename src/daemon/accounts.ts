@@ -98,7 +98,13 @@ const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/;
 /** Headers the HTTP client owns; setting them would break or smuggle the request. */
 const RESERVED_HEADERS = new Set(["host", "content-length", "content-type", "transfer-encoding", "connection", "accept-encoding"]);
 /** Kinds whose credential is the vendor's files in the account home, written by a sign-in. */
-export const LOGIN_KINDS: ReadonlySet<AccountKind> = new Set(["chatgpt-login"]);
+export const LOGIN_KINDS: ReadonlySet<AccountKind> = new Set(["chatgpt-login", "antigravity-login"]);
+
+/** The account kind a finished sign-in for a NAMED account creates, by backend (claude's is its token: `subscription`). */
+export const LOGIN_KIND_FOR: Readonly<Record<string, AccountKind>> = {
+  codex: "chatgpt-login",
+  antigravity: "antigravity-login",
+};
 
 export function validateAccountName(name: string): void {
   if (name === DEFAULT_ACCOUNT) {

@@ -18,13 +18,21 @@ import { MockSessionProvider } from "../daemon/providers/mock/session-provider.j
 import { claudeHostFiles } from "../daemon/providers/claude/host-files.js";
 import { claudeProjectDirName } from "../daemon/providers/claude/native-history.js";
 import type { BackendHostFiles } from "../daemon/sandbox/host-file-tools.js";
+import { CLAUDE_SOCKET_SUFFIX_MAX, claudeTempSocketProblem, UNIX_SOCKET_PATH_MAX } from "../daemon/sandbox/claude-native.js";
 import { confinementFor } from "../daemon/sandbox/confinement.js";
 import { LocalSandboxHandle } from "../daemon/sandbox/local-handle.js";
 import { SandboxRegistry } from "../daemon/sandbox/registry.js";
 import { effectiveSetting, openCheckSandbox, resolveSandbox, SandboxRequiredError, type SandboxRuntime, SessionSandbox, sandboxRefusalOf, widens } from "../daemon/sandbox/session-sandbox.js";
-import { sandboxConfigOf } from "../daemon/sandbox/policy.js";
-import { sandboxRoot } from "../daemon/sandbox/root.js";
+import { hiddenPathsFor, sandboxConfigOf } from "../daemon/sandbox/policy.js";
+import { PRIVATE_HOMES_DIR, privateHomesRoot, sandboxRoot, sweepPrivateHomes } from "../daemon/sandbox/root.js";
 import type { NetworkMode, SandboxProbe, SandboxProvider, SandboxSpec } from "../daemon/sandbox/types.js";
+
+/** Scratch outside the host's /tmp for private-homes tests (CODEOID_TEST_SANDBOX_DIR, else ~/.cache), made if missing. */
+function homesScratch(): string {
+  const dir = process.env.CODEOID_TEST_SANDBOX_DIR ?? join(homedir(), ".cache");
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
 import { Session, type SessionCreateOptions } from "../daemon/session.js";
 import { loadShellParser } from "../daemon/shell/parse.js";
 import { Store } from "../daemon/store.js";
@@ -921,6 +929,115 @@ describe("round 1 of the #448 audit", () => {
     await sbx.close();
     expect(existsSync(home)).toBe(false);
     expect(existsSync(t.cli)).toBe(false);
+  });
+
+  test("Claude's temp dirs leave room for its sandbox's unix sockets, with a real session id (a long dir made every command fail with 'Failed to create bridge sockets')", async () => {
+    const sbx = new SessionSandbox({ sessionId: randomUUID(), workdir, registry: registry() });
+    await sbx.refresh("pi");
+    const t = (sbx.runtime as SandboxRuntime).claudeTemp();
+    // Linux only: the sockets are the CLI's bubblewrap bridge (macOS's /var/folders/…/T/ is far longer, and needs none).
+    if (process.platform === "linux") {
+      for (const dir of [t.cli, t.root]) {
+        expect(Buffer.byteLength(dir) + CLAUDE_SOCKET_SUFFIX_MAX).toBeLessThanOrEqual(UNIX_SOCKET_PATH_MAX);
+      }
+    }
+    expect(claudeTempSocketProblem(t)).toBeNull();
+    await sbx.close();
+  });
+
+  test("a temp dir too long for the sockets is named with its cause, not left to fail every command (Linux)", () => {
+    const long = `/${"x".repeat(UNIX_SOCKET_PATH_MAX)}`;
+    expect(claudeTempSocketProblem({ cli: long, root: "/tmp/c" }, "linux")).toContain("shorter TMPDIR");
+    expect(claudeTempSocketProblem({ cli: "/tmp/c/cli", root: long }, "linux")).toContain(`${UNIX_SOCKET_PATH_MAX}-byte limit`);
+    // At the limit exactly is fine; one byte past is not.
+    const fits = `/${"a".repeat(UNIX_SOCKET_PATH_MAX - CLAUDE_SOCKET_SUFFIX_MAX - 1)}`;
+    expect(claudeTempSocketProblem({ cli: fits, root: fits }, "linux")).toBeNull();
+    expect(claudeTempSocketProblem({ cli: `${fits}a`, root: fits }, "linux")).not.toBeNull();
+  });
+
+  test("macOS isn't checked: Claude's Seatbelt sandbox binds no sockets there, and a native session under the default /var/folders/…/T/ temp dir must keep starting", () => {
+    const macTemp = "/var/folders/k7/3x9z1q2n5v8b6m4c0d7f2g1h0000gn/T/codeoid-sandbox-Ab12Cd/c-4e2438ad-Fswjlf";
+    expect(claudeTempSocketProblem({ cli: `${macTemp}/cli`, root: `${macTemp}/cmd` }, "linux")).not.toBeNull();
+    expect(claudeTempSocketProblem({ cli: `${macTemp}/cli`, root: `${macTemp}/cmd` }, "darwin")).toBeNull();
+  });
+
+  test("private homes live under the transcripts dir, out of the host's temp dir (codex won't keep its sandbox helpers under /tmp), private, and gone with the session", async () => {
+    const transcripts = mkdtempSync(join(homesScratch(), "codeoid-homes-test-"));
+    try {
+      const config = { transcriptDir: transcripts, sandbox: { provider: "auto", network: "on", allowedHosts: [], hiddenPaths: [], homeReadable: [], docker: { image: "x" } } } as never;
+      const sbx = new SessionSandbox({ sessionId: randomUUID(), workdir, registry: registry(), config });
+      await sbx.refresh("pi");
+      const home = (sbx.runtime as SandboxRuntime).privateHome("codex");
+      const root = privateHomesRoot(transcripts);
+      expect(home.startsWith(`${root}/`)).toBe(true);
+      expect(root.startsWith(join(transcripts, PRIVATE_HOMES_DIR, `${process.pid}-`))).toBe(true);
+      expect(home.startsWith(`${tmpdir()}/`)).toBe(false);
+      expect(statSync(root).mode & 0o777).toBe(0o700);
+      expect(statSync(home).mode & 0o777).toBe(0o700);
+      await sbx.close();
+      expect(existsSync(home)).toBe(false);
+      expect(existsSync(root)).toBe(true); // the daemon's root stays for its other sessions
+    } finally {
+      rmSync(transcripts, { recursive: true, force: true });
+    }
+  });
+
+  test("a killed daemon's private homes are swept when the next one makes its root; a live one's are left alone", () => {
+    const transcripts = mkdtempSync(join(homesScratch(), "codeoid-homes-sweep-"));
+    try {
+      const parent = join(transcripts, PRIVATE_HOMES_DIR);
+      // A pid no process has (past Linux's pid_max ceiling), and one that is alive (this test's parent).
+      const dead = join(parent, "4194399-abcdef");
+      const live = join(parent, `${process.ppid}-abcdef`);
+      for (const d of [dead, live]) mkdirSync(join(d, "home-x", "codex"), { recursive: true });
+      writeFileSync(join(dead, "home-x", "codex", "auth.json"), "{}");
+      const root = privateHomesRoot(transcripts);
+      expect(existsSync(dead)).toBe(false);
+      expect(existsSync(live)).toBe(true);
+      expect(existsSync(root)).toBe(true);
+      expect(privateHomesRoot(transcripts)).toBe(root); // one root per daemon
+    } finally {
+      rmSync(transcripts, { recursive: true, force: true });
+    }
+  });
+
+  test("a killed daemon that had this daemon's pid (pid 1 in a container) is swept too; the root this daemon made survives a later sweep", () => {
+    const transcripts = mkdtempSync(join(homesScratch(), "codeoid-homes-samepid-"));
+    try {
+      const parent = join(transcripts, PRIVATE_HOMES_DIR);
+      const stale = join(parent, `${process.pid}-stale1`);
+      mkdirSync(join(stale, "home-x", "codex"), { recursive: true });
+      writeFileSync(join(stale, "home-x", "codex", "auth.json"), "{}");
+      expect(sweepPrivateHomes(transcripts)).toBe(1);
+      expect(existsSync(stale)).toBe(false);
+      const root = privateHomesRoot(transcripts);
+      expect(sweepPrivateHomes(transcripts)).toBe(0); // the daemon's own root, made by this process, stays
+      expect(existsSync(root)).toBe(true);
+    } finally {
+      rmSync(transcripts, { recursive: true, force: true });
+    }
+  });
+
+  test("the daemon's start-up sweep (holding the transcripts dir's lock) removes every root it didn't make, even one whose pid now names a live process (reused after a reboot, pid 1 seen from a container)", () => {
+    const transcripts = mkdtempSync(join(homesScratch(), "codeoid-homes-excl-"));
+    try {
+      const parent = join(transcripts, PRIVATE_HOMES_DIR);
+      const reused = join(parent, `${process.ppid}-oldboot`);
+      mkdirSync(join(reused, "home-x", "codex"), { recursive: true });
+      expect(sweepPrivateHomes(transcripts)).toBe(0); // without the lock: a live pid's root is left alone
+      expect(existsSync(reused)).toBe(true);
+      const root = privateHomesRoot(transcripts);
+      expect(sweepPrivateHomes(transcripts, { exclusive: true })).toBe(1);
+      expect(existsSync(reused)).toBe(false);
+      expect(existsSync(root)).toBe(true); // never its own
+    } finally {
+      rmSync(transcripts, { recursive: true, force: true });
+    }
+  });
+
+  test("private homes are hidden from every sandbox even when the data dirs can't be named (a config with a transcripts dir and no database path)", () => {
+    const hidden = hiddenPathsFor({ transcriptDir: "/srv/codeoid/transcripts" } as never, { home: "/home/u", env: {}, configDir: "/home/u/.codeoid" });
+    expect(hidden).toContain(join("/srv/codeoid/transcripts", PRIVATE_HOMES_DIR));
   });
 
   test("the sandbox isn't changed while the session is busy (a turn waiting on an approval, background work), so what runs always matches what it says", async () => {

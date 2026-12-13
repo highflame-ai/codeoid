@@ -283,6 +283,13 @@ describe("config", () => {
     expect(c.sandbox).toEqual({ provider: "auto", network: "on", allowedHosts: [], hiddenPaths: [], homeReadable: [...DEFAULT_HOME_READABLE], worktreeRoots: [], projectRoots: ["@parent"], docker: { image: "node:22-bookworm-slim", socket: false }, git: { enabled: true }, push: { enabled: true, protectedBranches: ["main", "master"] } });
   });
 
+  test("an environment override changes only its own load, never the defaults a later load gets (zod 4 hands out the schema's default objects)", () => {
+    expect(loadConfig({ raw: {}, env: { CODEOID_SANDBOX_DOCKER_SOCKET: "true" }, quiet: true }).sandbox?.docker.socket).toBe(true);
+    expect(loadConfig({ raw: {}, env: {}, quiet: true }).sandbox?.docker.socket).toBe(false);
+    expect(loadConfig({ raw: {}, env: { CODEOID_SANDBOX_GIT: "false" }, quiet: true }).sandbox?.git).toEqual({ enabled: false });
+    expect(loadConfig({ raw: {}, env: {}, quiet: true }).sandbox?.git).toEqual({ enabled: true });
+  });
+
   test("git gateway: on by default; the environment turns it off", () => {
     expect(loadConfig({ raw: {}, env: { CODEOID_SANDBOX_GIT: "false" }, quiet: true }).sandbox?.git).toEqual({ enabled: false });
   });

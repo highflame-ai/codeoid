@@ -331,9 +331,11 @@ export function gitControlWarning(changed: readonly string[]): string {
  * The project settings files a backend runs code from (#448 round 6), at any
  * depth of the tree (a session may start in a subdirectory): Claude's
  * settings and hooks, `.mcp.json`, opencode's config and its `.opencode/`
- * (plugins), the Gemini CLI's and Qwen's settings, Codex's and pi's dirs.
+ * (plugins), the Gemini CLI's and Qwen's settings, Codex's and pi's dirs,
+ * and the Antigravity CLI's (`.agents/` and its spellings: hooks, MCP,
+ * plugins; `.gemini/config.json`, which can name another customization dir).
  */
-const AGENT_SETTINGS_PATH = /(?:^|\/)(?:\.claude\/settings[^/]*\.json|\.claude\/hooks\/.+|\.mcp\.json|opencode\.jsonc?|\.gemini\/settings\.json|\.qwen\/settings\.json|\.codex\/.+|\.pi\/.+|\.opencode\/.+)$/;
+const AGENT_SETTINGS_PATH = /(?:^|\/)(?:\.claude\/settings[^/]*\.json|\.claude\/hooks\/.+|\.mcp\.json|opencode\.jsonc?|\.gemini\/settings\.json|\.gemini\/config\.json|\.qwen\/settings\.json|\.codex\/.+|\.pi\/.+|\.opencode\/.+|[._]agents?\/.+)$/;
 
 /** Whether a path in a commit (relative to the repository's top) is a project settings file a backend runs code from. */
 export function isAgentSettingsPath(path: string): boolean {

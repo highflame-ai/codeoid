@@ -21,7 +21,11 @@
  *   request still arrives, it is refused (fail closed).
  *
  * The provider is deliberately thin over the protocol: any ACP-speaking
- * agent can become a backend by reusing this shape with a different binary.
+ * agent becomes a backend through {@link AcpProvider} and an
+ * {@link AcpAgentSpec} — how its process starts (binary, home, sandbox) and,
+ * when it offers models over ACP, how one is picked. The Gemini CLI is one
+ * spec ({@link GeminiAcpProvider}); the Antigravity CLI is another
+ * (providers/antigravity).
  */
 
 import { SANDBOX_MCP_SERVER_NAME, type SandboxMcpMount } from "../../sandbox/request-directory.js";
@@ -55,6 +59,7 @@ import { programLocations } from "../../sandbox/policy.js";
 import type { SandboxRuntime } from "../../sandbox/session-sandbox.js";
 import type { SandboxHandle } from "../../sandbox/types.js";
 import { effortRejectionHint } from "../effort.js";
+import type { EffortLevel } from "../../../protocol/types.js";
 
 export interface GeminiAcpProviderInit {
   /** The session's OS sandbox while on (ProviderSessionInit.sandbox, #448): the CLI starts inside it. */
@@ -104,23 +109,91 @@ export interface GeminiAcpProviderInit {
   extraEnv?: Readonly<Record<string, string>>;
 }
 
-export class GeminiAcpProvider implements SessionProvider {
+/** The models an agent offers on session/new (ACP's `models`). */
+export interface AcpSessionModels {
+  availableModels: Array<{ modelId: string; name?: string; description?: string }>;
+  currentModelId?: string;
+}
+
+/** What an agent spec's launch is given, each time the agent's process starts. */
+export interface AcpLaunchContext {
+  opts: TurnOpts;
+  /** The session's account for the backend, resolved now; null = the daemon's own login. */
+  account: ResolvedAccount | null;
+  /** The session's OS sandbox, when on (#448). */
+  sandbox: SandboxRuntime | null;
+  /** Caller env for the child process, merged last via withExtraEnv. */
+  extraEnv: Readonly<Record<string, string>> | undefined;
+  /** The MCP servers codeoid mounts, by name, under workstream isolation (G1); null = not isolated. */
+  isolatedMcpNames: string[] | null;
+}
+
+/** How an agent's process starts. */
+export interface AcpLaunch {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  /** The sandbox it starts in, closed when it exits. */
+  handle: SandboxHandle | null;
+}
+
+/** One ACP agent as a codeoid backend: what differs between them. */
+export interface AcpAgentSpec {
+  id: string;
+  displayName: string;
+  /** Short name for messages ("gemini-cli", "antigravity"). */
+  name: string;
+  /** How a thinking-effort change reaches it (SessionProvider.effortChange). */
+  effortChange?: "turn" | "restart";
+  /** Start inputs: binary, args, env, sandbox. Throws when it can't start (the turn fails). */
+  launch(ctx: AcpLaunchContext): Promise<AcpLaunch>;
   /**
-   * An ACP permission reply only selects an option — the Gemini CLI runs the
+   * For an agent that offers models over ACP: the model this turn should run
+   * (sent as `session/set_model` when it isn't the current one), or null to
+   * leave the agent's choice. Throws for a model it doesn't offer.
+   */
+  chooseModel?(requested: string | undefined, effort: EffortLevel | undefined, models: AcpSessionModels): string | null;
+  /** Its offered models as the session's catalog. */
+  catalog?(models: AcpSessionModels): CatalogEntry[];
+  /**
+   * Its prompt results carry `usage` in the Antigravity CLI's shape
+   * ({@link acpUsage}). Off for the rest: ACP's result has no usage of its
+   * own, and another agent's (a later Gemini CLI's) may count differently.
+   */
+  reportsUsage?: boolean;
+  /**
+   * When session/new is refused, pick one of the agent's auth methods
+   * (`authenticate`) and retry — default true. False for an agent whose
+   * `authenticate` starts an interactive sign-in (it would wait on a browser
+   * nobody opens): its refusal fails the turn.
+   */
+  authenticate?: boolean;
+}
+
+export class AcpProvider implements SessionProvider {
+  /**
+   * An ACP permission reply only selects an option — the agent runs the
    * input it proposed, so a rewrite can't apply (#367).
    */
   readonly appliesToolInputRewrite = false;
-  readonly id = "gemini-cli";
-  readonly displayName = "Gemini CLI (Google)";
-  /** Its thinking is a settings value, read at startup: a change rebuilds it (#417). */
-  readonly effortChange = "restart" as const;
+  readonly id: string;
+  readonly displayName: string;
+  readonly effortChange: "turn" | "restart" | undefined;
+  readonly #spec: AcpAgentSpec;
+  readonly #onModels: ((models: ReadonlyArray<CatalogEntry>) => void) | null;
+  /** What the agent offered on its last session/new, when it offers models. */
+  #models: AcpSessionModels | null = null;
+  /** The model the live ACP session runs (after any session/set_model). */
+  #currentModel: string | null = null;
+  /** The running turn: interrupted before its prompt was sent (during start-up or a model switch)? */
+  #turn: { cancelled: boolean } | null = null;
+  /** A start in flight (#ensureSession): a second turn waits on it. */
+  #starting: Promise<void> | null = null;
 
   onRecoveryNeeded: ((content: string) => void) | undefined;
 
   #sessionId: string;
   #backingSessionId: string;
-  #command: string;
-  #argsPrefix: string[];
   #resolveAccount: (() => ResolvedAccount | null) | null;
   readonly #extraEnv: Readonly<Record<string, string>> | undefined;
   /** The session's OS sandbox, read each time the CLI starts (#448). */
@@ -152,18 +225,22 @@ export class GeminiAcpProvider implements SessionProvider {
   #turnQueue: AsyncQueue<ProviderEvent> | null = null;
   #canUseTool: ToolApprovalFn | null = null;
   #turnStartedAt = 0;
-  #turnModel = "gemini-cli";
+  #turnModel: string;
   /** toolCallId → true once announced via tool_start. */
   #announcedTools = new Set<string>();
 
-  constructor(init: GeminiAcpProviderInit) {
+  constructor(init: GeminiAcpProviderInit, spec: AcpAgentSpec) {
+    this.#spec = spec;
+    this.id = spec.id;
+    this.displayName = spec.displayName;
+    this.effortChange = spec.effortChange;
+    this.#turnModel = spec.name;
+    this.#onModels = init.onModels ?? null;
     this.#sessionId = init.sessionId;
     this.#backingSessionId = init.initialBackingId;
-    this.#command = init.command;
     this.#resolveAccount = init.resolveAccount ?? null;
     this.#extraEnv = init.extraEnv;
     this.#sandbox = init.sandbox ?? null;
-    this.#argsPrefix = init.argsPrefix ?? [];
     this.#workspaceId = init.workspaceId ?? init.sessionId;
     this.#memoryMcp = init.memoryMcp ?? null;
     this.#blackboardMcp = init.blackboardMcp ?? null;
@@ -231,22 +308,31 @@ export class GeminiAcpProvider implements SessionProvider {
     this.#turnQueue = queue;
     this.#canUseTool = opts.canUseTool;
     this.#turnStartedAt = Date.now();
-    this.#turnModel = opts.model ?? "gemini-cli";
+    this.#turnModel = opts.model ?? this.#currentModel ?? this.#spec.name;
     this.#announcedTools.clear();
     this.#hasQueried = true;
+    const turn = { cancelled: false };
+    this.#turn = turn;
 
-    void this.#runPrompt(opts).catch((err: unknown) => {
+    void this.#runPrompt(opts, turn, queue).catch((err: unknown) => {
       const text = err instanceof Error ? err.message : String(err);
-      this.#push({
-        type: "error",
-        message: `gemini-cli: ${text}${opts.effort ? effortRejectionHint(text, opts.effort) : ""}`,
-      });
+      // Its own queue: a later turn's must never get this one's error.
+      if (!queue.closed) {
+        try {
+          queue.push({ type: "error", message: `${this.#spec.name}: ${text}${opts.effort ? effortRejectionHint(text, opts.effort) : ""}` });
+        } catch {
+          /* closed meanwhile */
+        }
+      }
       queue.close();
     });
 
     return {
       events: queue,
       interrupt: async () => {
+        // A prompt not sent yet (the agent starting, a model switch) is
+        // never sent: #runPrompt checks this before it.
+        turn.cancelled = true;
         if (this.#proc?.alive && this.#acpSessionId) {
           // session/cancel is a NOTIFICATION; the in-flight session/prompt
           // then resolves with stopReason "cancelled" and closes the turn.
@@ -259,9 +345,18 @@ export class GeminiAcpProvider implements SessionProvider {
   }
 
   async listModels(): Promise<ModelInfo[]> {
-    // ACP has no model-list method; gemini-cli picks the model from its own
-    // config/subscription tier. Surface the session default only.
-    return [];
+    // ACP has no model-list method: an agent that offers models does so on
+    // session/new (known once a session started); the Gemini CLI offers none
+    // and picks from its own config/subscription tier.
+    if (!this.#models || !this.#spec.catalog) return [];
+    return this.#spec.catalog(this.#models).map((m) => ({
+      id: m.value,
+      displayName: m.displayName,
+      ...(m.description ? { description: m.description } : {}),
+      ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
+      ...(m.efforts ? { efforts: m.efforts } : {}),
+      ...(m.isDefault ? { isDefault: true } : {}),
+    }));
   }
 
   async dispose(): Promise<void> {
@@ -279,6 +374,7 @@ export class GeminiAcpProvider implements SessionProvider {
     this.#proc?.kill();
     this.#proc = null;
     this.#acpSessionId = null;
+    this.#currentModel = null;
     if (this.#memoryToken) {
       this.#memoryMcp?.endpoint.revoke(this.#memoryToken);
       this.#memoryToken = null;
@@ -288,8 +384,37 @@ export class GeminiAcpProvider implements SessionProvider {
 
   // ── Internal ──────────────────────────────────────────────────────────
 
-  async #runPrompt(opts: TurnOpts): Promise<void> {
+  async #runPrompt(opts: TurnOpts, turn: { cancelled: boolean }, queue: AsyncQueue<ProviderEvent>): Promise<void> {
     await this.#ensureSession(opts);
+    // Interrupted, or another turn started meanwhile: this one's prompt never goes out.
+    if (turn.cancelled || this.#turn !== turn || this.#turnQueue !== queue) {
+      queue.close();
+      return;
+    }
+    await this.#applyModel(opts);
+    if (turn.cancelled || this.#turn !== turn) {
+      // Interrupted before the prompt went out: the session/cancel it sent
+      // had nothing to cancel, so end the turn here, as a cancelled one.
+      if (!queue.closed && this.#turn === turn) {
+        queue.push({
+          type: "turn_done",
+          result: {
+            providerId: this.id,
+            model: this.#turnModel,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            totalCostUsd: 0,
+            costSource: "unknown",
+            durationMs: Date.now() - this.#turnStartedAt,
+            stopReason: "cancelled",
+          },
+        });
+      }
+      queue.close();
+      return;
+    }
     const seed = this.#pendingHistorySeed;
     this.#pendingHistorySeed = null;
     // Deliver systemPromptAppend as a preamble (no native channel). Send it when
@@ -311,18 +436,23 @@ export class GeminiAcpProvider implements SessionProvider {
       },
       // Turns run for minutes; Session's stall watchdog owns liveness.
       24 * 60 * 60 * 1000,
-    )) as { stopReason?: string };
+    )) as { stopReason?: string; usage?: unknown };
 
+    // ACP's prompt result has no usage of its own; some agents add it (the
+    // Antigravity CLI: input/output/cached-read/thought tokens). Without it,
+    // honest zeros (StatusBar shows n/a).
+    const usage = this.#spec.reportsUsage ? acpUsage(result.usage) : null;
     const turnResult: NormalizedTurnResult = {
       providerId: this.id,
       model: this.#turnModel,
-      // ACP carries no token usage; honest zeros (StatusBar shows n/a).
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheCreationTokens: 0,
+      inputTokens: usage?.inputTokens ?? 0,
+      outputTokens: usage?.outputTokens ?? 0,
+      cacheReadTokens: usage?.cacheReadTokens ?? 0,
+      cacheCreationTokens: usage?.cacheCreationTokens ?? 0,
       totalCostUsd: 0,
-      costSource: "unknown", // ACP carries no tokens to price (#430)
+      // A subscription's turns have no per-token price codeoid knows; with no
+      // tokens at all there is nothing to price either (#430).
+      costSource: "unknown",
       durationMs: Date.now() - this.#turnStartedAt,
       stopReason: result.stopReason,
     };
@@ -330,48 +460,65 @@ export class GeminiAcpProvider implements SessionProvider {
     this.#turnQueue?.close();
   }
 
+  /**
+   * A live process and ACP session for a turn: one start at a time (a second
+   * turn waits on the first's rather than spawning another), and a start
+   * that fails leaves no half-started process for the next turn to reuse.
+   */
   async #ensureSession(opts: TurnOpts): Promise<void> {
     if (this.#proc?.alive && this.#acpSessionId) return;
-
-    if (!this.#proc?.alive) {
-      // The account's own GEMINI_CLI_HOME (an overlay selecting its auth type).
-      // ...and, for a thinking effort, an overlay of that whose settings set it (#417).
-      // Then the caller's extra env, which can't override either (withExtraEnv).
-      let env = withExtraEnv(
-        applyGeminiCliEffort(opts.effort, applyGeminiCliAccount(this.#resolveAccount?.() ?? null, buildGeminiCliEnv())),
-        this.#extraEnv,
-      );
-      // The OS sandbox (#448): the CLI's whole process starts inside the
-      // session's, in a private copy of its ~/.gemini (backend-home.ts: its
-      // login a private copy written back, its chats the session's own), its program readable.
-      const rt = this.#sandbox?.() ?? null;
-      let handle: SandboxHandle | null = null;
-      if (rt?.plan.wrapsBackend) {
-        const root = rt.privateHome("gemini-cli");
-        mkdirSync(join(root, ".gemini"), { mode: 0o700 });
-        const own = preparePrivateHome(join(defaultGeminiCliRoot(env), ".gemini"), join(root, ".gemini"), GEMINI_CLI_HOME_LAYOUT, { state: rt.stateDir("gemini-cli") });
-        env = { ...env, GEMINI_CLI_HOME: root };
-        // Closed when the CLI exits: a login it refreshed is written back then.
-        handle = withLoginsSynced(await rt.open([root, ...own.writable], { readable: [...own.readable, ...programLocations(this.#command, this.#argsPrefix)] }), own, rt.warn);
+    if (this.#starting) {
+      await this.#starting.catch(() => {});
+      if (this.#proc?.alive && this.#acpSessionId) return;
+    }
+    const start = this.#startSession(opts).catch((err: unknown) => {
+      if (!this.#acpSessionId) {
+        this.#proc?.kill();
+        this.#proc = null;
       }
+      throw err;
+    });
+    this.#starting = start;
+    try {
+      await start;
+    } finally {
+      if (this.#starting === start) this.#starting = null;
+    }
+  }
+
+  async #startSession(opts: TurnOpts): Promise<void> {
+    if (!this.#proc?.alive) {
+      const launch = await this.#spec.launch({
+        opts,
+        account: this.#resolveAccount?.() ?? null,
+        sandbox: this.#sandbox?.() ?? null,
+        extraEnv: this.#extraEnv,
+        isolatedMcpNames: this.#isolatedMcpNames(),
+      });
+      const handle = launch.handle;
       const opened = handle;
-      this.#proc = new StdioJsonRpcProcess({
-        name: "gemini-cli",
-        command: this.#command,
-        args: [...this.#argsPrefix, ...this.#isolationArgs(), "--acp"],
+      const name = this.#spec.name;
+      let started: StdioJsonRpcProcess | null = null;
+      this.#proc = started = new StdioJsonRpcProcess({
+        name,
+        command: launch.command,
+        args: launch.args,
         cwd: opts.workdir,
-        env,
+        env: launch.env,
         ...(handle?.wrap ? { wrap: handle.wrap.bind(handle) } : {}),
         onNotification: (method, params) => this.#onNotification(method, params),
         onServerRequest: (method, params) => this.#onServerRequest(method, params),
         onExit: ({ code, signal, stderrTail }) => {
           // Its sandbox goes with it (#448).
           void opened?.close();
+          // A process torn down (and maybe replaced) before it died says
+          // nothing about the turn running now.
+          if (this.#proc !== started) return;
           const queue = this.#turnQueue;
           if (queue && !queue.closed) {
             this.#push({
               type: "error",
-              message: `gemini-cli exited unexpectedly (code=${code} signal=${signal})${stderrTail ? `: ${stderrTail.slice(-500)}` : ""}`,
+              message: `${name} exited unexpectedly (code=${code} signal=${signal})${stderrTail ? `: ${stderrTail.slice(-500)}` : ""}`,
             });
             queue.close();
           }
@@ -396,9 +543,38 @@ export class GeminiAcpProvider implements SessionProvider {
     // varies; first slice always starts fresh — the canonical-history seed
     // carries context across daemon restarts and switches.
     const started = await this.#sessionNew(opts.workdir);
-    if (!started.sessionId) throw new Error("gemini-cli session/new returned no sessionId");
+    if (!started.sessionId) throw new Error(`${this.#spec.name} session/new returned no sessionId`);
     this.#acpSessionId = started.sessionId;
     this.#backingSessionId = started.sessionId;
+    // Only an agent whose spec reads models takes them: one that doesn't
+    // (the Gemini CLI) keeps reporting its turns as it always has.
+    this.#models = this.#spec.catalog || this.#spec.chooseModel ? acpModels(started.models) : null;
+    this.#currentModel = this.#models?.currentModelId ?? null;
+    if (this.#models && this.#spec.catalog) this.#onModels?.(this.#spec.catalog(this.#models));
+  }
+
+  /**
+   * Switch the live session to the model this turn asks for (`session/set_model`),
+   * when the agent offers models and it isn't the one running. A model the
+   * agent doesn't offer fails the turn (chooseModel throws) — never a silent
+   * run on another.
+   */
+  async #applyModel(opts: TurnOpts): Promise<void> {
+    if (!this.#spec.chooseModel || !this.#acpSessionId) return;
+    if (!this.#models) {
+      if (opts.model) throw new Error(`${this.#spec.name} offered no models, so "${opts.model}" can't be chosen`);
+      return;
+    }
+    // From the model running now (a session/set_model since session/new), not the one it started on.
+    const models = { ...this.#models, ...(this.#currentModel ? { currentModelId: this.#currentModel } : {}) };
+    const want = this.#spec.chooseModel(opts.model ?? undefined, opts.effort ?? undefined, models);
+    if (!want || want === this.#currentModel) {
+      if (this.#currentModel) this.#turnModel = this.#currentModel;
+      return;
+    }
+    await this.#proc!.request("session/set_model", { sessionId: this.#acpSessionId, modelId: want });
+    this.#currentModel = want;
+    this.#turnModel = want;
   }
 
   /**
@@ -409,17 +585,17 @@ export class GeminiAcpProvider implements SessionProvider {
    * method picks one. Prefer the OAuth method — the subscription posture
    * this backend exists for — then retry once.
    */
-  async #sessionNew(cwd: string): Promise<{ sessionId?: string }> {
+  async #sessionNew(cwd: string): Promise<{ sessionId?: string; models?: unknown }> {
     const params = { cwd, mcpServers: this.#buildMcpServers() };
     try {
-      return (await this.#proc!.request("session/new", params)) as { sessionId?: string };
+      return (await this.#proc!.request("session/new", params)) as { sessionId?: string; models?: unknown };
     } catch (err) {
-      if (this.#authenticated || this.#authMethods.length === 0) throw err;
+      if (this.#authenticated || this.#authMethods.length === 0 || this.#spec.authenticate === false) throw err;
       const preferred =
         this.#authMethods.find((m) => m.includes("oauth")) ?? this.#authMethods[0]!;
       await this.#proc!.request("authenticate", { methodId: preferred });
       this.#authenticated = true;
-      return (await this.#proc!.request("session/new", params)) as { sessionId?: string };
+      return (await this.#proc!.request("session/new", params)) as { sessionId?: string; models?: unknown };
     }
   }
 
@@ -509,22 +685,21 @@ export class GeminiAcpProvider implements SessionProvider {
   }
 
   /**
-   * Workstream isolation (G1): the Gemini CLI also loads MCP servers from its
-   * own settings (`~/.gemini/settings.json`, a project's `.gemini/`) and its
-   * extensions. `--allowed-mcp-server-names` keeps it to the names codeoid
-   * mounts (session/new's list: built-ins, native mounts, the relay's) — an
-   * empty list would mean "no filter", so none mounted names one that isn't.
+   * Workstream isolation (G1): the names of the MCP servers codeoid mounts on
+   * session/new (built-ins, native mounts, the relay's), for an agent that
+   * also loads servers from its own settings to be kept to these. Null when
+   * the session isn't isolated.
    */
-  #isolationArgs(): string[] {
+  #isolatedMcpNames(): string[] | null {
     const reg = this.#mcpRegistry;
-    if (!reg?.isolated) return [];
+    if (!reg?.isolated) return null;
     const names = new Set<string>();
     if (this.#memoryMcp) names.add(MEMORY_MCP_SERVER_NAME);
     if (this.#blackboardMcp?.()) names.add(BLACKBOARD_MCP_SERVER_NAME);
     if (this.#sandboxMcp?.()) names.add(SANDBOX_MCP_SERVER_NAME);
     for (const s of reg.forNativeMount(this.id)) names.add(s.name);
     for (const s of reg.relayFor(this.id)) names.add(s.name);
-    return ["--allowed-mcp-server-names", ...allowedMcpNames(names)];
+    return [...names];
   }
 
   #push(event: ProviderEvent): void {
@@ -624,6 +799,86 @@ export class GeminiAcpProvider implements SessionProvider {
     // refused rather than guessed (fail closed).
     throw new Error(`codeoid does not handle ACP request: ${method}`);
   }
+}
+
+/**
+ * Google's gemini-cli over ACP (`gemini --acp`). Auth is its own login or a
+ * Gemini API key / Vertex (an account's overlay home); thinking effort is a
+ * settings value read at startup, so a change rebuilds it (#417).
+ */
+export class GeminiAcpProvider extends AcpProvider {
+  constructor(init: GeminiAcpProviderInit) {
+    const command = init.command;
+    const argsPrefix = init.argsPrefix ?? [];
+    super(init, {
+      id: "gemini-cli",
+      displayName: "Gemini CLI (Google)",
+      name: "gemini-cli",
+      effortChange: "restart",
+      async launch(ctx) {
+        // The account's own GEMINI_CLI_HOME (an overlay selecting its auth type).
+        // ...and, for a thinking effort, an overlay of that whose settings set it (#417).
+        // Then the caller's extra env, which can't override either (withExtraEnv).
+        let env = withExtraEnv(applyGeminiCliEffort(ctx.opts.effort, applyGeminiCliAccount(ctx.account, buildGeminiCliEnv())), ctx.extraEnv);
+        // The OS sandbox (#448): the CLI's whole process starts inside the
+        // session's, in a private copy of its ~/.gemini (backend-home.ts: its
+        // login a private copy written back, its chats the session's own), its program readable.
+        const rt = ctx.sandbox;
+        let handle: SandboxHandle | null = null;
+        if (rt?.plan.wrapsBackend) {
+          const root = rt.privateHome("gemini-cli");
+          mkdirSync(join(root, ".gemini"), { mode: 0o700 });
+          const own = preparePrivateHome(join(defaultGeminiCliRoot(env), ".gemini"), join(root, ".gemini"), GEMINI_CLI_HOME_LAYOUT, { state: rt.stateDir("gemini-cli") });
+          env = { ...env, GEMINI_CLI_HOME: root };
+          // Closed when the CLI exits: a login it refreshed is written back then.
+          handle = withLoginsSynced(await rt.open([root, ...own.writable], { readable: [...own.readable, ...programLocations(command, argsPrefix)] }), own, rt.warn);
+        }
+        // Workstream isolation (G1): the Gemini CLI also loads MCP servers from
+        // its own settings (`~/.gemini/settings.json`, a project's `.gemini/`)
+        // and its extensions. `--allowed-mcp-server-names` keeps it to the
+        // names codeoid mounts — an empty list would mean "no filter", so none
+        // mounted names one that isn't.
+        const isolation = ctx.isolatedMcpNames ? ["--allowed-mcp-server-names", ...allowedMcpNames(ctx.isolatedMcpNames)] : [];
+        return { command, args: [...argsPrefix, ...isolation, "--acp"], env, handle };
+      },
+    });
+  }
+}
+
+/** ACP session/new's `models`, when the agent sent a usable list. */
+function acpModels(raw: unknown): AcpSessionModels | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as { availableModels?: unknown; currentModelId?: unknown };
+  if (!Array.isArray(r.availableModels)) return null;
+  const availableModels = r.availableModels
+    .filter((m): m is { modelId: string; name?: unknown; description?: unknown } => !!m && typeof m === "object" && typeof (m as { modelId?: unknown }).modelId === "string")
+    .map((m) => ({
+      modelId: m.modelId,
+      ...(typeof m.name === "string" ? { name: m.name } : {}),
+      ...(typeof m.description === "string" ? { description: m.description } : {}),
+    }));
+  if (availableModels.length === 0) return null;
+  return { availableModels, ...(typeof r.currentModelId === "string" ? { currentModelId: r.currentModelId } : {}) };
+}
+
+/**
+ * A prompt result's `usage`, as an agent that sends one reports it; null when
+ * absent or unusable. The Antigravity CLI's (agy 1.5.25), checked against its
+ * `totalTokens`: `inputTokens` already excludes the cached reads, and
+ * `outputTokens` already includes the thinking (`thoughtTokens` is a part of
+ * it, not an addition) — so they map one to one.
+ */
+export function acpUsage(raw: unknown): { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number } | null {
+  if (!raw || typeof raw !== "object") return null;
+  const u = raw as Record<string, unknown>;
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+  if (![u.inputTokens, u.outputTokens].some((v) => typeof v === "number")) return null;
+  return {
+    inputTokens: n(u.inputTokens),
+    outputTokens: n(u.outputTokens),
+    cacheReadTokens: n(u.cachedReadTokens),
+    cacheCreationTokens: n(u.cachedWriteTokens),
+  };
 }
 
 /**

@@ -273,3 +273,57 @@ describe.skipIf(!real.available || !CODEX || !Bun.which("git"))("a Codex session
     }, 90_000);
   }
 });
+
+/**
+ * The provider's own private home, where a daemon puts it (privateHomesRoot:
+ * under the transcripts dir). It used to sit in the sandbox root under the
+ * host's /tmp, which codex's nested sandbox mounts afresh: codex couldn't exec
+ * its `codex-linux-sandbox` helper (an arg0 link in `$CODEX_HOME/tmp`) and
+ * every command a Codex session ran in codeoid's bubblewrap failed.
+ */
+describe.skipIf(!real.available || !CODEX)("a Codex session's commands run with the private home a daemon gives it (real codex sandbox inside real bubblewrap)", () => {
+  let root: string;
+  beforeAll(() => {
+    const parent = [process.env.CODEOID_TEST_SANDBOX_DIR, join(homedir(), ".cache"), "/var/tmp"].find((d) => {
+      if (!d) return false;
+      try {
+        mkdirSync(d, { recursive: true });
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    root = realpathSync(mkdtempSync(join(parent ?? tmpdir(), "codeoid-sbx-codex-home-")));
+  });
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  test("its home is out of the host's /tmp, and codex's own sandbox runs a command with it", async () => {
+    const ws = join(root, "ws");
+    const transcripts = join(root, "transcripts");
+    for (const d of [ws, transcripts, join(root, "home")]) mkdirSync(d, { recursive: true });
+    const registry = new SandboxRegistry("linux");
+    registry.register(bwrap);
+    const config = { transcriptDir: transcripts, sandbox: { provider: "bwrap", network: "off", allowedHosts: [], hiddenPaths: [], homeReadable: [], docker: { image: "x" } } } as never;
+    const sbx = new SessionSandbox({ sessionId: "codex-home", workdir: ws, registry, config });
+    await sbx.refresh("codex");
+    const rt = sbx.runtime as SandboxRuntime;
+    const codexHome = rt.privateHome("codex");
+    expect(codexHome.startsWith(join(transcripts, "sandbox-homes"))).toBe(true);
+    expect(codexHome.startsWith("/tmp/")).toBe(false);
+    const policy = codexSandboxPolicy(rt, "danger-full-access", ws) as { writableRoots: string[] };
+    const roots = policy.writableRoots.filter((r) => r !== ws);
+    const h = await rt.open([codexHome], { backendNetwork: true, readable: programLocations(CODEX as string) });
+    try {
+      const r = await h.exec(
+        [CODEX as string, "sandbox", "-c", 'sandbox_mode="workspace-write"', "-c", `sandbox_workspace_write.writable_roots=[${roots.map((x) => JSON.stringify(x)).join(",")}]`, "--", "/bin/sh", "-c", "echo RAN-IN-CODEX-SANDBOX > made.txt && cat made.txt"],
+        { cwd: ws, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: join(root, "home"), CODEX_HOME: codexHome }, timeoutMs: 60_000 },
+      );
+      expect(`${r.stdout}${r.stderr}`).not.toContain("codex-linux-sandbox");
+      expect(r.stdout).toContain("RAN-IN-CODEX-SANDBOX");
+    } finally {
+      await h.close();
+      await sbx.close();
+    }
+    expect(existsSync(codexHome)).toBe(false);
+  }, 90_000);
+});

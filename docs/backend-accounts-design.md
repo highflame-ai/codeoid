@@ -15,7 +15,7 @@ Two sessions on Codex under two ChatGPT accounts, or one Qwen session on a team 
 An account is a named credential for ONE backend, and only the credential.
 It changes nothing else a session runs with: the vendor's config, MCP servers, skills and — where the vendor keeps them — its native transcripts stay shared, so a session switched to another account carries on the same conversation.
 
-- Accounts belong to a backend id: `claude`, `openai`, `codex`, `gemini`, `gemini-cli`, `qwen`, `pi`, `llamacpp`, or an endpoint `oai:<name>`.
+- Accounts belong to a backend id: `claude`, `openai`, `codex`, `gemini`, `gemini-cli`, `antigravity`, `qwen`, `pi`, `llamacpp`, or an endpoint `oai:<name>`.
   A credential entered for Codex is never offered to, or sent by, any other backend.
 - Every backend has the built-in account `default`: the daemon's own environment or login, exactly what ran before this feature.
 - Each backend has its own daemon default (initially `default`).
@@ -41,7 +41,8 @@ What a backend accepts, and how it is applied.
 | `openai`, `llamacpp` | `api-key` | token | the HTTP client's key, rebuilt per turn |
 | `oai:<name>` | `api-key` | token and/or headers, and the origin they were entered for | replaces the endpoint's own key and headers; refused if the endpoint has since moved to another origin |
 | `gemini` | `api-key` | token | the client's key, per turn |
-| `gemini-cli` | `api-key` | token | `GEMINI_API_KEY`, in an account home that selects API-key auth (a consumer Google subscription can't be used with codeoid, #192 — there is no Google sign-in kind) |
+| `gemini-cli` | `api-key` | token | `GEMINI_API_KEY`, in an account home that selects API-key auth (the Gemini CLI can't use a consumer Google subscription, #192 — there is no Google sign-in kind; that is `antigravity`'s) |
+| `antigravity` | `antigravity-login` | agy's token file (`.gemini/antigravity-cli/antigravity-oauth-token`) in the account's home, written by `agy acp --login` run with the keyring hidden (login-confinement.ts) | a sandboxed session only: a private HOME holding a copy of the file, a refresh written back; unsandboxed or off Linux it is refused, since agy would take the keyring's login instead |
 | `codex` | `chatgpt-login` | files in the account's home | `CODEX_HOME=<account home>` |
 | | `api-key` | token, also written by `codex login --with-api-key` into the account home | `CODEX_HOME=<account home>` |
 | `qwen` | `api-key` | token, base URL (preset or URL) | `OPENAI_API_KEY` / base URL on the query (Qwen OAuth's free tier ended 2026-04-15; there is no login kind) |

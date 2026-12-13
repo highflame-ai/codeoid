@@ -183,8 +183,8 @@ import { projectDeclaredNames } from "./mcp/workdir-servers.js";
 import type { McpTenant } from "./mcp/oauth.js";
 import type { McpServerSpec } from "./mcp/types.js";
 
-/** Backends that start a new conversation after a teardown, so are handed the history again (the Gemini CLI: a new ACP session, no resume). */
-const RESEED_AFTER_TEARDOWN = new Set(["gemini-cli"]);
+/** Backends that start a new conversation after a teardown, so are handed the history again (the Gemini and Antigravity CLIs: a new ACP session, no resume). */
+const RESEED_AFTER_TEARDOWN = new Set(["gemini-cli", "antigravity"]);
 /**
  * Backends that hold a credential in a running process: an account change
  * releases it when idle, so the next turn starts one on the new credential.
@@ -207,7 +207,7 @@ function sandboxDirsLine(info: SessionSandboxInfo | null): string {
   return `writes ${added.length > 0 ? `the workspace and ${added.join(", ")}` : "the workspace"}; reads ${roots.length > 0 ? roots.join(", ") : "no project root"}`;
 }
 
-const PROCESS_BACKENDS: ReadonlySet<string> = new Set(["claude", "codex", "gemini-cli", "qwen", "pi"]);
+const PROCESS_BACKENDS: ReadonlySet<string> = new Set(["claude", "codex", "gemini-cli", "antigravity", "qwen", "pi"]);
 
 /** Statuses the idle countdown (#451) runs in: nothing in flight until the next message. */
 const AT_REST: ReadonlySet<SessionStatus> = new Set(["idle", "error"]);
@@ -263,6 +263,7 @@ import {
   callContextSize,
   decideRotation,
   type LLMCallUsage,
+  turnEndContext,
 } from "./context-math.js";
 
 /**
@@ -8738,11 +8739,11 @@ export class Session {
     this.#primaryTurnCalls = [];
     this.#subagentTurnCalls = [];
     this.#turnCallIds.clear();
-    if (primaryCtx === 0 && total > 0) {
-      // Per-call usage missing — fall back to summed usage but cap at
-      // window so a multi-call sum doesn't report > 100% occupancy.
-      primaryCtx = Math.min(total, this.#contextWindow());
-      primaryCacheReadThisTurn = cacheRead; // best we can do on fallback
+    if (primaryCtx === 0) {
+      // Per-call usage missing: the backend's own measurement of its context
+      // (pi), else the summed usage capped at the window (#495).
+      primaryCtx = turnEndContext(0, result.contextTokens, total, this.#contextWindow());
+      if (primaryCtx > 0) primaryCacheReadThisTurn = cacheRead; // best we can do on fallback
     }
 
     // Turns-since-rotation is the min-turns guard's only input, and it is
@@ -9512,7 +9513,7 @@ export class Session {
   #requestDirectoryMounted(): boolean {
     const id = this.#provider.id;
     if (id === "claude" || id === "qwen" || id === "pi") return true;
-    if (id === "codex" || id === "gemini-cli" || id === "opencode") return this.#sandboxMcp?.(this.id) !== undefined;
+    if (id === "codex" || id === "gemini-cli" || id === "antigravity" || id === "opencode") return this.#sandboxMcp?.(this.id) !== undefined;
     return false;
   }
 

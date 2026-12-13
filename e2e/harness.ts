@@ -66,13 +66,13 @@ export class Codeoid {
 
   /**
    * `opts.provider`: the default backend instead of the scripted one (with its
-   * provider block enabled); `opts.env`: added to the daemon's and the CLI's
+   * provider block enabled); `opts.enable`: more backends to enable; `opts.env`: added to the daemon's and the CLI's
    * environment; `opts.home`: called with the home dir before the daemon starts
    * (a backend's own config, e.g. ~/.codex/config.toml).
    */
   static async create(
     rules: ScriptRule[] = [],
-    opts: { provider?: string; env?: Record<string, string>; home?: (home: string) => void } = {},
+    opts: { provider?: string; enable?: string[]; env?: Record<string, string>; home?: (home: string) => void } = {},
   ): Promise<Codeoid> {
     const c = new Codeoid(mkdtempSync(join(tmpdir(), "codeoid-e2e-")), await freePort());
     c.#extraEnv = opts.env ?? {};
@@ -81,7 +81,7 @@ export class Codeoid {
     opts.home?.(c.home);
     const off = { enabled: false };
     const providers: Record<string, unknown> = { pi: off, codex: off, geminiCli: off, qwen: off, opencode: off };
-    if (opts.provider && opts.provider in providers) providers[opts.provider] = { enabled: true };
+    for (const id of [opts.provider, ...(opts.enable ?? [])]) if (id && id in providers) providers[id] = { enabled: true };
     // Only the scripted backend, and nothing that reaches the network or a model.
     writeFileSync(
       join(c.configDir, "codeoid", "config.json"),

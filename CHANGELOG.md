@@ -4,7 +4,9 @@ All notable changes to **codeoid** are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+After 0.6.0, releases are cut by semantic-release and their notes are the
+[GitHub Releases](https://github.com/highflame-ai/codeoid/releases), generated
+from the commits. This file stops at 0.6.0.
 
 ## [0.6.0] - 2026-11-23
 
@@ -1228,7 +1230,6 @@ Initial public release.
 - ZeroID identity per session plus attenuated sub-agent tokens; every tool call
   is stamped with the acting agent's SPIFFE identity.
 
-[Unreleased]: https://github.com/saucam/codeoid/compare/v0.1.2...HEAD
 [0.1.2]: https://github.com/saucam/codeoid/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/saucam/codeoid/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/saucam/codeoid/releases/tag/v0.1.0
