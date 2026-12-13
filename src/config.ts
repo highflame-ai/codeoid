@@ -896,23 +896,37 @@ const McpControlOAuthSchema = z
      */
     publicUrl: z
       .string()
-      .url()
       .refine((u) => {
+        if (!URL.canParse(u)) return false;
         const x = new URL(u);
-        return (x.protocol === "https:" || ["127.0.0.1", "localhost", "[::1]"].includes(x.hostname)) && x.pathname.replace(/\/+$/, "") === "" && !x.search && !x.hash && !x.username && !x.password;
-      }, "an origin: https (http only on loopback), no path, query, fragment or credentials")
+        return (x.protocol === "https:" || (x.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(x.hostname))) && x.pathname.replace(/\/+$/, "") === "" && !x.search && !x.hash && !x.username && !x.password;
+      }, "an origin such as https://codeoid.example.com: https (http only on loopback), no path, query, fragment or credentials")
+      // One spelling everywhere (case, default port, no trailing slash): the issuer and resource are compared as strings.
+      .transform((u) => new URL(u).origin)
       .optional(),
     /**
      * More redirect URIs a client may register, beyond claude.ai's own and
      * loopback ones. Exact strings, https only.
      */
-    redirectUris: z.array(z.string().url().refine((u) => new URL(u).protocol === "https:", "https only")).default([]),
+    redirectUris: z.array(z.string().refine((u) => URL.canParse(u) && new URL(u).protocol === "https:", "an https URL")).default([]),
     /** Access token lifetime. */
     accessTokenMinutes: z.number().int().min(5).max(24 * 60).default(60),
     /** Refresh token lifetime (rotated at each use). */
     refreshTokenDays: z.number().int().min(1).max(365).default(30),
+    /** A connection ends this long after it was approved, however often it refreshed: sign in again then. */
+    grantDays: z.number().int().min(1).max(365).default(90),
+    /**
+     * The header a reverse proxy or tunnel in front of the daemon puts the
+     * caller's address in (e.g. `cf-connecting-ip`, `x-forwarded-for`), so the
+     * sign-in endpoints' rate limits are per caller, not one bucket for the
+     * proxy. Read only from a loopback peer. Unset: the peer address.
+     */
+    clientIpHeader: z
+      .string()
+      .regex(/^[A-Za-z0-9-]{1,64}$/)
+      .optional(),
   })
-  .default({ enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30 });
+  .default({ enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30, grantDays: 90 });
 
 const McpControlSchema = z
   .object({
@@ -953,7 +967,7 @@ const McpControlSchema = z
     requireDelegated: false,
     allowedOrigins: [],
     maxWaitSeconds: 120,
-    oauth: { enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30 },
+    oauth: { enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30, grantDays: 90 },
   });
 
 /**

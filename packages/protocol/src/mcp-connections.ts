@@ -5,9 +5,12 @@
  * settings:write and the owner's own (undelegated) token.
  */
 
-/** A sign-in waiting for its owner's approval. */
+/**
+ * A sign-in waiting for its owner's approval. Its pairing code is not here:
+ * it is shown only on the sign-in page, and approving means typing it, so an
+ * approval proves the owner is looking at that page.
+ */
 export interface McpConnectionPending {
-  code: string;
   clientId: string;
   clientName: string;
   /** Where it returns after signing in (claude.ai for a connector). */
@@ -43,7 +46,7 @@ export interface McpConnectionsListResultMsg {
   connections: McpConnectionInfo[];
 }
 
-/** Approve the sign-in showing `code`. Replies `mcp.connections.approve.result`. */
+/** Approve the sign-in whose page shows `code` (typed by the owner). Replies `mcp.connections.approve.result`. */
 export interface McpConnectionsApproveMsg {
   type: "mcp.connections.approve";
   id: string;

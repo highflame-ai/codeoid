@@ -258,6 +258,8 @@ export class DaemonServer {
   /** `/mcp/control` — null unless `mcpControl.enabled`. */
   #controlMcp: ControlMcpHttp | null = null;
   #mcpOAuth: McpOAuthServer | null = null;
+  /** `mcpControl.oauth.clientIpHeader`: where a local proxy puts the caller's address. */
+  #mcpOAuthIpHeader: string | undefined;
 
   constructor(config: DaemonConfig) {
     this.#config = config;
@@ -394,9 +396,16 @@ export class DaemonServer {
       if (oauth?.enabled && oauth.publicUrl) {
         this.#mcpOAuth = new McpOAuthServer({
           store: new McpOAuthStore(store.database),
-          config: { publicUrl: oauth.publicUrl, redirectUris: oauth.redirectUris, accessTokenMinutes: oauth.accessTokenMinutes, refreshTokenDays: oauth.refreshTokenDays },
+          config: {
+            publicUrl: oauth.publicUrl,
+            redirectUris: oauth.redirectUris,
+            accessTokenMinutes: oauth.accessTokenMinutes,
+            refreshTokenDays: oauth.refreshTokenDays,
+            grantDays: oauth.grantDays,
+          },
           audit: (sub, action, detail) => store.audit(sub, action, undefined, detail),
         });
+        this.#mcpOAuthIpHeader = oauth.clientIpHeader;
         manager.setMcpOAuth(this.#mcpOAuth);
         console.log(`[codeoid] mcp control: OAuth sign-in for connectors at ${oauth.publicUrl}${CONTROL_MCP_PATH}`);
       } else if (oauth?.enabled) {
@@ -775,7 +784,11 @@ export class DaemonServer {
 
         // The OAuth front door's metadata, registration, sign-in and token endpoints.
         if (self.#mcpOAuth) {
-          const answered = await self.#mcpOAuth.handle(req, url, server.requestIP(req)?.address ?? "unknown");
+          const peer = server.requestIP(req)?.address ?? "unknown";
+          const ipHeader = self.#mcpOAuthIpHeader;
+          // A proxy's header is believed only when the proxy is on this host.
+          const forwarded = ipHeader && isLoopbackAddress(peer) ? req.headers.get(ipHeader)?.split(",")[0]?.trim() : undefined;
+          const answered = await self.#mcpOAuth.handle(req, url, forwarded ? `fwd:${forwarded.slice(0, 64)}` : peer);
           if (answered) return answered;
         }
         if (url.pathname === CONTROL_MCP_PATH && self.#controlMcp) {

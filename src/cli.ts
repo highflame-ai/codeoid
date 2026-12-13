@@ -2283,14 +2283,17 @@ connections
   .action(() =>
     withClient(async (c) => {
       const resp = await c.request({ type: "mcp.connections.list", id: randomUUID() });
-      if (resp.type !== "mcp.connections.list.result") return c.printError(resp);
+      if (resp.type !== "mcp.connections.list.result") {
+        process.exitCode = 1;
+        return c.printError(resp);
+      }
       if (!resp.enabled) console.log("OAuth sign-in for /mcp/control is off here (mcpControl.oauth.enabled, mcpControl.oauth.publicUrl).");
       if (resp.pending.length > 0) {
         console.log("Waiting for approval:");
-        for (const p of resp.pending) console.log(`  ${p.code}  ${sanitizeTerminalOutput(p.clientName)} (returns to ${sanitizeTerminalOutput(p.redirectHost)})  expires ${whenMs(p.expiresAt)}`);
-        console.log("  approve: codeoid mcp connections approve <code> [--autonomous]");
+        for (const p of resp.pending) console.log(`  ${sanitizeTerminalOutput(p.clientName)} (returns to ${sanitizeTerminalOutput(p.redirectHost)})  expires ${whenMs(p.expiresAt)}`);
+        console.log("  approve: codeoid mcp connections approve <code shown on the sign-in page> [--autonomous]");
       }
-      if (resp.connections.length === 0) console.log(resp.enabled ? "No connections." : "");
+      if (resp.connections.length === 0 && resp.enabled) console.log("No connections.");
       for (const g of resp.connections) {
         console.log(`  ${g.id}  ${sanitizeTerminalOutput(g.clientName)}  ${g.autonomous ? "operate + autonomous" : "operate"}  since ${whenMs(g.createdAt)}  last used ${whenMs(g.lastUsedAt)}`);
       }
@@ -2299,7 +2302,7 @@ connections
 
 connections
   .command("approve <code>")
-  .description("Approve the sign-in showing <code>: it acts as you (delegated) and can create, prompt and stop sessions")
+  .description("Approve the sign-in whose page shows <code> (only one you opened yourself): it acts as you (delegated) and can create, prompt and stop sessions")
   .option("--autonomous", "also let it start sessions in autonomous mode (they run inside their OS sandbox, without asking you)")
   .action((code: string, opts: { autonomous?: boolean }) =>
     withClient(async (c) => {

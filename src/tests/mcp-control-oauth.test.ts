@@ -32,7 +32,7 @@ function setup(now: { t: number }) {
   const audit: string[] = [];
   const server = new McpOAuthServer({
     store: new McpOAuthStore(new Database(":memory:")),
-    config: { publicUrl: `${PUBLIC}/`, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30 },
+    config: { publicUrl: `${PUBLIC}/`, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30, grantDays: 90 },
     audit: (_s, action) => audit.push(action),
     now: () => now.t,
   });
@@ -98,6 +98,23 @@ describe("discovery", () => {
 });
 
 describe("registration", () => {
+  it("forgets clients no connection uses after an hour, so the cap frees up", async () => {
+    const now = { t: 1_000 };
+    const store = new McpOAuthStore(new Database(":memory:"));
+    store.addClient("mcpc_old", "x", [CALLBACK], now.t);
+    store.sweepClients(now.t + 1);
+    expect(store.clientCount()).toBe(0);
+  });
+
+  it("a public URL is one spelling: case and the default port don't break the resource check", async () => {
+    const server = new McpOAuthServer({
+      store: new McpOAuthStore(new Database(":memory:")),
+      config: { publicUrl: "https://Codeoid.Example.com:443", redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30, grantDays: 90 },
+      audit: () => {},
+    });
+    expect(server.resourceMetadataUrl).toBe(`${PUBLIC}${OAUTH_PATHS.resourceMetadata}${CONTROL_MCP_PATH}`);
+  });
+
   it("takes claude.ai's callback and loopback ones, and refuses any other redirect", async () => {
     const { register } = setup({ t: 1_000 });
     expect((await register([CALLBACK])).status).toBe(201);
@@ -140,7 +157,9 @@ describe("the pairing sign-in", () => {
     const s = await env.startSignIn(clientId, pkce().challenge);
     expect(s.page.status).toBe(200);
     expect(s.code).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
-    expect(env.server.pending().map((p) => p.code)).toEqual([s.code]);
+    // The owner's list never carries the code: approving means reading it off this page.
+    expect(env.server.pending()).toEqual([expect.objectContaining({ clientName: "Claude", redirectHost: "claude.ai" })]);
+    expect(JSON.stringify(env.server.pending())).not.toContain(s.code);
     const elsewhere = (await env.call("GET", s.location)) as Response;
     expect(elsewhere.status).toBe(400);
     const otherCookie = (await env.call("GET", s.location, { cookie: s.cookie.replace(/=.*/, "=forged") })) as Response;
@@ -165,6 +184,37 @@ describe("the pairing sign-in", () => {
     expect(env.server.deny(s.code, OWNER)).toBe(true);
     const r = (await env.call("GET", s.location, { cookie: s.cookie })) as Response;
     expect(new URL(r.headers.get("location") as string).searchParams.get("error")).toBe("access_denied");
+  });
+
+  it("an error back to the client carries the issuer (RFC 9207)", async () => {
+    const q = new URLSearchParams({ response_type: "token", client_id: clientId, redirect_uri: CALLBACK, code_challenge: pkce().challenge, code_challenge_method: "S256" });
+    const r = (await env.call("GET", `${OAUTH_PATHS.authorize}?${q}`)) as Response;
+    expect(new URL(r.headers.get("location") as string).searchParams.get("iss")).toBe(PUBLIC);
+  });
+
+  it("an approval never grants more than the approver holds", async () => {
+    const narrow: AuthContext = { ...OWNER, scopes: [SCOPES.SETTINGS_WRITE, SCOPES.SESSION_LIST, SCOPES.SESSION_SEND] };
+    const s = await env.startSignIn(clientId, pkce().challenge);
+    const auto = env.server.approve(s.code, narrow, { autonomous: true });
+    expect(auto.ok).toBe(false);
+    const ok = env.server.approve(s.code, narrow, { autonomous: false });
+    expect(ok.ok && ok.grant.scopes).toEqual([SCOPES.SESSION_LIST, SCOPES.SESSION_SEND]);
+  });
+
+  it("wrong codes are counted per owner: past ten, even the right one waits", async () => {
+    const s = await env.startSignIn(clientId, pkce().challenge);
+    for (let i = 0; i < 10; i++) expect(env.server.approve(`ZZZZ-ZZZ${i}`, OWNER, { autonomous: false }).ok).toBe(false);
+    const blocked = env.server.approve(s.code, OWNER, { autonomous: false });
+    expect(!blocked.ok && blocked.error).toContain("too many wrong codes");
+    // Another owner isn't held back by them.
+    expect(env.server.approve(s.code, { ...OWNER, sub: "user:other" }, { autonomous: false }).ok).toBe(true);
+  });
+
+  it("one address holds at most three sign-ins waiting", async () => {
+    for (let i = 0; i < 3; i++) await env.startSignIn(clientId, pkce().challenge);
+    const q = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: CALLBACK, code_challenge: pkce().challenge, code_challenge_method: "S256" });
+    const r = (await env.call("GET", `${OAUTH_PATHS.authorize}?${q}`)) as Response;
+    expect(new URL(r.headers.get("location") as string).searchParams.get("error")).toBe("temporarily_unavailable");
   });
 
   it("a pairing code expires", async () => {
@@ -216,11 +266,40 @@ describe("tokens", () => {
     expect(() => env.server.verifyAccessToken(tokens.access_token)).toThrow();
     const r1 = (await (await env.tokenCall({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: clientId })).json()) as { access_token: string; refresh_token: string };
     expect(env.server.verifyAccessToken(r1.access_token).sub).toBe(OWNER.sub);
-    // The old refresh token again: a copy is out there. Everything stops.
+    // The old refresh token again, past a retry's grace: a copy is out there. Everything stops.
+    now.t += 11_000;
     const reuse = await env.tokenCall({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: clientId });
     expect(reuse.status).toBe(400);
     expect(() => env.server.verifyAccessToken(r1.access_token)).toThrow();
     expect(env.audit).toContain("mcp.oauth.refresh_reuse");
+  });
+
+  it("a refresh retried within seconds is refused without ending the connection; it needs the client id", async () => {
+    const now = { t: 1_000 };
+    const env = setup(now);
+    const { clientId, tokens } = await env.signIn();
+    expect((await env.tokenCall({ grant_type: "refresh_token", refresh_token: tokens.refresh_token })).status).toBe(400);
+    const r1 = (await (await env.tokenCall({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: clientId })).json()) as { access_token: string };
+    now.t += 3_000;
+    expect((await env.tokenCall({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: clientId })).status).toBe(400);
+    expect(env.server.verifyAccessToken(r1.access_token).sub).toBe(OWNER.sub);
+    expect(env.audit).toContain("mcp.oauth.refresh_retry");
+    expect(env.audit).not.toContain("mcp.oauth.refresh_reuse");
+  });
+
+  it("a connection ends grantDays after its approval, however often it refreshed", async () => {
+    const now = { t: 1_000 };
+    const env = setup(now);
+    const { clientId, tokens } = await env.signIn();
+    let refresh = tokens.refresh_token;
+    for (let day = 0; day < 3; day++) {
+      now.t += 29 * 86_400_000;
+      const r = (await (await env.tokenCall({ grant_type: "refresh_token", refresh_token: refresh, client_id: clientId })).json()) as { refresh_token: string };
+      refresh = r.refresh_token;
+    }
+    now.t += 4 * 86_400_000; // 91 days
+    const late = await env.tokenCall({ grant_type: "refresh_token", refresh_token: refresh, client_id: clientId });
+    expect(late.status).toBe(400);
   });
 
   it("revoked by its owner: its tokens stop at once; another owner can't revoke it", async () => {
@@ -269,7 +348,7 @@ describe("a claude.ai connector's whole sign-in, against a real daemon", () => {
       requireDelegated: false,
       allowedOrigins: [],
       maxWaitSeconds: 5,
-      oauth: { enabled: true, publicUrl: "http://127.0.0.1:1", redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30 },
+      oauth: { enabled: true, publicUrl: "http://127.0.0.1:1", redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30, grantDays: 90 },
     };
     daemon = new DaemonServer({
       port: 0,
@@ -317,7 +396,8 @@ describe("a claude.ai connector's whole sign-in, against a real daemon", () => {
     // 4. The owner approves, over the ordinary protocol, as the CLI does.
     const sink = { id: "t", send: () => {}, auth: OWNER, capabilities: [] } as never;
     const listed = await daemon.manager.handle({ type: "mcp.connections.list", id: "l1" }, OWNER, sink);
-    expect(listed).toMatchObject({ type: "mcp.connections.list.result", enabled: true, pending: [{ code }] });
+    expect(listed).toMatchObject({ type: "mcp.connections.list.result", enabled: true, pending: [{ clientName: "Claude" }] });
+    expect(JSON.stringify(listed)).not.toContain(code);
     // A delegated token can't approve.
     const delegated = await daemon.manager.handle({ type: "mcp.connections.approve", id: "a0", code }, { ...OWNER, delegationDepth: 1, delegatedBy: OWNER.sub }, sink);
     expect(delegated).toMatchObject({ type: "response.error", code: "forbidden" });

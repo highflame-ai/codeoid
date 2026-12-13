@@ -278,7 +278,7 @@ async function sessionInfo(ctx: CallContext, ref: string): Promise<SessionInfo> 
  * an outside caller prompting or destroying one would fight that owner, and
  * prompting the conductor would be dispatch-by-proxy, which v1 leaves out.
  */
-async function actionTarget(ctx: CallContext, ref: string): Promise<string> {
+async function actionTarget(ctx: CallContext, ref: string, opts: { prompts?: boolean } = {}): Promise<string> {
   const found = await resolveSession(ctx, ref);
   // Fail closed: without session:list the target's role is unknowable, and
   // acting blind would let a send-only token prompt the conductor or destroy
@@ -307,8 +307,21 @@ async function actionTarget(ctx: CallContext, ref: string): Promise<string> {
       "forbidden",
     );
   }
+  // An autonomous session runs what it is told without asking. Its owner chose
+  // that for their own prompts; a delegated caller (an agent, a connector)
+  // prompts it only when it may itself start autonomous work (session:approve).
+  if (opts.prompts && found.mode === "autonomous" && isDelegated(ctx.auth) && !hasScope(ctx.auth.scopes as string[], SCOPES.SESSION_APPROVE)) {
+    throw new ToolError(
+      `"${found.name}" is in autonomous mode — this connection may prompt only guarded sessions (approve it with autonomy to allow that)`,
+      "forbidden",
+    );
+  }
   ctx.sessionId = found.id;
   return found.id;
+}
+
+function isDelegated(auth: AuthContext): boolean {
+  return (auth.delegationDepth ?? 0) > 0 || auth.delegatedBy !== undefined || auth.automation !== undefined;
 }
 
 /** The newest transcript page, shaped. Requires attach/watch scope. */
@@ -577,7 +590,7 @@ function buildTools(config: McpControlConfig, sleep: (ms: number) => Promise<voi
       name: "list_workdirs",
       kind: "read",
       anyScope: [SCOPES.SESSION_LIST],
-      description: "Directories your sessions work in, most recently active first: where create_session can start a new one.",
+      description: "Directories the sessions you can see work in (yours and your project's), most recently active first: where create_session can start a new one. A folder may since have been removed.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       args: z.object({}).strict(),
       async run(_args, ctx) {
@@ -616,6 +629,8 @@ function buildTools(config: McpControlConfig, sleep: (ms: number) => Promise<voi
           },
           maxToolCalls: {
             type: "integer",
+            minimum: 1,
+            maximum: 10_000,
             description: `With mode=autonomous: how many tool calls it may make before it falls back to guarded (default ${AUTONOMOUS_DEFAULT_TOOL_CALLS}).`,
           },
         },
@@ -651,8 +666,19 @@ function buildTools(config: McpControlConfig, sleep: (ms: number) => Promise<voi
         const info = res.type === "response.ok" ? (res.data as SessionInfo | undefined) : undefined;
         if (info?.id) ctx.sessionId = info.id;
         if (args.mode !== "autonomous" || !info?.id) return { session: info ? summarize(info) : null };
+        // A workspace that is the home leaves everything but credentials writable
+        // (shell startup files included): never made autonomous from here.
+        if (info.sandbox?.homeWorkspace) {
+          return { session: summarize(info), mode: "guarded", autonomousRefused: "its workspace is your home directory; pick a project folder" };
+        }
         // The daemon's own set_mode decides: it refuses where the session's OS sandbox doesn't run.
-        const set = await ctx.call({ type: "session.set_mode", sessionId: info.id, mode: "autonomous", maxTurns: args.maxToolCalls ?? AUTONOMOUS_DEFAULT_TOOL_CALLS });
+        // The session exists now: whatever happens to the switch, report it with the session, never as an error a caller would retry.
+        let set: DaemonMessage;
+        try {
+          set = await ctx.call({ type: "session.set_mode", sessionId: info.id, mode: "autonomous", maxTurns: args.maxToolCalls ?? AUTONOMOUS_DEFAULT_TOOL_CALLS });
+        } catch (err) {
+          return { session: summarize(info), mode: "guarded", autonomousRefused: err instanceof Error ? err.message : String(err) };
+        }
         if (set.type === "response.error") {
           return { session: summarize(info), mode: "guarded", autonomousRefused: set.error };
         }
@@ -690,7 +716,7 @@ function buildTools(config: McpControlConfig, sleep: (ms: number) => Promise<voi
         })
         .strict(),
       async run(args, ctx) {
-        const id = await actionTarget(ctx, args.session as string);
+        const id = await actionTarget(ctx, args.session as string, { prompts: true });
         // Claim the wait slot BEFORE sending: refusing the wait after the
         // prompt went out would report an error for a send that happened, and
         // a retry would deliver the prompt twice.

@@ -8,10 +8,11 @@
  * - Registration (RFC 7591): public clients only, and only redirect URIs on
  *   the allowlist (claude.ai's callback, loopback, `oauth.redirectUris`).
  * - Sign-in: authorization code with PKCE S256, required. The sign-in page
- *   shows a pairing code; the OWNER approves it from a signed-in surface
- *   (`mcp.clients.approve`: the CLI, the web UI), choosing whether the
- *   connection may start autonomous sessions. Nobody types a secret on the
- *   public page.
+ *   shows a pairing code; the OWNER types it into a signed-in surface
+ *   (`mcp.connections.approve`: the CLI, the web UI), choosing whether the
+ *   connection may start autonomous sessions. The code is shown on that page
+ *   only, never in a list, so approving proves the owner is looking at the
+ *   page their own sign-in opened.
  * - Tokens: opaque, stored as sha256 only; short-lived access tokens and
  *   rotating refresh tokens, a refresh token used twice revoking the grant.
  *   An access token verifies to the approving owner as a DELEGATED principal
@@ -54,8 +55,20 @@ export const AUTONOMOUS_SCOPES: readonly Scope[] = [SCOPES.SESSION_APPROVE];
 
 const PAIRING_TTL_MS = 10 * 60_000;
 const CODE_TTL_MS = 60_000;
-const MAX_PENDING = 20;
-const MAX_CLIENTS = 100;
+const MAX_PENDING = 50;
+/** Sign-ins waiting from one address at once (behind a proxy, see `clientIpHeader`). */
+const MAX_PENDING_PER_IP = 3;
+const MAX_CLIENTS = 200;
+/** A registered client no live connection uses is forgotten after this. */
+const UNUSED_CLIENT_TTL_MS = 60 * 60_000;
+/** An approved grant whose sign-in never came back for its tokens is dropped after this. */
+const UNCLAIMED_GRANT_TTL_MS = PAIRING_TTL_MS + 5 * 60_000;
+/** Wrong codes an owner may type in a window before approving is paused. */
+const MAX_WRONG_CODES = 10;
+const WRONG_CODE_WINDOW_MS = 10 * 60_000;
+/** A refresh token presented again this soon after its first use is a client retry, refused without ending the connection. */
+const REFRESH_RETRY_GRACE_MS = 10_000;
+const MAX_RATE_KEYS = 10_000;
 const PAIRING_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 
 export interface McpOAuthConfig {
@@ -63,11 +76,12 @@ export interface McpOAuthConfig {
   redirectUris: string[];
   accessTokenMinutes: number;
   refreshTokenDays: number;
+  /** A connection ends this long after its approval, refreshed or not. */
+  grantDays: number;
 }
 
-/** A sign-in waiting on its owner. */
+/** A sign-in waiting on its owner. Its code is not here: it is shown only on the sign-in page. */
 export interface PendingPairing {
-  code: string;
   clientId: string;
   clientName: string;
   redirectHost: string;
@@ -88,6 +102,8 @@ export interface McpGrant {
 
 interface Pairing extends PendingPairing {
   id: string;
+  code: string;
+  ip: string;
   browserKey: string;
   redirectUri: string;
   challenge: string;
@@ -224,6 +240,21 @@ export class McpOAuthStore {
   }
   sweep(at: number): void {
     this.#db.query("DELETE FROM mcp_oauth_tokens WHERE expires_at < ?").run(at);
+    // Approved, but the sign-in never came back for its tokens.
+    this.#db
+      .query(
+        "UPDATE mcp_oauth_grants SET revoked_at = ? WHERE revoked_at IS NULL AND last_used_at IS NULL AND created_at < ? AND id NOT IN (SELECT grant_id FROM mcp_oauth_tokens)",
+      )
+      .run(at, at - UNCLAIMED_GRANT_TTL_MS);
+    this.sweepClients(at - UNUSED_CLIENT_TTL_MS);
+  }
+  /** Forget clients registered before `before` that no live connection uses. */
+  sweepClients(before: number): void {
+    this.#db
+      .query(
+        "DELETE FROM mcp_oauth_clients WHERE created_at < ? AND client_id NOT IN (SELECT client_id FROM mcp_oauth_grants WHERE revoked_at IS NULL)",
+      )
+      .run(before);
   }
 }
 
@@ -237,13 +268,16 @@ export class McpOAuthServer {
   readonly #pairings = new Map<string, Pairing>();
   readonly #codes = new Map<string, AuthCode>();
   readonly #hits = new Map<string, number[]>();
+  readonly #wrongCodes = new Map<string, number[]>();
+  readonly #secureCookie: boolean;
   #lastSweep = 0;
 
   constructor(opts: { store: McpOAuthStore; config: McpOAuthConfig; audit: Audit; now?: () => number }) {
     this.#store = opts.store;
-    this.#cfg = { ...opts.config, publicUrl: opts.config.publicUrl.replace(/\/+$/, "") };
+    this.#cfg = { ...opts.config, publicUrl: new URL(opts.config.publicUrl).origin };
     this.#audit = opts.audit;
     this.#now = opts.now ?? Date.now;
+    this.#secureCookie = this.#cfg.publicUrl.startsWith("https:");
   }
 
   /** Where the protected resource's metadata is, for `/mcp/control`'s 401 `WWW-Authenticate`. */
@@ -264,7 +298,7 @@ export class McpOAuthServer {
     if (p === OAUTH_PATHS.authorize) {
       if (req.method !== "GET") return this.#method();
       if (!this.#rateOk(`auth:${ip}`, 20)) return this.#page(429, "Too many sign-ins", "Wait a minute and try again.");
-      return this.#authorize(url);
+      return this.#authorize(url, ip);
     }
     if (p === OAUTH_PATHS.wait) return req.method === "GET" ? this.#wait(req, url) : this.#method();
     if (p === OAUTH_PATHS.token) {
@@ -314,12 +348,13 @@ export class McpOAuthServer {
     }
     const refused = (uris as string[]).find((u) => !allowedRedirectUri(u, this.#cfg.redirectUris));
     if (refused) return this.#oauthError(400, "invalid_redirect_uri", `not an allowed redirect URI: ${refused.slice(0, 200)}`);
+    if (this.#store.clientCount() >= MAX_CLIENTS) this.#store.sweepClients(this.#now() - UNUSED_CLIENT_TTL_MS);
     if (this.#store.clientCount() >= MAX_CLIENTS) return this.#oauthError(400, "invalid_client_metadata", "too many registered clients");
     const name = (typeof body.client_name === "string" ? body.client_name : "MCP client").replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 100) || "MCP client";
     const clientId = `mcpc_${randomBytes(16).toString("base64url")}`;
     const at = this.#now();
     this.#store.addClient(clientId, name, uris as string[], at);
-    this.#audit("anonymous:oauth", "mcp.oauth.register", `client=${clientId} name=${JSON.stringify(name)} redirects=${(uris as string[]).join(",")}`);
+    this.#audit("anonymous:oauth", "mcp.oauth.register", `client=${clientId} name=${JSON.stringify(name)} redirects=${(uris as string[]).map((u) => u.slice(0, 200)).join(",")}`);
     return this.#json(
       {
         client_id: clientId,
@@ -336,7 +371,7 @@ export class McpOAuthServer {
 
   // ── Sign-in: authorize, then wait for the owner ─────────────────────────
 
-  #authorize(url: URL): Response {
+  #authorize(url: URL, ip: string): Response {
     const q = url.searchParams;
     const clientId = q.get("client_id") ?? "";
     const redirectUri = q.get("redirect_uri") ?? "";
@@ -345,19 +380,23 @@ export class McpOAuthServer {
     if (!client) return this.#page(400, "Unknown client", "This sign-in names a client codeoid doesn't know. Add the connector again.");
     if (!client.redirectUris.includes(redirectUri)) return this.#page(400, "Wrong redirect", "This sign-in's redirect isn't one its client registered.");
     const state = q.get("state");
-    const fail = (error: string, description: string) => this.#redirect(redirectUri, { error, error_description: description, state });
+    const fail = (error: string, description: string) => this.#redirect(redirectUri, { error, error_description: description, state, iss: this.#cfg.publicUrl });
     if (q.get("response_type") !== "code") return fail("unsupported_response_type", "only code");
     const challenge = q.get("code_challenge") ?? "";
     if (q.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9_-]{43,128}$/.test(challenge)) return fail("invalid_request", "PKCE with S256 is required");
     const resource = q.get("resource");
-    if (resource && resource.replace(/\/+$/, "") !== `${this.#cfg.publicUrl}${CONTROL_MCP_PATH}`) return fail("invalid_target", "unknown resource");
+    if (resource && !sameResource(resource, `${this.#cfg.publicUrl}${CONTROL_MCP_PATH}`)) return fail("invalid_target", "unknown resource");
     this.#sweep();
-    if ([...this.#pairings.values()].filter((x) => x.status === "pending").length >= MAX_PENDING) return fail("temporarily_unavailable", "too many sign-ins waiting");
+    const waiting = [...this.#pairings.values()].filter((x) => x.status === "pending");
+    if (waiting.filter((x) => x.ip === ip).length >= MAX_PENDING_PER_IP || waiting.length >= MAX_PENDING) {
+      return fail("temporarily_unavailable", "too many sign-ins waiting");
+    }
     const at = this.#now();
     const pairing: Pairing = {
       id: randomBytes(18).toString("base64url"),
       browserKey: randomBytes(18).toString("base64url"),
       code: this.#pairingCode(),
+      ip,
       clientId,
       clientName: client.name,
       redirectUri,
@@ -369,13 +408,13 @@ export class McpOAuthServer {
       status: "pending",
     };
     this.#pairings.set(pairing.id, pairing);
-    this.#audit("anonymous:oauth", "mcp.oauth.pair_request", `client=${clientId} code=${pairing.code}`);
+    this.#audit("anonymous:oauth", "mcp.oauth.pair_request", `client=${clientId}`);
     // The page that waits is bound to this browser, so a link to it opens nothing elsewhere.
     return new Response(null, {
       status: 303,
       headers: {
         location: `${OAUTH_PATHS.wait}?pair=${pairing.id}`,
-        "set-cookie": `${this.#cookieName(pairing.id)}=${pairing.browserKey}; Path=/mcp/oauth; HttpOnly; Secure; SameSite=Lax; Max-Age=${PAIRING_TTL_MS / 1000}`,
+        "set-cookie": `${this.#cookieName(pairing.id)}=${pairing.browserKey}; Path=/mcp/oauth; HttpOnly;${this.#secureCookie ? " Secure;" : ""} SameSite=Lax; Max-Age=${PAIRING_TTL_MS / 1000}`,
         "cache-control": "no-store",
       },
     });
@@ -390,7 +429,7 @@ export class McpOAuthServer {
     }
     if (pairing.status === "denied") {
       this.#pairings.delete(pairing.id);
-      return this.#redirect(pairing.redirectUri, { error: "access_denied", error_description: "the owner declined", state: pairing.state });
+      return this.#redirect(pairing.redirectUri, { error: "access_denied", error_description: "the owner declined", state: pairing.state, iss: this.#cfg.publicUrl });
     }
     if (pairing.status === "approved" && pairing.grantId) {
       pairing.status = "consumed";
@@ -405,26 +444,31 @@ export class McpOAuthServer {
       "Approve this connection in codeoid",
       `<p><b>${escapeHtml(pairing.clientName)}</b> (returning to <code>${escapeHtml(pairing.redirectHost)}</code>) asks to drive your codeoid sessions.</p>
 <p class="code">${escapeHtml(pairing.code)}</p>
-<p>Approve it from a codeoid you're signed in to:</p>
+<p>Type this code into a codeoid you're signed in to:</p>
 <ul><li>the web UI: Settings → Connections</li><li>a terminal: <code>codeoid mcp connections approve ${escapeHtml(pairing.code)}</code> (add <code>--autonomous</code> to let it start sandboxed autonomous sessions)</li></ul>
-<p class="muted">Only approve a code you see on this page, right now. This page checks again every few seconds; the code expires in ${minutes} min.</p>`,
+<p class="muted">Only if you opened this sign-in yourself, just now. Never type a code someone else sent you. This page checks again every few seconds; the code expires in ${minutes} min.</p>`,
       3,
     );
   }
 
-  /** Pending sign-ins, for the owner to approve by code. */
+  /** Pending sign-ins, without their codes: approving one means typing the code its page shows. */
   pending(): PendingPairing[] {
     this.#sweep();
     return [...this.#pairings.values()]
       .filter((x) => x.status === "pending")
-      .map(({ code, clientId, clientName, redirectHost, createdAt, expiresAt }) => ({ code, clientId, clientName, redirectHost, createdAt, expiresAt }));
+      .map(({ clientId, clientName, redirectHost, createdAt, expiresAt }) => ({ clientId, clientName, redirectHost, createdAt, expiresAt }));
   }
 
-  /** The owner approves a pairing by its code: a grant for them, delegated, with the scopes chosen. */
+  /**
+   * The owner approves a pairing by the code they typed: a grant for them,
+   * delegated, with the scopes chosen — never more than the approver holds.
+   */
   approve(code: string, owner: AuthContext, opts: { autonomous: boolean }): { ok: true; grant: McpGrant } | { ok: false; error: string } {
-    const pairing = this.#pendingByCode(code);
-    if (!pairing) return { ok: false, error: "no sign-in is waiting with that code (it may have expired)" };
-    const scopes = [...OPERATE_SCOPES, ...(opts.autonomous ? AUTONOMOUS_SCOPES : [])];
+    const held = new Set(owner.scopes as string[]);
+    if (opts.autonomous && !held.has(SCOPES.SESSION_APPROVE)) return { ok: false, error: "allowing autonomous sessions needs session:approve, which your token lacks" };
+    const pairing = this.#codeLookup(code, owner);
+    if ("error" in pairing) return { ok: false, error: pairing.error };
+    const scopes = [...OPERATE_SCOPES, ...(opts.autonomous ? AUTONOMOUS_SCOPES : [])].filter((s) => held.has(s));
     const id = `mcpg_${randomBytes(12).toString("base64url")}`;
     const at = this.#now();
     this.#store.addGrant({
@@ -445,8 +489,8 @@ export class McpOAuthServer {
   }
 
   deny(code: string, owner: AuthContext): boolean {
-    const pairing = this.#pendingByCode(code);
-    if (!pairing) return false;
+    const pairing = this.#codeLookup(code, owner);
+    if ("error" in pairing) return false;
     pairing.status = "denied";
     this.#audit(owner.sub, "mcp.oauth.deny", `client=${pairing.clientId}`);
     return true;
@@ -484,12 +528,13 @@ export class McpOAuthServer {
     this.#codes.delete(key); // single use, whatever happens next
     const verifier = form.get("code_verifier") ?? "";
     if (!entry || entry.expiresAt < this.#now()) return this.#oauthError(400, "invalid_grant", "unknown or expired code");
-    if (form.get("client_id") !== entry.clientId || form.get("redirect_uri") !== entry.redirectUri) return this.#oauthError(400, "invalid_grant", "client or redirect mismatch");
+    const redirect = form.get("redirect_uri");
+    if (form.get("client_id") !== entry.clientId || (redirect !== null && redirect !== entry.redirectUri)) return this.#oauthError(400, "invalid_grant", "client or redirect mismatch");
     if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !sameString(createHash("sha256").update(verifier).digest("base64url"), entry.challenge)) {
       return this.#oauthError(400, "invalid_grant", "PKCE verification failed");
     }
     const g = this.#store.grant(entry.grantId);
-    if (!g || g.revoked_at) return this.#oauthError(400, "invalid_grant", "the connection was revoked");
+    if (!g || g.revoked_at || this.#expired(g)) return this.#oauthError(400, "invalid_grant", "the connection was revoked");
     this.#audit(g.owner_sub, "mcp.oauth.token", `grant=${g.id}`);
     return this.#issue(g);
   }
@@ -501,8 +546,14 @@ export class McpOAuthServer {
     if (!row || row.kind !== "refresh") return this.#oauthError(400, "invalid_grant", "unknown refresh token");
     const g = this.#store.grant(row.grant_id);
     if (!g || g.revoked_at) return this.#oauthError(400, "invalid_grant", "the connection was revoked");
-    if (form.get("client_id") && form.get("client_id") !== g.client_id) return this.#oauthError(400, "invalid_grant", "client mismatch");
+    if (form.get("client_id") !== g.client_id) return this.#oauthError(400, "invalid_grant", "client mismatch");
+    if (this.#expired(g)) return this.#oauthError(400, "invalid_grant", "the connection has ended; add the connector again");
     if (!this.#store.useRefresh(hash, this.#now())) {
+      // A retry of a refresh whose answer was lost: refused, the connection kept.
+      if (row.used_at !== null && this.#now() - row.used_at < REFRESH_RETRY_GRACE_MS) {
+        this.#audit(g.owner_sub, "mcp.oauth.refresh_retry", `grant=${g.id}`);
+        return this.#oauthError(400, "invalid_grant", "refresh token already used");
+      }
       // Used before: someone else holds a copy. End the whole connection.
       this.#store.revoke(g.id, this.#now());
       this.#audit(g.owner_sub, "mcp.oauth.refresh_reuse", `grant=${g.id} revoked`);
@@ -513,6 +564,7 @@ export class McpOAuthServer {
   }
 
   #issue(g: GrantRow): Response {
+    this.#sweep();
     const at = this.#now();
     const access = token(ACCESS_TOKEN_PREFIX);
     const refresh = token(REFRESH_TOKEN_PREFIX);
@@ -528,7 +580,7 @@ export class McpOAuthServer {
     const now = this.#now();
     if (!row || row.kind !== "access" || row.expires_at <= now) throw new Error("invalid token");
     const g = this.#store.grant(row.grant_id);
-    if (!g || g.revoked_at) throw new Error("invalid token");
+    if (!g || g.revoked_at || this.#expired(g)) throw new Error("invalid token");
     if (!g.last_used_at || now - g.last_used_at > 60_000) this.#store.touch(g.id, now);
     return {
       sub: g.owner_sub,
@@ -544,13 +596,24 @@ export class McpOAuthServer {
 
   // ── Helpers ──────────────────────────────────────────────────────────────
 
-  #pendingByCode(code: string): Pairing | null {
+  #expired(g: GrantRow): boolean {
+    return this.#now() >= g.created_at + this.#cfg.grantDays * 86_400_000;
+  }
+
+  /** The pending sign-in with this code. Wrong codes are counted per owner; past the limit nothing is looked up. */
+  #codeLookup(code: string, owner: AuthContext): Pairing | { error: string } {
     this.#sweep();
+    const key = `${owner.accountId}\u0000${owner.projectId}\u0000${owner.sub}`;
+    const now = this.#now();
+    const wrong = (this.#wrongCodes.get(key) ?? []).filter((t) => now - t < WRONG_CODE_WINDOW_MS);
+    if (wrong.length >= MAX_WRONG_CODES) return { error: "too many wrong codes; wait a few minutes" };
     const want = code.toUpperCase().replace(/[^0-9A-Z]/g, "");
     for (const p of this.#pairings.values()) {
       if (p.status === "pending" && sameString(p.code.replace(/-/g, ""), want)) return p;
     }
-    return null;
+    wrong.push(now);
+    this.#wrongCodes.set(key, wrong);
+    return { error: "no sign-in is waiting with that code (it may have expired)" };
   }
 
   #pairingCode(): string {
@@ -582,7 +645,14 @@ export class McpOAuthServer {
     }
     hits.push(now);
     this.#hits.set(key, hits);
-    if (this.#hits.size > 10_000) this.#hits.clear();
+    if (this.#hits.size > MAX_RATE_KEYS) {
+      // Drop windows that have ended, then the oldest keys: never every counter at once.
+      for (const [k, v] of this.#hits) if (v.every((t) => now - t >= 60_000)) this.#hits.delete(k);
+      for (const k of this.#hits.keys()) {
+        if (this.#hits.size <= MAX_RATE_KEYS / 2) break;
+        if (k !== key) this.#hits.delete(k);
+      }
+    }
     return true;
   }
 
@@ -656,6 +726,17 @@ function toGrant(g: GrantRow): McpGrant {
     createdAt: g.created_at,
     lastUsedAt: g.last_used_at,
   };
+}
+
+/** Two resource URLs name the same thing: same origin (case, default port), same path less trailing slashes. */
+function sameResource(a: string, b: string): boolean {
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    return x.origin === y.origin && x.pathname.replace(/\/+$/, "") === y.pathname.replace(/\/+$/, "") && !x.search && !x.hash;
+  } catch {
+    return false;
+  }
 }
 
 function readCookie(req: Request, name: string): string | null {

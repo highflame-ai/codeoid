@@ -399,7 +399,7 @@ describe("loadConfig — mcpControl", () => {
       requireDelegated: false,
       allowedOrigins: [],
       maxWaitSeconds: 120,
-      oauth: { enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30 },
+      oauth: { enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30, grantDays: 90 },
     });
   });
 

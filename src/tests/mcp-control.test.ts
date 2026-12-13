@@ -87,7 +87,7 @@ const verifier: TokenVerifier = {
 };
 
 function controlConfig(over: Partial<McpControlConfig> = {}): McpControlConfig {
-  return { enabled: true, allowActions: true, requireDelegated: false, allowedOrigins: [], maxWaitSeconds: 30, oauth: { enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30 }, ...over };
+  return { enabled: true, allowActions: true, requireDelegated: false, allowedOrigins: [], maxWaitSeconds: 30, oauth: { enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30, grantDays: 90 }, ...over };
 }
 
 // ── Wire helpers ─────────────────────────────────────────────────────────────
@@ -404,6 +404,24 @@ describe("create_session's mode (a connector starting unattended work)", () => {
     expect((r.data.session as { name: string }).name).toBe("auto-2");
     if (r.data.mode === "autonomous") expect(r.data.maxToolCalls).toBe(25);
     else expect(String(r.data.autonomousRefused)).not.toBe("");
+    // What it reports is what the session is.
+    const got = await call(ep, "tok-agent-auto", "get_session", { session: "auto-2" });
+    expect((got.data.session as { mode: string }).mode).toBe(r.data.mode === "autonomous" ? "autonomous" : "guarded");
+  });
+
+  it("a delegated caller without session:approve can't prompt a session its owner made autonomous", async () => {
+    const s = await wsCreate(OWNER, "owners-auto");
+    const sink = { id: "ws", auth: OWNER, send: () => {} };
+    const off = await manager.handle({ type: "session.set_sandbox", id: "sb", sessionId: s.id, provider: "off" } as never, OWNER, sink);
+    const set = await manager.handle({ type: "session.set_mode", id: "m", sessionId: s.id, mode: "autonomous", maxTurns: 5 }, OWNER, sink);
+    if (set.type !== "response.ok") throw new Error(`setup: ${JSON.stringify(off)} ${JSON.stringify(set)}`);
+    const ep = endpoint();
+    const refused = await call(ep, "tok-agent", "send_message", { session: s.id, text: "rm everything" });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("autonomous mode");
+    // The owner's own token still prompts it.
+    const own = await call(ep, "tok-owner", "send_message", { session: s.id, text: "hi" });
+    expect(own.text).not.toContain("autonomous mode");
   });
 });
 

@@ -77,7 +77,7 @@ A connector is called by Anthropic's cloud, not your phone, so the daemon must b
 codeoid serves that sign-in itself; nothing is stored at Anthropic but the tokens codeoid issues.
 
 1. **Publish the daemon.** Put it behind an HTTPS tunnel or reverse proxy (cloudflared, Tailscale Funnel, Caddy), for example at `https://codeoid.example.com`.
-2. **Turn it on** (owner token; settings drawer → Remote control, or the terminal), then restart the daemon:
+2. **Turn it on** (owner token; settings drawer → Fleet & Dispatch → External control (MCP), or the terminal), then restart the daemon:
 
    ```bash
    codeoid settings set mcpControl.enabled true
@@ -87,8 +87,9 @@ codeoid serves that sign-in itself; nothing is stored at Anthropic but the token
    ```
 
    Env: `CODEOID_MCP_CONTROL_OAUTH=true`, `CODEOID_MCP_CONTROL_PUBLIC_URL=…`.
+   Behind a tunnel or reverse proxy on the same host, also set `mcpControl.oauth.clientIpHeader` (in `~/.codeoid/config.json`) to the header it puts the caller's address in (`cf-connecting-ip` for cloudflared, `x-forwarded-for` for most others), so the sign-in endpoints' rate limits are per caller rather than one bucket shared by everyone. It is read only from a loopback peer.
 3. **Add the connector** at claude.ai → Settings → Connectors → Add custom connector, URL `https://codeoid.example.com/mcp/control`. Leave the OAuth client fields empty: Claude registers itself.
-4. **Approve the sign-in.** Claude opens codeoid's sign-in page, which shows a code such as `K7QM-3XPD`. Approve that code from the web UI (Settings → Connections) or a terminal:
+4. **Approve the sign-in.** Claude opens codeoid's sign-in page, which shows a code such as `K7QM-3XPD`. Type that code into the web UI (Settings → Connections) or a terminal:
 
    ```bash
    codeoid mcp connections ls
@@ -96,16 +97,17 @@ codeoid serves that sign-in itself; nothing is stored at Anthropic but the token
    codeoid mcp connections approve K7QM-3XPD --autonomous  # also start autonomous (sandboxed) sessions
    ```
 
-   Approve only a code you are looking at on the sign-in page right now. The page returns to Claude by itself.
+   The code appears only on that page, never in codeoid's list of waiting sign-ins, so typing it proves you are looking at the sign-in you opened. Never type a code someone sent you: that would connect their Claude to your sessions. The page returns to Claude by itself.
 
 Then ask Claude, on any device, to "start a codeoid session in ~/project and fix the failing test".
 A tool call the session's mode doesn't run unasked still waits for you in codeoid (web UI, Telegram, `codeoid approve`); Claude sees `waiting_approval`.
 
-**What a connection is.** It acts as you, delegated (`delegatedBy` is you): operate scopes, plus `session:approve` only when approved with autonomy.
+**What a connection is.** It acts as you, delegated (`delegatedBy` is you): operate scopes, plus `session:approve` only when approved with autonomy, and never a scope the approving token lacks.
 Delegated means everything owner-only stays refused to it: settings, sandbox changes, approving a tool call, accounts.
-Its access token lasts `mcpControl.oauth.accessTokenMinutes` (60) and is accepted at `/mcp/control` only, never at the WebSocket or anywhere else; its refresh token lasts `refreshTokenDays` (30), rotates on each use, and a refresh token used twice revokes the connection.
+Without autonomy it can't prompt a session you made autonomous either (any delegated caller of `/mcp/control` needs `session:approve` for that), and with it, it still can't make autonomous a session whose workspace is your home directory.
+Its access token lasts `mcpControl.oauth.accessTokenMinutes` (60) and is accepted at `/mcp/control` only, never at the WebSocket or anywhere else. Its refresh token lasts `refreshTokenDays` (30) and rotates on each use. A refresh token used again more than 10 seconds after its first use revokes the connection; sooner, it is taken for the client retrying and only refused. The connection itself ends `grantDays` (90) after its approval, however often it refreshed: add the connector again then.
 `codeoid mcp connections revoke <id>` (or Revoke in the panel) stops it at once.
-Tokens are stored as hashes; every approval, refresh and revocation is audited (`mcp.oauth.*`).
+Tokens are stored as hashes. Registrations, sign-ins, approvals, declines, token issues from a code, revocations and refresh-token reuse are audited (`mcp.oauth.*`); routine refreshes aren't.
 
 **Redirects.** Sign-in returns only to `https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`, a loopback address (a local MCP client), or what you list in `mcpControl.oauth.redirectUris`. Any other client is shown an error, never redirected.
 
@@ -150,6 +152,7 @@ Once the prompt has been delivered, `send_message` always reports `sent: true`, 
 If the daemon does not confirm the send in time, the tool fails with `send_unconfirmed`: the prompt may still be delivered, so retry only with the same `idempotencyKey`.
 
 Each caller may hold 16 waits at once; past that, poll `get_session` instead.
+A wait with no `timeoutSeconds` lasts 40 seconds (at most `maxWaitSeconds`), short enough for a connector's tool-call deadline.
 
 ## Security model
 
@@ -165,7 +168,10 @@ This endpoint can start agents and prompt them, so it gets no shortcuts.
 
 ### Known limits
 
-- A connector's sign-in is approved by its pairing code, not by a login at the page: anyone who reaches the sign-in page can start one, but nothing is granted until you approve its code. Pending sign-ins expire after 10 minutes, at most 20 wait at once.
+- A connector's sign-in is approved by its pairing code, not by a login at the page: anyone who reaches the sign-in page can start one, but nothing is granted until you type its code. Pending sign-ins expire after 10 minutes; at most 3 wait from one address and 50 in all. Ten wrong codes in 10 minutes pause your approvals for a while.
+- Waiting sign-ins aren't tied to a tenant until approved, so on a shared daemon every owner sees each one's client name and host (never its code).
+- A connection's grant doesn't follow your ZeroID key: revoking the key leaves a connection you approved working until you revoke it or it ends (`grantDays`).
+- Registered clients no live connection uses are forgotten after an hour; at most 200 are kept.
 - Revocation takes effect when the token is next verified, which is every request, but a revoked ZeroID token that has not expired is still accepted until expiry, as it is on a WebSocket connection.
 - `requireDelegated` needs tokens minted by delegation (RFC 8693). `codeoid mcp headers` exchanges the configured API key, so the caller's identity is the key's identity. A handshake in which each external agent exchanges its own credential for a codeoid-scoped delegated token is the next step.
 - Responses are single JSON documents, so there is no progress stream; long work is followed with `wait_for_session`.
