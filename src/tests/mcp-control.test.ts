@@ -69,6 +69,7 @@ const EXPIRED: AuthContext = { ...OWNER, sub: "spiffe://test/user/expired", exp:
 const TOKENS: Record<string, AuthContext> = {
   "tok-owner": OWNER,
   "tok-agent": AGENT,
+  "tok-agent-auto": { ...AGENT, sub: "spiffe://test/agent/auto-bot", scopes: [...AGENT.scopes, SCOPES.SESSION_APPROVE] },
   "tok-watcher": WATCHER,
   "tok-none": NO_SCOPES,
   "tok-other": OTHER_TENANT,
@@ -86,7 +87,7 @@ const verifier: TokenVerifier = {
 };
 
 function controlConfig(over: Partial<McpControlConfig> = {}): McpControlConfig {
-  return { enabled: true, allowActions: true, requireDelegated: false, allowedOrigins: [], maxWaitSeconds: 30, ...over };
+  return { enabled: true, allowActions: true, requireDelegated: false, allowedOrigins: [], maxWaitSeconds: 30, oauth: { enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30 }, ...over };
 }
 
 // ── Wire helpers ─────────────────────────────────────────────────────────────
@@ -134,7 +135,7 @@ async function toolNames(ep: ControlMcpHttp, token: string): Promise<string[]> {
   return (r.tools as Array<{ name: string }>).map((t) => t.name).sort();
 }
 
-const READ_TOOLS = ["get_session", "get_usage", "list_sessions", "read_transcript", "wait_for_session"];
+const READ_TOOLS = ["get_session", "get_usage", "list_sessions", "list_workdirs", "read_transcript", "wait_for_session"];
 const ACT_TOOLS = ["create_session", "destroy_session", "interrupt_session", "send_message"];
 
 // ── Real manager + scripted backend ──────────────────────────────────────────
@@ -383,6 +384,26 @@ describe("authorization parity with the WebSocket path", () => {
     const r = await call(endpoint(), "tok-owner", "send_message", { session: s.id, text: "x".repeat(LIMITS.SEND_TEXT_MAX + 1) });
     expect(r.isError).toBe(true);
     expect(r.text).toContain("invalid_request");
+  });
+});
+
+describe("create_session's mode (a connector starting unattended work)", () => {
+  it("autonomous needs session:approve: refused before anything is made", async () => {
+    const ep = endpoint();
+    const r = await call(ep, "tok-agent", "create_session", { name: "auto-1", workdir, mode: "autonomous" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("may not start autonomous sessions");
+    const listed = await call(ep, "tok-agent", "list_sessions");
+    expect(JSON.stringify(listed.data)).not.toContain("auto-1");
+  });
+
+  it("with session:approve, the daemon's own set_mode decides; refused, the session stays guarded and says why", async () => {
+    const ep = endpoint();
+    const r = await call(ep, "tok-agent-auto", "create_session", { name: "auto-2", workdir, mode: "autonomous", maxToolCalls: 25 });
+    expect(r.isError).toBe(false);
+    expect((r.data.session as { name: string }).name).toBe("auto-2");
+    if (r.data.mode === "autonomous") expect(r.data.maxToolCalls).toBe(25);
+    else expect(String(r.data.autonomousRefused)).not.toBe("");
   });
 });
 

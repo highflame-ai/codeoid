@@ -42,6 +42,7 @@ import {
 import { defaultSpillDir, pruneSpill } from "./compress/spill.js";
 import { BLACKBOARD_MCP_PATH } from "./blackboard/mcp-http.js";
 import { CONTROL_MCP_PATH, ControlMcpHttp } from "./mcp/control-http.js";
+import { ControlTokenVerifier, McpOAuthServer, McpOAuthStore } from "./mcp/oauth-server.js";
 import { handleRoutineFire, matchFirePath } from "./routines/http.js";
 import { McpRegistry } from "./mcp/registry.js";
 import { McpHub } from "./mcp/hub.js";
@@ -256,6 +257,7 @@ export class DaemonServer {
   #verifier: TokenVerifier;
   /** `/mcp/control` — null unless `mcpControl.enabled`. */
   #controlMcp: ControlMcpHttp | null = null;
+  #mcpOAuth: McpOAuthServer | null = null;
 
   constructor(config: DaemonConfig) {
     this.#config = config;
@@ -387,8 +389,22 @@ export class DaemonServer {
     if (control?.enabled) {
       const manager = this.#manager;
       const store = this.#store;
+      // The OAuth front door (claude.ai connectors): its tokens are verified at /mcp/control only.
+      const oauth = control.oauth;
+      if (oauth?.enabled && oauth.publicUrl) {
+        this.#mcpOAuth = new McpOAuthServer({
+          store: new McpOAuthStore(store.database),
+          config: { publicUrl: oauth.publicUrl, redirectUris: oauth.redirectUris, accessTokenMinutes: oauth.accessTokenMinutes, refreshTokenDays: oauth.refreshTokenDays },
+          audit: (sub, action, detail) => store.audit(sub, action, undefined, detail),
+        });
+        manager.setMcpOAuth(this.#mcpOAuth);
+        console.log(`[codeoid] mcp control: OAuth sign-in for connectors at ${oauth.publicUrl}${CONTROL_MCP_PATH}`);
+      } else if (oauth?.enabled) {
+        console.warn("[codeoid] mcp control: mcpControl.oauth.enabled needs mcpControl.oauth.publicUrl; OAuth sign-in is off");
+      }
       this.#controlMcp = new ControlMcpHttp({
-        verifier: this.#verifier,
+        verifier: this.#mcpOAuth ? new ControlTokenVerifier(this.#verifier, this.#mcpOAuth) : this.#verifier,
+        ...(this.#mcpOAuth ? { resourceMetadataUrl: this.#mcpOAuth.resourceMetadataUrl } : {}),
         config: control,
         host: {
           handle: (msg, auth, client) => manager.handle(msg, auth, client),
@@ -757,6 +773,11 @@ export class DaemonServer {
           });
         }
 
+        // The OAuth front door's metadata, registration, sign-in and token endpoints.
+        if (self.#mcpOAuth) {
+          const answered = await self.#mcpOAuth.handle(req, url, server.requestIP(req)?.address ?? "unknown");
+          if (answered) return answered;
+        }
         if (url.pathname === CONTROL_MCP_PATH && self.#controlMcp) {
           return self.#controlMcp.handle(req, {
             liftIdleTimeout: () => {

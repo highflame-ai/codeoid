@@ -1,0 +1,686 @@
+/**
+ * An OAuth 2.1 front door for `/mcp/control` (docs/mcp-control.md, "Connect
+ * Claude as a connector"), so a claude.ai custom connector (the Claude apps,
+ * Claude Duet) can sign in to the daemon.
+ *
+ * - Discovery: RFC 9728 protected-resource metadata and RFC 8414
+ *   authorization-server metadata, from `mcpControl.oauth.publicUrl`.
+ * - Registration (RFC 7591): public clients only, and only redirect URIs on
+ *   the allowlist (claude.ai's callback, loopback, `oauth.redirectUris`).
+ * - Sign-in: authorization code with PKCE S256, required. The sign-in page
+ *   shows a pairing code; the OWNER approves it from a signed-in surface
+ *   (`mcp.clients.approve`: the CLI, the web UI), choosing whether the
+ *   connection may start autonomous sessions. Nobody types a secret on the
+ *   public page.
+ * - Tokens: opaque, stored as sha256 only; short-lived access tokens and
+ *   rotating refresh tokens, a refresh token used twice revoking the grant.
+ *   An access token verifies to the approving owner as a DELEGATED principal
+ *   (delegation depth 1) with the grant's scopes, and is accepted at
+ *   `/mcp/control` only (`ControlTokenVerifier`), never at the WebSocket.
+ */
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import type { Database } from "bun:sqlite";
+import { SCOPES, type Scope } from "../../protocol/scopes.js";
+import type { AuthContext } from "../../protocol/types.js";
+import type { TokenVerifier } from "../verifier.js";
+import { CONTROL_MCP_PATH } from "./control-path.js";
+
+export const OAUTH_PATHS = {
+  resourceMetadata: "/.well-known/oauth-protected-resource",
+  serverMetadata: "/.well-known/oauth-authorization-server",
+  register: "/mcp/oauth/register",
+  authorize: "/mcp/oauth/authorize",
+  wait: "/mcp/oauth/authorize/wait",
+  token: "/mcp/oauth/token",
+} as const;
+
+/** Access tokens start with this, so the control endpoint routes them here and no other verifier ever sees one. */
+export const ACCESS_TOKEN_PREFIX = "codeoid_oat_";
+const REFRESH_TOKEN_PREFIX = "codeoid_ort_";
+
+/** claude.ai's connector callback (Anthropic's custom-connector guide), and its claude.com twin. */
+export const CLAUDE_CALLBACKS = ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"] as const;
+
+/** What every connection may do: read and drive sessions. */
+export const OPERATE_SCOPES: readonly Scope[] = [
+  SCOPES.SESSION_LIST,
+  SCOPES.SESSION_WATCH,
+  SCOPES.SESSION_CREATE,
+  SCOPES.SESSION_SEND,
+  SCOPES.SESSION_INTERRUPT,
+];
+/** Added for a connection approved with autonomy: it may put a session it starts in autonomous mode (sandboxed). */
+export const AUTONOMOUS_SCOPES: readonly Scope[] = [SCOPES.SESSION_APPROVE];
+
+const PAIRING_TTL_MS = 10 * 60_000;
+const CODE_TTL_MS = 60_000;
+const MAX_PENDING = 20;
+const MAX_CLIENTS = 100;
+const PAIRING_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+
+export interface McpOAuthConfig {
+  publicUrl: string;
+  redirectUris: string[];
+  accessTokenMinutes: number;
+  refreshTokenDays: number;
+}
+
+/** A sign-in waiting on its owner. */
+export interface PendingPairing {
+  code: string;
+  clientId: string;
+  clientName: string;
+  redirectHost: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+/** An approved connection, as the owner sees it. */
+export interface McpGrant {
+  id: string;
+  clientId: string;
+  clientName: string;
+  scopes: Scope[];
+  autonomous: boolean;
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+
+interface Pairing extends PendingPairing {
+  id: string;
+  browserKey: string;
+  redirectUri: string;
+  challenge: string;
+  state: string | null;
+  status: "pending" | "approved" | "denied" | "consumed";
+  grantId?: string;
+}
+
+interface AuthCode {
+  grantId: string;
+  clientId: string;
+  redirectUri: string;
+  challenge: string;
+  expiresAt: number;
+}
+
+interface GrantRow {
+  id: string;
+  account_id: string;
+  project_id: string;
+  owner_sub: string;
+  client_id: string;
+  client_name: string;
+  scopes: string;
+  autonomous: number;
+  created_at: number;
+  last_used_at: number | null;
+  revoked_at: number | null;
+}
+
+const sha256 = (s: string): string => createHash("sha256").update(s).digest("hex");
+const token = (prefix: string): string => `${prefix}${randomBytes(32).toString("base64url")}`;
+const sameString = (a: string, b: string): boolean => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+const escapeHtml = (s: string): string => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/** A redirect URI a client may register: claude.ai's callback, a loopback one, or one the owner configured. */
+export function allowedRedirectUri(uri: string, extra: readonly string[]): boolean {
+  if ((CLAUDE_CALLBACKS as readonly string[]).includes(uri) || extra.includes(uri)) return true;
+  let u: URL;
+  try {
+    u = new URL(uri);
+  } catch {
+    return false;
+  }
+  return u.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname) && !u.username && !u.password && !u.hash;
+}
+
+/** Owner-scoped persistence: clients, grants, tokens (hashes only). */
+export class McpOAuthStore {
+  #db: Database;
+  constructor(db: Database) {
+    this.#db = db;
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
+        client_id      TEXT PRIMARY KEY,
+        client_name    TEXT NOT NULL,
+        redirect_uris  TEXT NOT NULL,
+        created_at     INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mcp_oauth_grants (
+        id             TEXT PRIMARY KEY,
+        account_id     TEXT NOT NULL,
+        project_id     TEXT NOT NULL,
+        owner_sub      TEXT NOT NULL,
+        client_id      TEXT NOT NULL,
+        client_name    TEXT NOT NULL,
+        scopes         TEXT NOT NULL,
+        autonomous     INTEGER NOT NULL DEFAULT 0,
+        created_at     INTEGER NOT NULL,
+        last_used_at   INTEGER,
+        revoked_at     INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcp_oauth_grants_owner ON mcp_oauth_grants(account_id, project_id, owner_sub);
+      CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (
+        hash           TEXT PRIMARY KEY,
+        grant_id       TEXT NOT NULL,
+        kind           TEXT NOT NULL,
+        expires_at     INTEGER NOT NULL,
+        used_at        INTEGER,
+        created_at     INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_grant ON mcp_oauth_tokens(grant_id);
+    `);
+  }
+
+  clientCount(): number {
+    return (this.#db.query("SELECT COUNT(*) AS n FROM mcp_oauth_clients").get() as { n: number }).n;
+  }
+  addClient(clientId: string, name: string, redirectUris: string[], at: number): void {
+    this.#db.query("INSERT INTO mcp_oauth_clients (client_id, client_name, redirect_uris, created_at) VALUES (?, ?, ?, ?)").run(clientId, name, JSON.stringify(redirectUris), at);
+  }
+  client(clientId: string): { name: string; redirectUris: string[] } | null {
+    const r = this.#db.query("SELECT client_name, redirect_uris FROM mcp_oauth_clients WHERE client_id = ?").get(clientId) as { client_name: string; redirect_uris: string } | null;
+    return r ? { name: r.client_name, redirectUris: JSON.parse(r.redirect_uris) as string[] } : null;
+  }
+  addGrant(row: Omit<GrantRow, "last_used_at" | "revoked_at">): void {
+    this.#db
+      .query("INSERT INTO mcp_oauth_grants (id, account_id, project_id, owner_sub, client_id, client_name, scopes, autonomous, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.id, row.account_id, row.project_id, row.owner_sub, row.client_id, row.client_name, row.scopes, row.autonomous, row.created_at);
+  }
+  grant(id: string): GrantRow | null {
+    return this.#db.query("SELECT * FROM mcp_oauth_grants WHERE id = ?").get(id) as GrantRow | null;
+  }
+  grantsOf(accountId: string, projectId: string, ownerSub: string): GrantRow[] {
+    return this.#db
+      .query("SELECT * FROM mcp_oauth_grants WHERE account_id = ? AND project_id = ? AND owner_sub = ? AND revoked_at IS NULL ORDER BY created_at DESC")
+      .all(accountId, projectId, ownerSub) as GrantRow[];
+  }
+  touch(grantId: string, at: number): void {
+    this.#db.query("UPDATE mcp_oauth_grants SET last_used_at = ? WHERE id = ?").run(at, grantId);
+  }
+  revoke(grantId: string, at: number): void {
+    this.#db.query("UPDATE mcp_oauth_grants SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?").run(at, grantId);
+    this.#db.query("DELETE FROM mcp_oauth_tokens WHERE grant_id = ?").run(grantId);
+  }
+  addToken(hash: string, grantId: string, kind: "access" | "refresh", expiresAt: number, at: number): void {
+    this.#db.query("INSERT INTO mcp_oauth_tokens (hash, grant_id, kind, expires_at, created_at) VALUES (?, ?, ?, ?, ?)").run(hash, grantId, kind, expiresAt, at);
+  }
+  token(hash: string): { grant_id: string; kind: string; expires_at: number; used_at: number | null } | null {
+    return this.#db.query("SELECT grant_id, kind, expires_at, used_at FROM mcp_oauth_tokens WHERE hash = ?").get(hash) as {
+      grant_id: string;
+      kind: string;
+      expires_at: number;
+      used_at: number | null;
+    } | null;
+  }
+  /** Mark a refresh token used; false when it already was (a reuse). */
+  useRefresh(hash: string, at: number): boolean {
+    return this.#db.query("UPDATE mcp_oauth_tokens SET used_at = ? WHERE hash = ? AND used_at IS NULL").run(at, hash).changes === 1;
+  }
+  sweep(at: number): void {
+    this.#db.query("DELETE FROM mcp_oauth_tokens WHERE expires_at < ?").run(at);
+  }
+}
+
+type Audit = (subject: string, action: string, detail: string) => void;
+
+export class McpOAuthServer {
+  readonly #store: McpOAuthStore;
+  readonly #cfg: McpOAuthConfig;
+  readonly #audit: Audit;
+  readonly #now: () => number;
+  readonly #pairings = new Map<string, Pairing>();
+  readonly #codes = new Map<string, AuthCode>();
+  readonly #hits = new Map<string, number[]>();
+  #lastSweep = 0;
+
+  constructor(opts: { store: McpOAuthStore; config: McpOAuthConfig; audit: Audit; now?: () => number }) {
+    this.#store = opts.store;
+    this.#cfg = { ...opts.config, publicUrl: opts.config.publicUrl.replace(/\/+$/, "") };
+    this.#audit = opts.audit;
+    this.#now = opts.now ?? Date.now;
+  }
+
+  /** Where the protected resource's metadata is, for `/mcp/control`'s 401 `WWW-Authenticate`. */
+  get resourceMetadataUrl(): string {
+    return `${this.#cfg.publicUrl}${OAUTH_PATHS.resourceMetadata}${CONTROL_MCP_PATH}`;
+  }
+
+  /** The endpoints' responses; null for a path that isn't one of them. */
+  async handle(req: Request, url: URL, ip: string): Promise<Response | null> {
+    const p = url.pathname;
+    if (p === OAUTH_PATHS.resourceMetadata || p === `${OAUTH_PATHS.resourceMetadata}${CONTROL_MCP_PATH}`) return req.method === "GET" ? this.#json(this.#resourceMetadata()) : this.#method();
+    if (p === OAUTH_PATHS.serverMetadata || p === `${OAUTH_PATHS.serverMetadata}${CONTROL_MCP_PATH}`) return req.method === "GET" ? this.#json(this.#serverMetadata()) : this.#method();
+    if (p === OAUTH_PATHS.register) {
+      if (req.method !== "POST") return this.#method();
+      if (!this.#rateOk(`reg:${ip}`, 10)) return this.#oauthError(429, "slow_down", "too many registrations");
+      return this.#register(req);
+    }
+    if (p === OAUTH_PATHS.authorize) {
+      if (req.method !== "GET") return this.#method();
+      if (!this.#rateOk(`auth:${ip}`, 20)) return this.#page(429, "Too many sign-ins", "Wait a minute and try again.");
+      return this.#authorize(url);
+    }
+    if (p === OAUTH_PATHS.wait) return req.method === "GET" ? this.#wait(req, url) : this.#method();
+    if (p === OAUTH_PATHS.token) {
+      if (req.method !== "POST") return this.#method();
+      if (!this.#rateOk(`tok:${ip}`, 60)) return this.#oauthError(429, "slow_down", "too many token requests");
+      return this.#token(req);
+    }
+    return null;
+  }
+
+  // ── Metadata ────────────────────────────────────────────────────────────
+
+  #resourceMetadata(): Record<string, unknown> {
+    return {
+      resource: `${this.#cfg.publicUrl}${CONTROL_MCP_PATH}`,
+      authorization_servers: [this.#cfg.publicUrl],
+      scopes_supported: ["codeoid", "offline_access"],
+      bearer_methods_supported: ["header"],
+      resource_name: "codeoid",
+    };
+  }
+
+  #serverMetadata(): Record<string, unknown> {
+    const u = this.#cfg.publicUrl;
+    return {
+      issuer: u,
+      authorization_endpoint: `${u}${OAUTH_PATHS.authorize}`,
+      token_endpoint: `${u}${OAUTH_PATHS.token}`,
+      registration_endpoint: `${u}${OAUTH_PATHS.register}`,
+      response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["none"],
+      scopes_supported: ["codeoid", "offline_access"],
+      authorization_response_iss_parameter_supported: true,
+    };
+  }
+
+  // ── Registration (RFC 7591) ─────────────────────────────────────────────
+
+  async #register(req: Request): Promise<Response> {
+    const body = await this.#jsonBody(req);
+    if (!body) return this.#oauthError(400, "invalid_client_metadata", "a JSON body is required");
+    const uris = body.redirect_uris;
+    if (!Array.isArray(uris) || uris.length === 0 || uris.length > 5 || !uris.every((u) => typeof u === "string")) {
+      return this.#oauthError(400, "invalid_redirect_uri", "redirect_uris: one to five strings");
+    }
+    const refused = (uris as string[]).find((u) => !allowedRedirectUri(u, this.#cfg.redirectUris));
+    if (refused) return this.#oauthError(400, "invalid_redirect_uri", `not an allowed redirect URI: ${refused.slice(0, 200)}`);
+    if (this.#store.clientCount() >= MAX_CLIENTS) return this.#oauthError(400, "invalid_client_metadata", "too many registered clients");
+    const name = (typeof body.client_name === "string" ? body.client_name : "MCP client").replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 100) || "MCP client";
+    const clientId = `mcpc_${randomBytes(16).toString("base64url")}`;
+    const at = this.#now();
+    this.#store.addClient(clientId, name, uris as string[], at);
+    this.#audit("anonymous:oauth", "mcp.oauth.register", `client=${clientId} name=${JSON.stringify(name)} redirects=${(uris as string[]).join(",")}`);
+    return this.#json(
+      {
+        client_id: clientId,
+        client_id_issued_at: Math.floor(at / 1000),
+        client_name: name,
+        redirect_uris: uris,
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      },
+      201,
+    );
+  }
+
+  // ── Sign-in: authorize, then wait for the owner ─────────────────────────
+
+  #authorize(url: URL): Response {
+    const q = url.searchParams;
+    const clientId = q.get("client_id") ?? "";
+    const redirectUri = q.get("redirect_uri") ?? "";
+    const client = clientId ? this.#store.client(clientId) : null;
+    // A bad client or redirect is never redirected to (RFC 6749 §4.1.2.1).
+    if (!client) return this.#page(400, "Unknown client", "This sign-in names a client codeoid doesn't know. Add the connector again.");
+    if (!client.redirectUris.includes(redirectUri)) return this.#page(400, "Wrong redirect", "This sign-in's redirect isn't one its client registered.");
+    const state = q.get("state");
+    const fail = (error: string, description: string) => this.#redirect(redirectUri, { error, error_description: description, state });
+    if (q.get("response_type") !== "code") return fail("unsupported_response_type", "only code");
+    const challenge = q.get("code_challenge") ?? "";
+    if (q.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9_-]{43,128}$/.test(challenge)) return fail("invalid_request", "PKCE with S256 is required");
+    const resource = q.get("resource");
+    if (resource && resource.replace(/\/+$/, "") !== `${this.#cfg.publicUrl}${CONTROL_MCP_PATH}`) return fail("invalid_target", "unknown resource");
+    this.#sweep();
+    if ([...this.#pairings.values()].filter((x) => x.status === "pending").length >= MAX_PENDING) return fail("temporarily_unavailable", "too many sign-ins waiting");
+    const at = this.#now();
+    const pairing: Pairing = {
+      id: randomBytes(18).toString("base64url"),
+      browserKey: randomBytes(18).toString("base64url"),
+      code: this.#pairingCode(),
+      clientId,
+      clientName: client.name,
+      redirectUri,
+      redirectHost: new URL(redirectUri).host,
+      challenge,
+      state,
+      createdAt: at,
+      expiresAt: at + PAIRING_TTL_MS,
+      status: "pending",
+    };
+    this.#pairings.set(pairing.id, pairing);
+    this.#audit("anonymous:oauth", "mcp.oauth.pair_request", `client=${clientId} code=${pairing.code}`);
+    // The page that waits is bound to this browser, so a link to it opens nothing elsewhere.
+    return new Response(null, {
+      status: 303,
+      headers: {
+        location: `${OAUTH_PATHS.wait}?pair=${pairing.id}`,
+        "set-cookie": `${this.#cookieName(pairing.id)}=${pairing.browserKey}; Path=/mcp/oauth; HttpOnly; Secure; SameSite=Lax; Max-Age=${PAIRING_TTL_MS / 1000}`,
+        "cache-control": "no-store",
+      },
+    });
+  }
+
+  #wait(req: Request, url: URL): Response {
+    this.#sweep();
+    const pairing = this.#pairings.get(url.searchParams.get("pair") ?? "");
+    const cookie = pairing ? readCookie(req, this.#cookieName(pairing.id)) : null;
+    if (!pairing || !cookie || !sameString(cookie, pairing.browserKey)) {
+      return this.#page(400, "Sign-in not found", "This sign-in has ended or belongs to another browser. Add the connector again.");
+    }
+    if (pairing.status === "denied") {
+      this.#pairings.delete(pairing.id);
+      return this.#redirect(pairing.redirectUri, { error: "access_denied", error_description: "the owner declined", state: pairing.state });
+    }
+    if (pairing.status === "approved" && pairing.grantId) {
+      pairing.status = "consumed";
+      this.#pairings.delete(pairing.id);
+      const code = randomBytes(32).toString("base64url");
+      this.#codes.set(sha256(code), { grantId: pairing.grantId, clientId: pairing.clientId, redirectUri: pairing.redirectUri, challenge: pairing.challenge, expiresAt: this.#now() + CODE_TTL_MS });
+      return this.#redirect(pairing.redirectUri, { code, state: pairing.state, iss: this.#cfg.publicUrl });
+    }
+    const minutes = Math.max(1, Math.ceil((pairing.expiresAt - this.#now()) / 60_000));
+    return this.#page(
+      200,
+      "Approve this connection in codeoid",
+      `<p><b>${escapeHtml(pairing.clientName)}</b> (returning to <code>${escapeHtml(pairing.redirectHost)}</code>) asks to drive your codeoid sessions.</p>
+<p class="code">${escapeHtml(pairing.code)}</p>
+<p>Approve it from a codeoid you're signed in to:</p>
+<ul><li>the web UI: Settings → Connections</li><li>a terminal: <code>codeoid mcp connections approve ${escapeHtml(pairing.code)}</code> (add <code>--autonomous</code> to let it start sandboxed autonomous sessions)</li></ul>
+<p class="muted">Only approve a code you see on this page, right now. This page checks again every few seconds; the code expires in ${minutes} min.</p>`,
+      3,
+    );
+  }
+
+  /** Pending sign-ins, for the owner to approve by code. */
+  pending(): PendingPairing[] {
+    this.#sweep();
+    return [...this.#pairings.values()]
+      .filter((x) => x.status === "pending")
+      .map(({ code, clientId, clientName, redirectHost, createdAt, expiresAt }) => ({ code, clientId, clientName, redirectHost, createdAt, expiresAt }));
+  }
+
+  /** The owner approves a pairing by its code: a grant for them, delegated, with the scopes chosen. */
+  approve(code: string, owner: AuthContext, opts: { autonomous: boolean }): { ok: true; grant: McpGrant } | { ok: false; error: string } {
+    const pairing = this.#pendingByCode(code);
+    if (!pairing) return { ok: false, error: "no sign-in is waiting with that code (it may have expired)" };
+    const scopes = [...OPERATE_SCOPES, ...(opts.autonomous ? AUTONOMOUS_SCOPES : [])];
+    const id = `mcpg_${randomBytes(12).toString("base64url")}`;
+    const at = this.#now();
+    this.#store.addGrant({
+      id,
+      account_id: owner.accountId,
+      project_id: owner.projectId,
+      owner_sub: owner.sub,
+      client_id: pairing.clientId,
+      client_name: pairing.clientName,
+      scopes: JSON.stringify(scopes),
+      autonomous: opts.autonomous ? 1 : 0,
+      created_at: at,
+    });
+    pairing.status = "approved";
+    pairing.grantId = id;
+    this.#audit(owner.sub, "mcp.oauth.approve", `grant=${id} client=${pairing.clientId} autonomous=${opts.autonomous}`);
+    return { ok: true, grant: { id, clientId: pairing.clientId, clientName: pairing.clientName, scopes, autonomous: opts.autonomous, createdAt: at, lastUsedAt: null } };
+  }
+
+  deny(code: string, owner: AuthContext): boolean {
+    const pairing = this.#pendingByCode(code);
+    if (!pairing) return false;
+    pairing.status = "denied";
+    this.#audit(owner.sub, "mcp.oauth.deny", `client=${pairing.clientId}`);
+    return true;
+  }
+
+  /** The owner's connections. */
+  grants(owner: AuthContext): McpGrant[] {
+    return this.#store.grantsOf(owner.accountId, owner.projectId, owner.sub).map(toGrant);
+  }
+
+  /** Revoke one of the owner's connections: its tokens stop working at once. */
+  revoke(id: string, owner: AuthContext): boolean {
+    const g = this.#store.grant(id);
+    if (!g || g.revoked_at || g.account_id !== owner.accountId || g.project_id !== owner.projectId || g.owner_sub !== owner.sub) return false;
+    this.#store.revoke(id, this.#now());
+    this.#audit(owner.sub, "mcp.oauth.revoke", `grant=${id}`);
+    return true;
+  }
+
+  // ── Tokens ───────────────────────────────────────────────────────────────
+
+  async #token(req: Request): Promise<Response> {
+    const form = await this.#formBody(req);
+    if (!form) return this.#oauthError(400, "invalid_request", "a form body is required");
+    const grantType = form.get("grant_type");
+    if (grantType === "authorization_code") return this.#exchangeCode(form);
+    if (grantType === "refresh_token") return this.#refresh(form);
+    return this.#oauthError(400, "unsupported_grant_type", "authorization_code or refresh_token");
+  }
+
+  #exchangeCode(form: URLSearchParams): Response {
+    const code = form.get("code") ?? "";
+    const key = sha256(code);
+    const entry = this.#codes.get(key);
+    this.#codes.delete(key); // single use, whatever happens next
+    const verifier = form.get("code_verifier") ?? "";
+    if (!entry || entry.expiresAt < this.#now()) return this.#oauthError(400, "invalid_grant", "unknown or expired code");
+    if (form.get("client_id") !== entry.clientId || form.get("redirect_uri") !== entry.redirectUri) return this.#oauthError(400, "invalid_grant", "client or redirect mismatch");
+    if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !sameString(createHash("sha256").update(verifier).digest("base64url"), entry.challenge)) {
+      return this.#oauthError(400, "invalid_grant", "PKCE verification failed");
+    }
+    const g = this.#store.grant(entry.grantId);
+    if (!g || g.revoked_at) return this.#oauthError(400, "invalid_grant", "the connection was revoked");
+    this.#audit(g.owner_sub, "mcp.oauth.token", `grant=${g.id}`);
+    return this.#issue(g);
+  }
+
+  #refresh(form: URLSearchParams): Response {
+    const presented = form.get("refresh_token") ?? "";
+    const hash = sha256(presented);
+    const row = presented.startsWith(REFRESH_TOKEN_PREFIX) ? this.#store.token(hash) : null;
+    if (!row || row.kind !== "refresh") return this.#oauthError(400, "invalid_grant", "unknown refresh token");
+    const g = this.#store.grant(row.grant_id);
+    if (!g || g.revoked_at) return this.#oauthError(400, "invalid_grant", "the connection was revoked");
+    if (form.get("client_id") && form.get("client_id") !== g.client_id) return this.#oauthError(400, "invalid_grant", "client mismatch");
+    if (!this.#store.useRefresh(hash, this.#now())) {
+      // Used before: someone else holds a copy. End the whole connection.
+      this.#store.revoke(g.id, this.#now());
+      this.#audit(g.owner_sub, "mcp.oauth.refresh_reuse", `grant=${g.id} revoked`);
+      return this.#oauthError(400, "invalid_grant", "refresh token reused; the connection was revoked");
+    }
+    if (row.expires_at < this.#now()) return this.#oauthError(400, "invalid_grant", "refresh token expired");
+    return this.#issue(g);
+  }
+
+  #issue(g: GrantRow): Response {
+    const at = this.#now();
+    const access = token(ACCESS_TOKEN_PREFIX);
+    const refresh = token(REFRESH_TOKEN_PREFIX);
+    const accessTtl = this.#cfg.accessTokenMinutes * 60_000;
+    this.#store.addToken(sha256(access), g.id, "access", at + accessTtl, at);
+    this.#store.addToken(sha256(refresh), g.id, "refresh", at + this.#cfg.refreshTokenDays * 86_400_000, at);
+    return this.#json({ access_token: access, token_type: "Bearer", expires_in: Math.floor(accessTtl / 1000), refresh_token: refresh, scope: "codeoid offline_access" });
+  }
+
+  /** An access token as the principal it acts as: the owner, delegated, with the grant's scopes. */
+  verifyAccessToken(presented: string): AuthContext {
+    const row = presented.startsWith(ACCESS_TOKEN_PREFIX) ? this.#store.token(sha256(presented)) : null;
+    const now = this.#now();
+    if (!row || row.kind !== "access" || row.expires_at <= now) throw new Error("invalid token");
+    const g = this.#store.grant(row.grant_id);
+    if (!g || g.revoked_at) throw new Error("invalid token");
+    if (!g.last_used_at || now - g.last_used_at > 60_000) this.#store.touch(g.id, now);
+    return {
+      sub: g.owner_sub,
+      name: `mcp:${g.client_name}`,
+      scopes: JSON.parse(g.scopes) as Scope[],
+      delegationDepth: 1,
+      delegatedBy: g.owner_sub,
+      accountId: g.account_id,
+      projectId: g.project_id,
+      exp: Math.floor(row.expires_at / 1000),
+    };
+  }
+
+  // ── Helpers ──────────────────────────────────────────────────────────────
+
+  #pendingByCode(code: string): Pairing | null {
+    this.#sweep();
+    const want = code.toUpperCase().replace(/[^0-9A-Z]/g, "");
+    for (const p of this.#pairings.values()) {
+      if (p.status === "pending" && sameString(p.code.replace(/-/g, ""), want)) return p;
+    }
+    return null;
+  }
+
+  #pairingCode(): string {
+    const bytes = randomBytes(8);
+    const chars = [...bytes].map((b) => PAIRING_ALPHABET[b % PAIRING_ALPHABET.length]).join("");
+    return `${chars.slice(0, 4)}-${chars.slice(4)}`;
+  }
+
+  #cookieName(pairingId: string): string {
+    return `codeoid_pair_${pairingId.slice(0, 16)}`;
+  }
+
+  #sweep(): void {
+    const now = this.#now();
+    for (const [id, p] of this.#pairings) if (p.expiresAt < now) this.#pairings.delete(id);
+    for (const [k, c] of this.#codes) if (c.expiresAt < now) this.#codes.delete(k);
+    if (now - this.#lastSweep > 3_600_000) {
+      this.#lastSweep = now;
+      this.#store.sweep(now);
+    }
+  }
+
+  #rateOk(key: string, perMinute: number): boolean {
+    const now = this.#now();
+    const hits = (this.#hits.get(key) ?? []).filter((t) => now - t < 60_000);
+    if (hits.length >= perMinute) {
+      this.#hits.set(key, hits);
+      return false;
+    }
+    hits.push(now);
+    this.#hits.set(key, hits);
+    if (this.#hits.size > 10_000) this.#hits.clear();
+    return true;
+  }
+
+  async #jsonBody(req: Request): Promise<Record<string, unknown> | null> {
+    try {
+      const text = await req.text();
+      if (text.length > 16_384) return null;
+      const v = JSON.parse(text) as unknown;
+      return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async #formBody(req: Request): Promise<URLSearchParams | null> {
+    try {
+      const text = await req.text();
+      if (text.length > 16_384) return null;
+      if ((req.headers.get("content-type") ?? "").includes("application/json")) {
+        const v = JSON.parse(text) as Record<string, unknown>;
+        return new URLSearchParams(Object.entries(v).filter(([, x]) => typeof x === "string") as [string, string][]);
+      }
+      return new URLSearchParams(text);
+    } catch {
+      return null;
+    }
+  }
+
+  #json(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  }
+
+  #oauthError(status: number, error: string, description: string): Response {
+    return this.#json({ error, error_description: description }, status);
+  }
+
+  #method(): Response {
+    return new Response("Method Not Allowed", { status: 405 });
+  }
+
+  #redirect(uri: string, params: Record<string, string | null>): Response {
+    const u = new URL(uri);
+    for (const [k, v] of Object.entries(params)) if (v !== null) u.searchParams.set(k, v);
+    return new Response(null, { status: 302, headers: { location: u.toString(), "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+  }
+
+  #page(status: number, title: string, body: string, refreshSeconds?: number): Response {
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${refreshSeconds ? `<meta http-equiv="refresh" content="${refreshSeconds}">` : ""}<title>${escapeHtml(title)}</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:2rem auto;padding:0 1rem;color:#111}h1{font-size:1.3rem}.code{font:700 2rem/1 ui-monospace,monospace;letter-spacing:.15em;padding:.8rem;background:#f2f2f2;border-radius:8px;text-align:center}.muted{color:#666;font-size:.9rem}code{background:#f2f2f2;padding:0 .25rem;border-radius:4px}</style></head>
+<body><h1>${escapeHtml(title)}</h1>${body.startsWith("<") ? body : `<p>${escapeHtml(body)}</p>`}</body></html>`;
+    return new Response(html, {
+      status,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-frame-options": "DENY",
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+      },
+    });
+  }
+}
+
+function toGrant(g: GrantRow): McpGrant {
+  return {
+    id: g.id,
+    clientId: g.client_id,
+    clientName: g.client_name,
+    scopes: JSON.parse(g.scopes) as Scope[],
+    autonomous: g.autonomous === 1,
+    createdAt: g.created_at,
+    lastUsedAt: g.last_used_at,
+  };
+}
+
+function readCookie(req: Request, name: string): string | null {
+  for (const part of (req.headers.get("cookie") ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return null;
+}
+
+/**
+ * The verifier `/mcp/control` uses when the OAuth front door is on: a token
+ * this daemon issued (its prefix) is looked up here; anything else goes to the
+ * daemon's own verifier unchanged. Never handed to the WebSocket.
+ */
+export class ControlTokenVerifier implements TokenVerifier {
+  readonly mode: TokenVerifier["mode"];
+  constructor(
+    private readonly inner: TokenVerifier,
+    private readonly oauth: McpOAuthServer,
+  ) {
+    this.mode = inner.mode;
+  }
+  async verify(presented: string): Promise<AuthContext> {
+    if (presented.startsWith(ACCESS_TOKEN_PREFIX)) return this.oauth.verifyAccessToken(presented);
+    return this.inner.verify(presented);
+  }
+}

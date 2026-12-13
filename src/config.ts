@@ -884,6 +884,36 @@ const LoopsSchema = z
  * authorizes through the same ZeroID verifier and per-message scope checks
  * as a WebSocket client; this block only narrows what is reachable.
  */
+/** `mcpControl.oauth` (see McpControlSchema). */
+const McpControlOAuthSchema = z
+  .object({
+    /** Serve the metadata, registration, sign-in and token endpoints. */
+    enabled: z.boolean().default(false),
+    /**
+     * The daemon's public HTTPS origin as the connector reaches it (e.g.
+     * `https://codeoid.example.com`): the issuer, and where `/mcp/control`
+     * is. Required when enabled.
+     */
+    publicUrl: z
+      .string()
+      .url()
+      .refine((u) => {
+        const x = new URL(u);
+        return (x.protocol === "https:" || ["127.0.0.1", "localhost", "[::1]"].includes(x.hostname)) && x.pathname.replace(/\/+$/, "") === "" && !x.search && !x.hash && !x.username && !x.password;
+      }, "an origin: https (http only on loopback), no path, query, fragment or credentials")
+      .optional(),
+    /**
+     * More redirect URIs a client may register, beyond claude.ai's own and
+     * loopback ones. Exact strings, https only.
+     */
+    redirectUris: z.array(z.string().url().refine((u) => new URL(u).protocol === "https:", "https only")).default([]),
+    /** Access token lifetime. */
+    accessTokenMinutes: z.number().int().min(5).max(24 * 60).default(60),
+    /** Refresh token lifetime (rotated at each use). */
+    refreshTokenDays: z.number().int().min(1).max(365).default(30),
+  })
+  .default({ enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30 });
+
 const McpControlSchema = z
   .object({
     /** Mount `/mcp/control` at all. Off = the path 404s. */
@@ -908,6 +938,14 @@ const McpControlSchema = z
     allowedOrigins: z.array(z.string()).default([]),
     /** Upper bound for `wait_for_session`, in seconds. */
     maxWaitSeconds: z.number().int().min(1).max(600).default(120),
+    /**
+     * An OAuth 2.1 front door for `/mcp/control` (docs/mcp-control.md,
+     * "Connect Claude as a connector"), so a claude.ai custom connector (the
+     * Claude apps, Claude Duet) can sign in. The owner approves each
+     * connection by its pairing code; its tokens act as the owner, delegated,
+     * and are accepted at `/mcp/control` only.
+     */
+    oauth: McpControlOAuthSchema,
   })
   .default({
     enabled: false,
@@ -915,6 +953,7 @@ const McpControlSchema = z
     requireDelegated: false,
     allowedOrigins: [],
     maxWaitSeconds: 120,
+    oauth: { enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30 },
   });
 
 /**
@@ -1973,6 +2012,8 @@ const ENV_OVERRIDES: readonly EnvOverride[] = [
   { env: "CODEOID_SANDBOX_PUSH_PROTECTED", path: "sandbox.push.protectedBranches", kind: "csv" },
   { env: "CODEOID_ROUTINES_MAX_CONCURRENT", path: "routines.maxConcurrentRuns", kind: "int" },
   { env: "CODEOID_MCP_CONTROL_ACTIONS", path: "mcpControl.allowActions", kind: "boolean" },
+  { env: "CODEOID_MCP_CONTROL_OAUTH", path: "mcpControl.oauth.enabled", kind: "boolean" },
+  { env: "CODEOID_MCP_CONTROL_PUBLIC_URL", path: "mcpControl.oauth.publicUrl", kind: "string" },
   { env: "CODEOID_MAX_SESSIONS_PER_USER", path: "rateLimit.maxSessionsPerUser", kind: "int" },
   { env: "CODEOID_MAX_SESSIONS_PER_HOUR", path: "rateLimit.maxCreationsPerHour", kind: "int" },
   // Pipeline enable/kill switch — turn the SDLC pipeline on/off per-invocation

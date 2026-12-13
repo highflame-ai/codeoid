@@ -240,6 +240,7 @@ codeoid sandbox add|remove <session> <dir>   # another dir its commands write, a
 codeoid settings ls [filter] | get <key> | set <key> [value] | unset <key>  # the settings drawer from a terminal (docs/CONFIGURATION.md)
 codeoid mcp config [--scopes observe|operate|full]  # MCP client entry for /mcp/control
 codeoid mcp headers [--scopes …]                    # fresh bearer header (an MCP headersHelper)
+codeoid mcp connections ls | approve <code> [--autonomous] | deny <code> | revoke <id>  # OAuth sign-ins to /mcp/control (a Claude connector, Duet; docs/mcp-control.md)
 codeoid mcp reconnect <session> <server>            # redial a backend MCP server that's down (#389)
 codeoid mcp refresh <session>                       # apply MCP servers changed in Claude's config (#395)
 codeoid mcp approve <session> <server> [--path <f>] [--yes <fingerprint>]  # review, then approve a project's MCP server for every backend (#395)

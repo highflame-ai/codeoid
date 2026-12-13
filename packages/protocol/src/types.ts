@@ -78,6 +78,14 @@ import type {
   ApprovalSaveScope,
 } from "./approval-rules.js";
 import type {
+  McpConnectionsApproveMsg,
+  McpConnectionsApproveResultMsg,
+  McpConnectionsDenyMsg,
+  McpConnectionsListMsg,
+  McpConnectionsListResultMsg,
+  McpConnectionsRevokeMsg,
+} from "./mcp-connections.js";
+import type {
   ClaudeAccountsListMsg,
   ClaudeAccountsRemoveMsg,
   ClaudeAccountsResultMsg,
@@ -1409,6 +1417,10 @@ export type ClientMessage =
   | ApprovalRulesListMsg
   | ApprovalRulesAddMsg
   | ApprovalRulesRemoveMsg
+  | McpConnectionsListMsg
+  | McpConnectionsApproveMsg
+  | McpConnectionsDenyMsg
+  | McpConnectionsRevokeMsg
   | SecretRevealMsg
   | SecretForgetMsg
   | SessionTurnsMsg
@@ -3410,6 +3422,8 @@ export type DaemonMessage =
   | CredentialListResultMsg
   | SecretListResultMsg
   | ApprovalRulesListResultMsg
+  | McpConnectionsListResultMsg
+  | McpConnectionsApproveResultMsg
   | ApprovalRulesAddResultMsg
   | SecretRevealResultMsg
   | SessionTurnsResultMsg
