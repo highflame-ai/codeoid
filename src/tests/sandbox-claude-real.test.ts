@@ -90,7 +90,7 @@ describe.skipIf(!ready)("Claude Code's sandbox with codeoid's policy, for real",
     expect(r.toolResult).toContain("sandbox_violations");
   }, 120_000);
 
-  // Every real session has a gateway socket (git, memory), which allows every unix socket and hides the host's /tmp.
+  // A session with a gateway socket (a connected git remote) allows every unix socket and hides the host's /tmp.
   // The CLI's proxy bridge sockets in its TMPDIR were hidden with it: every connection failed "Proxy CONNECT aborted".
   const internet = process.env.CODEOID_TEST_NO_INTERNET !== "1";
   test.skipIf(!internet)("network on, in a session with a gateway: a command reaches a host through the CLI's proxy, and its temp dir stays writable", async () => {
@@ -111,6 +111,69 @@ describe.skipIf(!ready)("Claude Code's sandbox with codeoid's policy, for real",
       server.stop(true);
     }
   }, 300_000);
+
+  // A real session's CLI temp dirs are in the daemon's private temp dir, which every sandbox hides (CODEOID_PROBE_DAEMON_TMP),
+  // and most have no gateway socket. There the CLI's proxy bridge sockets were hidden: network "on" and "allowlist"
+  // failed every connection with "Proxy CONNECT aborted", as "off" does.
+  test.skipIf(!internet)("network on and allowlist, laid out as the daemon lays a session out and with no gateway: a command reaches a host through the CLI's proxy; off still reaches none", async () => {
+    const real = { CODEOID_PROBE_DAEMON_TMP: "1" };
+    const cmd = `curl -sS -m 15 -o /dev/null -w "http=%{http_code}" https://example.com/ 2>&1; echo; touch "$TMPDIR/w" && echo TMP-WRITABLE; echo done`;
+    const on = await probe("on", cmd, ["policy"], real);
+    expect(on.toolResult).toContain("http=200");
+    expect(on.toolResult).toContain("TMP-WRITABLE");
+    const listed = await probe("allowlist", cmd, ["policy", "example.com"], real);
+    expect(listed.toolResult).toContain("http=200");
+    const unlisted = await probe("allowlist", cmd.replace("https://example.com/", "https://example.org/"), ["policy", "example.com"], real);
+    expect(unlisted.toolResult).not.toContain("http=200");
+    const off = await probe("off", cmd, ["policy"], real);
+    expect(off.toolResult).not.toContain("http=200");
+    expect(off.toolResult).toContain("TMP-WRITABLE");
+  }, 400_000);
+
+  // Claude's Linux sandbox refuses socket(AF_UNIX) unless every unix socket is allowed, which only Docker access or a
+  // gateway did: in a session with neither, a dev server's socket in the workspace failed every connect with EPERM.
+  test("network on, with no gateway: a unix socket in the workspace connects; one in the host's /tmp or in the hidden home doesn't; off and allowlist connect to none", async () => {
+    if (!Bun.which("python3")) return;
+    const ws = join(root, "home", "proj");
+    const hiddenDir = join(root, "home", ".private-run");
+    for (const d of [ws, hiddenDir]) mkdirSync(d, { recursive: true });
+    const tmuxDir = realpathSync(mkdtempSync("/tmp/codeoid-test-tmux-"));
+    // And an abstract one (an X11 or D-Bus address): the CLI's sandbox has a network namespace of its own, without the host's.
+    const sockets = { ws: join(ws, "gate.sock"), hidden: join(hiddenDir, "agent.sock"), tmux: join(tmuxDir, "default"), abstract: `\0codeoid-test-abstract-${process.pid}` };
+    const servers = await Promise.all(
+      Object.entries(sockets).map(
+        ([name, at]) =>
+          new Promise<ReturnType<typeof createServer>>((r) => {
+            const s = createServer((c) => c.end(`REACHED-${name.toUpperCase()}\n`));
+            s.listen(at, () => r(s));
+          }),
+      ),
+    );
+    try {
+      const py = (at: string) =>
+        at.startsWith("\0")
+          ? `python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect("\\0"+sys.argv[1]); print(s.recv(100).decode().strip())' '${at.slice(1)}' 2>&1 | tail -1`
+          : `python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); print(s.recv(100).decode().strip())' '${at}' 2>&1 | tail -1`;
+      const cmd = Object.values(sockets).map(py).join("; ");
+      const real = { CODEOID_PROBE_DAEMON_TMP: "1", CODEOID_PROBE_WORKSPACE: ws };
+      const on = await probe("on", cmd, ["policy"], real);
+      expect(on.result).toBe("success");
+      expect(on.toolResult).toContain("REACHED-WS");
+      expect(on.toolResult).not.toContain("REACHED-HIDDEN");
+      expect(on.toolResult).not.toContain("REACHED-TMUX");
+      expect(on.toolResult).not.toContain("REACHED-ABSTRACT");
+      for (const [network, extra] of [["off", ["policy"]], ["allowlist", ["policy", "example.com"]]] as const) {
+        const r = await probe(network, cmd, [...extra], real);
+        expect(r.result).toBe("success");
+        expect(r.toolResult).not.toContain("REACHED-");
+        expect(r.toolResult).toContain("Operation not permitted");
+      }
+    } finally {
+      for (const s of servers) s.close();
+      rmSync(tmuxDir, { recursive: true, force: true });
+      rmSync(hiddenDir, { recursive: true, force: true });
+    }
+  }, 400_000);
 
   test("the CLI binds its sandbox's sockets in a temp dir right at codeoid's limit and fails just past it, so UNIX_SOCKET_PATH_MAX and CLAUDE_SOCKET_SUFFIX_MAX match the CLI", async () => {
     // At the limit the dir fits even the SOCKS socket; two bytes past, even the shorter HTTP one

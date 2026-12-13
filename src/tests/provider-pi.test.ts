@@ -214,6 +214,9 @@ describe("PiProvider", () => {
       // turn (`contextUsage.contextWindow`); it was being dropped, leaving pi
       // on a model-id guess of 200k for a 1M Gemini.
       expect(done.result.contextWindow).toBe(1_048_576);
+      // ...and what is in it (`contextUsage.tokens`): the occupancy pi measured,
+      // which the session uses when pi sends no per-call usage (#495).
+      expect(done.result.contextTokens).toBe(150);
     }
 
     // The pi session file became the persisted backing id.

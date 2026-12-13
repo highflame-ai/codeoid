@@ -103,7 +103,11 @@ const server = Bun.serve({
 const home = policy ? join(root, "home") : join(root, "home");
 const workspace = process.env.CODEOID_PROBE_WORKSPACE || (policy ? (existsSync(join(root, "wt")) ? join(root, "wt") : join(home, "proj")) : join(root, "ws"));
 const uid = typeof process.getuid === "function" ? process.getuid() : 0;
-const temp: ClaudeTempDirs = { cli: join(root, "sbx", "cli"), root: join(root, "sbx", "cmd"), commands: join(root, "sbx", "cmd", `claude-${uid}`) };
+// CODEOID_PROBE_DAEMON_TMP=1: the session's temp dirs inside the daemon's private temp dir, hidden from every sandbox,
+// as a real session's are (root.ts: `<daemon tmp>/c-<id>-…/cmd`); otherwise beside it, and the host's /tmp is that dir.
+const daemonTmp = process.env.CODEOID_PROBE_DAEMON_TMP === "1" ? join(root, "dtmp") : "/tmp";
+const sbx = process.env.CODEOID_PROBE_DAEMON_TMP === "1" ? join(daemonTmp, "c-probe") : join(root, "sbx");
+const temp: ClaudeTempDirs = { cli: join(sbx, "cli"), root: join(sbx, "cmd"), commands: join(sbx, "cmd", `claude-${uid}`) };
 if (policy) for (const d of [temp.cli, temp.commands, workspace]) mkdirSync(d, { recursive: true });
 const env: Record<string, string> = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -127,7 +131,7 @@ const spec = policy
       config: { sandbox: config } as never,
       // CODEOID_PROBE_RUNTIME_DIR: the desktop runtime dir (hidden), where a planted socket stands in for rootless
       // Docker's; CODEOID_PROBE_DOCKER_SOCKET=1: the owner let commands reach it (spec.dockerSockets).
-      hidden: { home, configDir: join(home, ".codeoid"), env: { HOME: home, ...(process.env.CODEOID_PROBE_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.CODEOID_PROBE_RUNTIME_DIR } : {}) }, daemonTmp: "/tmp" },
+      hidden: { home, configDir: join(home, ".codeoid"), env: { HOME: home, ...(process.env.CODEOID_PROBE_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.CODEOID_PROBE_RUNTIME_DIR } : {}) }, daemonTmp },
       dockerSocket: process.env.CODEOID_PROBE_DOCKER_SOCKET === "1",
       // CODEOID_PROBE_WORKTREE_FOLDER: the session's worktree folder name (sandbox/worktrees.ts).
       ...(process.env.CODEOID_PROBE_WORKTREE_FOLDER ? { worktreeFolder: process.env.CODEOID_PROBE_WORKTREE_FOLDER } : {}),
