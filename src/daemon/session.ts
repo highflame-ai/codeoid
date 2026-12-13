@@ -263,6 +263,7 @@ import {
   callContextSize,
   decideRotation,
   type LLMCallUsage,
+  turnEndContext,
 } from "./context-math.js";
 
 /**
@@ -8738,11 +8739,11 @@ export class Session {
     this.#primaryTurnCalls = [];
     this.#subagentTurnCalls = [];
     this.#turnCallIds.clear();
-    if (primaryCtx === 0 && total > 0) {
-      // Per-call usage missing — fall back to summed usage but cap at
-      // window so a multi-call sum doesn't report > 100% occupancy.
-      primaryCtx = Math.min(total, this.#contextWindow());
-      primaryCacheReadThisTurn = cacheRead; // best we can do on fallback
+    if (primaryCtx === 0) {
+      // Per-call usage missing: the backend's own measurement of its context
+      // (pi), else the summed usage capped at the window (#495).
+      primaryCtx = turnEndContext(0, result.contextTokens, total, this.#contextWindow());
+      if (primaryCtx > 0) primaryCacheReadThisTurn = cacheRead; // best we can do on fallback
     }
 
     // Turns-since-rotation is the min-turns guard's only input, and it is
