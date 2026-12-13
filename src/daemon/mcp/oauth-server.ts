@@ -69,6 +69,8 @@ const WRONG_CODE_WINDOW_MS = 10 * 60_000;
 /** A refresh token presented again this soon after its first use is a client retry, refused without ending the connection. */
 const REFRESH_RETRY_GRACE_MS = 10_000;
 const MAX_RATE_KEYS = 10_000;
+/** A client whose connection ended this recently keeps its registration. */
+const RECENT_GRANT_KEEP_MS = 30 * 86_400_000;
 const PAIRING_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 
 export interface McpOAuthConfig {
@@ -248,13 +250,22 @@ export class McpOAuthStore {
       .run(at, at - UNCLAIMED_GRANT_TTL_MS);
     this.sweepClients(at - UNUSED_CLIENT_TTL_MS);
   }
-  /** Forget clients registered before `before` that no live connection uses. */
+  /** End connections approved before `approvedBefore` (their `grantDays` are up). */
+  expireGrants(approvedBefore: number, at: number): void {
+    this.#db.query("UPDATE mcp_oauth_grants SET revoked_at = ? WHERE revoked_at IS NULL AND created_at < ?").run(at, approvedBefore);
+    this.#db.query("DELETE FROM mcp_oauth_tokens WHERE grant_id IN (SELECT id FROM mcp_oauth_grants WHERE revoked_at IS NOT NULL)").run();
+  }
+  /**
+   * Forget clients registered before `before` that no connection uses or
+   * used in the last 30 days (a connector re-adding itself after a revoke
+   * keeps its registration: claude.ai reuses its client id).
+   */
   sweepClients(before: number): void {
     this.#db
       .query(
-        "DELETE FROM mcp_oauth_clients WHERE created_at < ? AND client_id NOT IN (SELECT client_id FROM mcp_oauth_grants WHERE revoked_at IS NULL)",
+        "DELETE FROM mcp_oauth_clients WHERE created_at < ? AND client_id NOT IN (SELECT client_id FROM mcp_oauth_grants WHERE revoked_at IS NULL OR revoked_at >= ?)",
       )
-      .run(before);
+      .run(before, before - RECENT_GRANT_KEEP_MS);
   }
 }
 
@@ -496,9 +507,13 @@ export class McpOAuthServer {
     return true;
   }
 
-  /** The owner's connections. */
+  /** The owner's connections (ended ones aren't). */
   grants(owner: AuthContext): McpGrant[] {
-    return this.#store.grantsOf(owner.accountId, owner.projectId, owner.sub).map(toGrant);
+    this.#sweep();
+    return this.#store
+      .grantsOf(owner.accountId, owner.projectId, owner.sub)
+      .filter((g) => !this.#expired(g))
+      .map(toGrant);
   }
 
   /** Revoke one of the owner's connections: its tokens stop working at once. */
@@ -609,7 +624,10 @@ export class McpOAuthServer {
     if (wrong.length >= MAX_WRONG_CODES) return { error: "too many wrong codes; wait a few minutes" };
     const want = code.toUpperCase().replace(/[^0-9A-Z]/g, "");
     for (const p of this.#pairings.values()) {
-      if (p.status === "pending" && sameString(p.code.replace(/-/g, ""), want)) return p;
+      if (p.status === "pending" && sameString(p.code.replace(/-/g, ""), want)) {
+        this.#wrongCodes.delete(key);
+        return p;
+      }
     }
     wrong.push(now);
     this.#wrongCodes.set(key, wrong);
@@ -632,7 +650,9 @@ export class McpOAuthServer {
     for (const [k, c] of this.#codes) if (c.expiresAt < now) this.#codes.delete(k);
     if (now - this.#lastSweep > 3_600_000) {
       this.#lastSweep = now;
+      this.#store.expireGrants(now - this.#cfg.grantDays * 86_400_000, now);
       this.#store.sweep(now);
+      for (const [k, v] of this.#wrongCodes) if (v.every((t) => now - t >= WRONG_CODE_WINDOW_MS)) this.#wrongCodes.delete(k);
     }
   }
 
@@ -640,10 +660,13 @@ export class McpOAuthServer {
     const now = this.#now();
     const hits = (this.#hits.get(key) ?? []).filter((t) => now - t < 60_000);
     if (hits.length >= perMinute) {
+      this.#hits.delete(key);
       this.#hits.set(key, hits);
       return false;
     }
     hits.push(now);
+    // Re-inserted, so the map's order is by last use and eviction takes the idlest keys.
+    this.#hits.delete(key);
     this.#hits.set(key, hits);
     if (this.#hits.size > MAX_RATE_KEYS) {
       // Drop windows that have ended, then the oldest keys: never every counter at once.

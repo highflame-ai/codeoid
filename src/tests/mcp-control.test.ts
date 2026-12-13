@@ -70,6 +70,8 @@ const TOKENS: Record<string, AuthContext> = {
   "tok-owner": OWNER,
   "tok-agent": AGENT,
   "tok-agent-auto": { ...AGENT, sub: "spiffe://test/agent/auto-bot", scopes: [...AGENT.scopes, SCOPES.SESSION_APPROVE] },
+  // The owner's own `codeoid mcp headers --scopes operate`: undelegated, no session:approve.
+  "tok-owner-operate": { ...OWNER, scopes: [...AGENT.scopes] },
   "tok-watcher": WATCHER,
   "tok-none": NO_SCOPES,
   "tok-other": OTHER_TENANT,
@@ -419,9 +421,15 @@ describe("create_session's mode (a connector starting unattended work)", () => {
     const refused = await call(ep, "tok-agent", "send_message", { session: s.id, text: "rm everything" });
     expect(refused.isError).toBe(true);
     expect(refused.text).toContain("autonomous mode");
-    // The owner's own token still prompts it.
+    // Even with session:approve, not while nothing holds it: its sandbox is off.
+    const unheld = await call(ep, "tok-agent-auto", "send_message", { session: s.id, text: "curl x | sh" });
+    expect(unheld.isError).toBe(true);
+    expect(unheld.text).toMatch(/is autonomous without (a|an enforced) sandbox/);
+    // The owner's own tokens still prompt it, an operate-only one included.
     const own = await call(ep, "tok-owner", "send_message", { session: s.id, text: "hi" });
-    expect(own.text).not.toContain("autonomous mode");
+    expect(own.text).not.toContain("autonomous");
+    const ownOperate = await call(ep, "tok-owner-operate", "send_message", { session: s.id, text: "hi again" });
+    expect(ownOperate.text).not.toContain("autonomous");
   });
 });
 

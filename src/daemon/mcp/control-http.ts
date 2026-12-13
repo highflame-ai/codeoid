@@ -309,19 +309,39 @@ async function actionTarget(ctx: CallContext, ref: string, opts: { prompts?: boo
   }
   // An autonomous session runs what it is told without asking. Its owner chose
   // that for their own prompts; a delegated caller (an agent, a connector)
-  // prompts it only when it may itself start autonomous work (session:approve).
-  if (opts.prompts && found.mode === "autonomous" && isDelegated(ctx.auth) && !hasScope(ctx.auth.scopes as string[], SCOPES.SESSION_APPROVE)) {
-    throw new ToolError(
-      `"${found.name}" is in autonomous mode — this connection may prompt only guarded sessions (approve it with autonomy to allow that)`,
-      "forbidden",
-    );
+  // prompts it only when it may itself start autonomous work (session:approve),
+  // and only while the session is held as the daemon would hold one a
+  // delegated caller made autonomous: a sandbox enforced, no container
+  // runtime, not the home as its workspace.
+  if (opts.prompts && found.mode === "autonomous" && isDelegated(ctx.auth)) {
+    if (!hasScope(ctx.auth.scopes as string[], SCOPES.SESSION_APPROVE)) {
+      throw new ToolError(
+        `"${found.name}" is in autonomous mode — this connection may prompt only guarded sessions (approve it with autonomy to allow that)`,
+        "forbidden",
+      );
+    }
+    const unheld = unheldAutonomy(found.sandbox);
+    if (unheld) {
+      throw new ToolError(`"${found.name}" is autonomous ${unheld} — prompt it from codeoid itself, or make it guarded`, "forbidden");
+    }
   }
   ctx.sessionId = found.id;
   return found.id;
 }
 
+/** A caller acting for someone else (an agent token, a connector). Every /mcp/control caller is marked `automation`, so that isn't it: the owner's own token isn't delegated. */
 function isDelegated(auth: AuthContext): boolean {
-  return (auth.delegationDepth ?? 0) > 0 || auth.delegatedBy !== undefined || auth.automation !== undefined;
+  return (auth.delegationDepth ?? 0) > 0 || auth.delegatedBy !== undefined;
+}
+
+/** Why an autonomous session isn't held by its sandbox, or null when it is (or runs no commands). */
+function unheldAutonomy(sandbox: SessionInfo["sandbox"]): string | null {
+  if (!sandbox) return "without a sandbox";
+  if (sandbox.state === "no-shell") return null;
+  if (sandbox.state !== "on" || !sandbox.enforced) return "without an enforced sandbox";
+  if (sandbox.dockerSocket) return "with access to the container runtime";
+  if (sandbox.homeWorkspace) return "with your home directory as its workspace";
+  return null;
 }
 
 /** The newest transcript page, shaped. Requires attach/watch scope. */

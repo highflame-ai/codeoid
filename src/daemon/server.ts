@@ -787,7 +787,8 @@ export class DaemonServer {
           const peer = server.requestIP(req)?.address ?? "unknown";
           const ipHeader = self.#mcpOAuthIpHeader;
           // A proxy's header is believed only when the proxy is on this host.
-          const forwarded = ipHeader && isLoopbackAddress(peer) ? req.headers.get(ipHeader)?.split(",")[0]?.trim() : undefined;
+          // A list's LAST entry is the one the proxy wrote: anything before it came from the caller.
+          const forwarded = ipHeader && isLoopbackAddress(peer) ? req.headers.get(ipHeader)?.split(",").at(-1)?.trim() : undefined;
           const answered = await self.#mcpOAuth.handle(req, url, forwarded ? `fwd:${forwarded.slice(0, 64)}` : peer);
           if (answered) return answered;
         }

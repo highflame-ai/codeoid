@@ -647,6 +647,7 @@ TELEGRAM_ALLOWED_USER_IDS=123,456   # Required with bot token
 CODEOID_SLACK_APP_TOKEN=xapp-...             # Optional, with CODEOID_SLACK_BOT_TOKEN and CODEOID_SLACK_ALLOWED_USER_IDS: the Slack frontend (docs/slack.md)
 CODEOID_MCP_CONTROL_ENABLED=false   # mount /mcp/control (docs/mcp-control.md)
 CODEOID_MCP_CONTROL_ACTIONS=false   # also allow create / send / interrupt / destroy there
+CODEOID_MCP_CONTROL_OAUTH=false     # OAuth sign-in there for a Claude connector (Duet), with CODEOID_MCP_CONTROL_PUBLIC_URL=https://… (docs/mcp-control.md)
 CODEOID_ROUTINES_ENABLED=true       # scheduler + routine commands (docs/routines.md)
 CODEOID_DEFAULT_EFFORT=             # thinking effort for new sessions: off|minimal|low|medium|high|xhigh|max (docs/thinking-effort.md)
 CODEOID_SANDBOX=auto                # OS sandbox for agents' commands: auto|bwrap|seatbelt|docker|off (docs/sandbox.md)

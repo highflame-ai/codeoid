@@ -102,8 +102,13 @@ describe("registration", () => {
     const now = { t: 1_000 };
     const store = new McpOAuthStore(new Database(":memory:"));
     store.addClient("mcpc_old", "x", [CALLBACK], now.t);
-    store.sweepClients(now.t + 1);
-    expect(store.clientCount()).toBe(0);
+    store.addClient("mcpc_revoked", "y", [CALLBACK], now.t);
+    store.addGrant({ id: "g", account_id: "a", project_id: "p", owner_sub: "o", client_id: "mcpc_revoked", client_name: "y", scopes: "[]", autonomous: 0, created_at: now.t });
+    store.revoke("g", now.t + 5);
+    store.sweepClients(now.t + 10);
+    // One whose connection just ended keeps its registration (claude.ai reconnects with the same client id).
+    expect(store.client("mcpc_old")).toBeNull();
+    expect(store.client("mcpc_revoked")).not.toBeNull();
   });
 
   it("a public URL is one spelling: case and the default port don't break the resource check", async () => {
@@ -297,9 +302,12 @@ describe("tokens", () => {
       const r = (await (await env.tokenCall({ grant_type: "refresh_token", refresh_token: refresh, client_id: clientId })).json()) as { refresh_token: string };
       refresh = r.refresh_token;
     }
+    expect(env.server.grants(OWNER)).toHaveLength(1);
     now.t += 4 * 86_400_000; // 91 days
     const late = await env.tokenCall({ grant_type: "refresh_token", refresh_token: refresh, client_id: clientId });
     expect(late.status).toBe(400);
+    // An ended connection isn't listed as one.
+    expect(env.server.grants(OWNER)).toEqual([]);
   });
 
   it("revoked by its owner: its tokens stop at once; another owner can't revoke it", async () => {
