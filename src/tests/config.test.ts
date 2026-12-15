@@ -14,6 +14,7 @@ import {
   loadConfig,
   resolveLocalToken,
   resolveZeroidUrl,
+  validateConfigObject,
 } from "../config.js";
 import {
   mintLocalToken,
@@ -391,6 +392,16 @@ describe("loadConfig — collaboration.maxLiveChildren", () => {
 });
 
 describe("loadConfig — mcpControl", () => {
+  it("the OAuth settings refuse a bad URL by name, never throwing; redirects carry no credentials or fragment", () => {
+    const v = (oauth: Record<string, unknown>) => validateConfigObject({ mcpControl: { oauth } });
+    expect(v({ publicUrl: "codeoid.example.com" }).ok).toBe(false);
+    expect(v({ publicUrl: "https://codeoid.example.com" }).ok).toBe(true);
+    expect(v({ redirectUris: ["nope"] }).ok).toBe(false);
+    expect(v({ redirectUris: ["https://user:pw@mine.example/cb"] }).ok).toBe(false);
+    expect(v({ redirectUris: ["https://mine.example/cb#x"] }).ok).toBe(false);
+    expect(v({ redirectUris: ["https://mine.example/cb"] }).ok).toBe(true);
+  });
+
   it("is off and observe-only by default", () => {
     const c = loadConfig({ configPath, env: {} });
     expect(c.mcpControl).toEqual({
@@ -399,6 +410,7 @@ describe("loadConfig — mcpControl", () => {
       requireDelegated: false,
       allowedOrigins: [],
       maxWaitSeconds: 120,
+      oauth: { enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30, grantDays: 90 },
     });
   });
 

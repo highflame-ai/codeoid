@@ -2270,6 +2270,80 @@ const mcp = program
   .command("mcp")
   .description("Let external agents drive codeoid over MCP (docs/mcp-control.md), and manage a session's MCP servers");
 
+// ── Connections through /mcp/control's OAuth sign-in (a claude.ai connector, Claude Duet) ──
+
+const connections = mcp.command("connections").description("Connections that signed in to /mcp/control with OAuth (a claude.ai connector, Claude Duet): approve, list, revoke");
+
+/** "2026-12-13 10:42" from epoch ms. */
+const whenMs = (ms: number | null): string => (ms ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") : "never");
+
+connections
+  .command("ls")
+  .description("Sign-ins waiting for approval, and your connections")
+  .action(() =>
+    withClient(async (c) => {
+      const resp = await c.request({ type: "mcp.connections.list", id: randomUUID() });
+      if (resp.type !== "mcp.connections.list.result") {
+        process.exitCode = 1;
+        return c.printError(resp);
+      }
+      if (!resp.enabled) console.log("OAuth sign-in for /mcp/control is off here (mcpControl.oauth.enabled, mcpControl.oauth.publicUrl).");
+      if (resp.pending.length > 0) {
+        console.log("Waiting for approval:");
+        for (const p of resp.pending) console.log(`  ${sanitizeTerminalOutput(p.clientName)} (returns to ${sanitizeTerminalOutput(p.redirectHost)})  expires ${whenMs(p.expiresAt)}`);
+        console.log("  approve: codeoid mcp connections approve <code shown on the sign-in page> [--autonomous]");
+      }
+      if (resp.connections.length === 0 && resp.enabled) console.log("No connections.");
+      for (const g of resp.connections) {
+        console.log(`  ${g.id}  ${sanitizeTerminalOutput(g.clientName)}  ${g.autonomous ? "operate + autonomous" : "operate"}  since ${whenMs(g.createdAt)}  last used ${whenMs(g.lastUsedAt)}`);
+      }
+    }),
+  );
+
+connections
+  .command("approve <code>")
+  .description("Approve the sign-in whose page shows <code> (only one you opened yourself): it acts as you (delegated) and can create, prompt and stop sessions")
+  .option("--autonomous", "also let it start autonomous sessions, and prompt yours, only where the OS sandbox is on and enforced, without Docker access, and not in your home directory")
+  .action((code: string, opts: { autonomous?: boolean }) =>
+    withClient(async (c) => {
+      const resp = await c.request({ type: "mcp.connections.approve", id: randomUUID(), code: code.trim(), ...(opts.autonomous ? { autonomous: true } : {}) });
+      if (resp.type !== "mcp.connections.approve.result") {
+        process.exitCode = 1;
+        return c.printError(resp);
+      }
+      console.log(`Approved ${sanitizeTerminalOutput(resp.connection.clientName)} (${resp.connection.id})${resp.connection.autonomous ? ", with autonomous sessions" : ""}. The sign-in page finishes on its own.`);
+      console.log(`Revoke with: codeoid mcp connections revoke ${resp.connection.id}`);
+    }),
+  );
+
+connections
+  .command("deny <code>")
+  .description("Decline the sign-in showing <code>")
+  .action((code: string) =>
+    withClient(async (c) => {
+      const resp = await c.request({ type: "mcp.connections.deny", id: randomUUID(), code: code.trim() });
+      if (resp.type !== "response.ok") {
+        process.exitCode = 1;
+        return c.printError(resp);
+      }
+      console.log("Declined.");
+    }),
+  );
+
+connections
+  .command("revoke <id>")
+  .description("Revoke a connection: its tokens stop working at once")
+  .action((id: string) =>
+    withClient(async (c) => {
+      const resp = await c.request({ type: "mcp.connections.revoke", id: randomUUID(), connectionId: id });
+      if (resp.type !== "response.ok") {
+        process.exitCode = 1;
+        return c.printError(resp);
+      }
+      console.log("Revoked.");
+    }),
+  );
+
 mcp
   .command("headers")
   .description("Print a fresh Authorization header as JSON — an MCP client's headersHelper")

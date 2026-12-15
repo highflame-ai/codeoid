@@ -160,6 +160,7 @@ import { checkPinned, type PinnedDir, PinnedPathError } from "./sandbox/pinned.j
 import { sandboxRootIfMade } from "./sandbox/root.js";
 import { hiddenPathsFor, sandboxConfigOf, sandboxWorkspaceOf } from "./sandbox/policy.js";
 import { ApprovalRuleService } from "./approval-rules/service.js";
+import type { McpOAuthServer } from "./mcp/oauth-server.js";
 import { turnOrigin } from "./turn-origin.js";
 import { parseRule } from "./approval-rules/rules.js";
 import { redactCommand } from "./skill-command.js";
@@ -604,6 +605,13 @@ export class SessionManager {
   #config?: CodeoidConfig;
   /** Saved approval rules (docs/secrets-and-memory-design.md §4.1). */
   #approvalRules: ApprovalRuleService;
+  /** `/mcp/control`'s OAuth front door, when the daemon serves one (`mcpControl.oauth`). */
+  #connectorAuth: McpOAuthServer | null = null;
+
+  /** Set by the daemon when it serves the OAuth front door. */
+  setMcpOAuth(server: McpOAuthServer): void {
+    this.#connectorAuth = server;
+  }
   /** Workstreams (docs/workstreams-design.md): decides a session's home; the session keeps it. */
   #workstreams: WorkstreamService;
   /** Where credential values live (workstreams G2): read when used, never cached. */
@@ -1759,6 +1767,11 @@ mcpHub: this.#mcpHub,
       case "approval_rules.add":
       case "approval_rules.remove":
         return this.#approvalRulesHandle(msg, auth);
+      case "mcp.connections.list":
+      case "mcp.connections.approve":
+      case "mcp.connections.deny":
+      case "mcp.connections.revoke":
+        return this.#mcpConnectionsHandle(msg, auth);
       case "mcp.oauth.begin":
         return this.#mcpOAuthBegin(msg, auth);
       case "mcp.oauth.complete":
@@ -2713,16 +2726,19 @@ mcpHub: this.#mcpHub,
     }
     // Worktree setup decides whether a repository's command runs unasked,
     // the OS sandbox (#448) what every session's commands can reach, and a
-    // backend's command which program runs as the daemon's user: an
-    // undelegated owner only, and every change audited old → new.
-    const setupPatches = msg.patches.filter((p) => p.key.startsWith("worktree.setup.") || p.key.startsWith("sandbox.") || isBackendCommandKey(p.key));
+    // backend's command which program runs as the daemon's user, and the
+    // remote-control endpoint (with its OAuth sign-in) who can drive sessions
+    // from outside: an undelegated owner only, every change audited old → new.
+    const setupPatches = msg.patches.filter((p) => p.key.startsWith("worktree.setup.") || p.key.startsWith("sandbox.") || isBackendCommandKey(p.key) || p.key.startsWith("mcpControl."));
     if (setupPatches.length > 0 && auth.delegationDepth > 0) {
       this.#store.audit(auth.sub, "settings.set.denied", "", `keys=${setupPatches.map((p) => p.key).join(",")} reason=delegated`);
       const what = setupPatches.some((p) => p.key.startsWith("sandbox."))
         ? "sandbox settings"
         : setupPatches.some((p) => isBackendCommandKey(p.key))
           ? "which program a backend runs"
-          : "worktree setup settings";
+          : setupPatches.some((p) => p.key.startsWith("mcpControl."))
+            ? "remote control (/mcp/control) settings"
+            : "worktree setup settings";
       return { type: "response.error", requestId: msg.id, error: `A delegated token can't change ${what}.`, code: "forbidden" };
     }
     const setupBefore = setupPatches.length > 0 ? getSnapshot().values : undefined;
@@ -2763,7 +2779,9 @@ mcpHub: this.#mcpHub,
             ? "settings.set.sandbox"
             : isBackendCommandKey(p.key)
               ? "settings.set.backend_command"
-              : "settings.set.worktree_setup";
+              : p.key.startsWith("mcpControl.")
+                ? "settings.set.mcp_control"
+                : "settings.set.worktree_setup";
           this.#store.audit(auth.sub, event, "", `key=${p.key} old=${JSON.stringify(setupBefore[p.key]?.value ?? null)} new=${JSON.stringify(p.value)}`);
           if (p.key === "worktree.setup.runCommands") {
             this.#worktreeSetupPolicy = { ...this.#worktreeSetupPolicy, runCommands: p.value === "trusted-repos" ? "trusted-repos" : "never" };
@@ -3791,6 +3809,43 @@ mcpHub: this.#mcpHub,
     const { created, ...info } = this.#approvalRules.add(owner, { pattern: parsed.pattern, effect: msg.effect, scope: msg.scope, ...where });
     if (created) this.#store.audit(auth.sub, "approval_rule.add", msg.sessionId ?? "", `rule=${info.id} scope=${msg.scope} effect=${msg.effect} pattern=${info.rule}`);
     return { type: "approval_rules.add.result", requestId: msg.id, rule: info };
+  }
+
+  /**
+   * Connections through `/mcp/control`'s OAuth front door. Every one acts as
+   * whoever approves it, so only an owner's own token (settings:write,
+   * undelegated) lists, approves, declines or revokes them.
+   */
+  #mcpConnectionsHandle(
+    msg: Extract<ClientMessage, { type: "mcp.connections.list" | "mcp.connections.approve" | "mcp.connections.deny" | "mcp.connections.revoke" }>,
+    auth: AuthContext,
+  ): DaemonMessage {
+    if (!hasScope(auth.scopes as string[], SCOPES.SETTINGS_WRITE)) {
+      return { type: "response.error", requestId: msg.id, error: "Missing scope: settings:write", code: "forbidden" };
+    }
+    if (turnOrigin(auth) !== "user") {
+      return { type: "response.error", requestId: msg.id, error: "Only your own token can manage MCP connections, not a delegated one", code: "forbidden" };
+    }
+    const oauth = this.#connectorAuth;
+    if (msg.type === "mcp.connections.list") {
+      return { type: "mcp.connections.list.result", requestId: msg.id, enabled: oauth !== null, pending: oauth?.pending() ?? [], connections: oauth?.grants(auth) ?? [] };
+    }
+    if (!oauth) {
+      return { type: "response.error", requestId: msg.id, error: "This daemon doesn't serve OAuth sign-in for /mcp/control (mcpControl.oauth)", code: "invalid_request" };
+    }
+    if (msg.type === "mcp.connections.approve") {
+      const r = oauth.approve(msg.code, auth, { autonomous: msg.autonomous === true });
+      if (!r.ok) return { type: "response.error", requestId: msg.id, error: r.error, code: "not_found" };
+      return { type: "mcp.connections.approve.result", requestId: msg.id, connection: r.grant };
+    }
+    if (msg.type === "mcp.connections.deny") {
+      return oauth.deny(msg.code, auth)
+        ? { type: "response.ok", requestId: msg.id }
+        : { type: "response.error", requestId: msg.id, error: "No sign-in is waiting with that code", code: "not_found" };
+    }
+    return oauth.revoke(msg.connectionId, auth)
+      ? { type: "response.ok", requestId: msg.id }
+      : { type: "response.error", requestId: msg.id, error: "No such connection of yours", code: "not_found" };
   }
 
   /** The key and label of a rule's scope, from what the caller names; an error when it names nothing of theirs. */

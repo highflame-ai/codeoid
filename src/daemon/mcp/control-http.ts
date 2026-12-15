@@ -82,6 +82,8 @@ const MESSAGE_CONTENT_MAX = 8_000;
 const TRANSCRIPT_DEFAULT_BYTES = 64 * 1024;
 const TRANSCRIPT_MAX_BYTES = 256 * 1024;
 const WAIT_POLL_MS = 500;
+/** A wait's default: under what a phone client (the Claude apps, Duet) allows a tool call; longer work is followed with wait_for_session. */
+const DEFAULT_WAIT_SECONDS = 40;
 /**
  * Concurrent waits one subject may hold. Each wait polls the session list
  * twice a second, so without a bound one token could pin the event loop with
@@ -104,6 +106,8 @@ export interface ControlMcpOptions {
   verifier: TokenVerifier;
   host: ControlHost;
   config: McpControlConfig;
+  /** The OAuth front door's protected-resource metadata URL, named in a 401's `WWW-Authenticate` (RFC 9728 §5.1) so a connector can find where to sign in. */
+  resourceMetadataUrl?: string;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
   /** Bound on a single daemon call (default maxWaitSeconds + 30 s). Tests only. */
@@ -111,6 +115,9 @@ export interface ControlMcpOptions {
   /** Bound on a whole tool call (default maxWaitSeconds + 60 s). Tests only. */
   toolDeadlineMs?: number;
 }
+
+/** How many tool calls an autonomous session started here may make before it falls back to guarded, unless the caller says. */
+const AUTONOMOUS_DEFAULT_TOOL_CALLS = 200;
 
 /** A tool failure the caller should see as `isError: true` text, not a crash. */
 class ToolError extends Error {
@@ -271,7 +278,7 @@ async function sessionInfo(ctx: CallContext, ref: string): Promise<SessionInfo> 
  * an outside caller prompting or destroying one would fight that owner, and
  * prompting the conductor would be dispatch-by-proxy, which v1 leaves out.
  */
-async function actionTarget(ctx: CallContext, ref: string): Promise<string> {
+async function actionTarget(ctx: CallContext, ref: string, opts: { prompts?: boolean } = {}): Promise<string> {
   const found = await resolveSession(ctx, ref);
   // Fail closed: without session:list the target's role is unknowable, and
   // acting blind would let a send-only token prompt the conductor or destroy
@@ -300,8 +307,41 @@ async function actionTarget(ctx: CallContext, ref: string): Promise<string> {
       "forbidden",
     );
   }
+  // An autonomous session runs what it is told without asking. Its owner chose
+  // that for their own prompts; a delegated caller (an agent, a connector)
+  // prompts it only when it may itself start autonomous work (session:approve),
+  // and only while the session is held as the daemon would hold one a
+  // delegated caller made autonomous: a sandbox enforced, no container
+  // runtime, not the home as its workspace.
+  if (opts.prompts && found.mode === "autonomous" && isDelegated(ctx.auth)) {
+    if (!hasScope(ctx.auth.scopes as string[], SCOPES.SESSION_APPROVE)) {
+      throw new ToolError(
+        `"${found.name}" is in autonomous mode — this connection may prompt only guarded sessions (approve it with autonomy to allow that)`,
+        "forbidden",
+      );
+    }
+    const unheld = unheldAutonomy(found.sandbox);
+    if (unheld) {
+      throw new ToolError(`"${found.name}" is autonomous ${unheld} — prompt it from codeoid itself, or make it guarded`, "forbidden");
+    }
+  }
   ctx.sessionId = found.id;
   return found.id;
+}
+
+/** A caller acting for someone else (an agent token, a connector). Every /mcp/control caller is marked `automation`, so that isn't it: the owner's own token isn't delegated. */
+function isDelegated(auth: AuthContext): boolean {
+  return (auth.delegationDepth ?? 0) > 0 || auth.delegatedBy !== undefined;
+}
+
+/** Why an autonomous session isn't held by its sandbox, or null when it is (or runs no commands). */
+function unheldAutonomy(sandbox: SessionInfo["sandbox"]): string | null {
+  if (!sandbox) return "without a sandbox";
+  if (sandbox.state === "no-shell") return null;
+  if (sandbox.state !== "on" || !sandbox.enforced) return "without an enforced sandbox";
+  if (sandbox.dockerSocket) return "with access to the container runtime";
+  if (sandbox.homeWorkspace) return "with your home directory as its workspace";
+  return null;
 }
 
 /** The newest transcript page, shaped. Requires attach/watch scope. */
@@ -415,9 +455,9 @@ function buildTools(config: McpControlConfig, sleep: (ms: number) => Promise<voi
     type: "integer",
     minimum: 1,
     maximum: maxWait,
-    description: `How long to wait, in seconds (default ${Math.min(60, maxWait)}, max ${maxWait}).`,
+    description: `How long to wait, in seconds (default ${Math.min(DEFAULT_WAIT_SECONDS, maxWait)}, max ${maxWait}).`,
   };
-  const defaultWaitMs = Math.min(60, maxWait) * 1000;
+  const defaultWaitMs = Math.min(DEFAULT_WAIT_SECONDS, maxWait) * 1000;
 
   return [
     {
@@ -567,10 +607,34 @@ function buildTools(config: McpControlConfig, sleep: (ms: number) => Promise<voi
       },
     },
     {
+      name: "list_workdirs",
+      kind: "read",
+      anyScope: [SCOPES.SESSION_LIST],
+      description: "Directories the sessions you can see work in (yours and your project's), most recently active first: where create_session can start a new one. A folder may since have been removed.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      args: z.object({}).strict(),
+      async run(_args, ctx) {
+        const res = await ctx.call({ type: "session.list" });
+        if (res.type !== "session.list.result") return expectOk(res);
+        const last = new Map<string, { workdir: string; lastActivityAt: string; sessions: number }>();
+        for (const s of res.sessions) {
+          const at = s.lastActivityAt ?? s.createdAt;
+          const seen = last.get(s.workdir);
+          if (!seen) last.set(s.workdir, { workdir: s.workdir, lastActivityAt: at, sessions: 1 });
+          else {
+            seen.sessions += 1;
+            if (at > seen.lastActivityAt) seen.lastActivityAt = at;
+          }
+        }
+        return { workdirs: [...last.values()].sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt)).slice(0, 30) };
+      },
+    },
+    {
       name: "create_session",
       kind: "act",
       anyScope: [SCOPES.SESSION_CREATE],
-      description: "Start a new coding-agent session in a directory on the daemon's host.",
+      description:
+        "Start a new coding-agent session in a directory on the daemon's host (list_workdirs names the ones in use). mode=autonomous runs it without asking its owner, inside its OS sandbox; only a connection allowed to, and only where the sandbox runs.",
       inputSchema: {
         type: "object",
         properties: {
@@ -578,6 +642,17 @@ function buildTools(config: McpControlConfig, sleep: (ms: number) => Promise<voi
           workdir: { type: "string", description: "Absolute directory (or ~/…) the agent works in." },
           provider: { type: "string", description: "Backend id (claude, codex, gemini, …). Omit for the daemon default." },
           model: { type: "string", description: "Model for the backend. Omit for its default." },
+          mode: {
+            type: "string",
+            enum: ["guarded", "autonomous"],
+            description: "guarded (default): risky tool calls wait for the owner's approval. autonomous: they run, inside the session's OS sandbox.",
+          },
+          maxToolCalls: {
+            type: "integer",
+            minimum: 1,
+            maximum: 10_000,
+            description: `With mode=autonomous: how many tool calls it may make before it falls back to guarded (default ${AUTONOMOUS_DEFAULT_TOOL_CALLS}).`,
+          },
         },
         required: ["name", "workdir"],
         additionalProperties: false,
@@ -588,9 +663,15 @@ function buildTools(config: McpControlConfig, sleep: (ms: number) => Promise<voi
           workdir: z.string().min(1).max(4096),
           provider: z.string().min(1).max(64).optional(),
           model: z.string().min(1).max(256).optional(),
+          mode: z.enum(["guarded", "autonomous"]).optional(),
+          maxToolCalls: z.number().int().min(1).max(10_000).optional(),
         })
         .strict(),
       async run(args, ctx) {
+        // Asked before anything is made: autonomy is session:approve's (a connection approved with it).
+        if (args.mode === "autonomous" && !hasScope(ctx.auth.scopes as string[], SCOPES.SESSION_APPROVE)) {
+          throw new ToolError("This connection may not start autonomous sessions (approve it with autonomy to allow that)", "forbidden");
+        }
         // Only the fields listed above reach the daemon: no role, no
         // collaboration, no pack — an outside caller gets a plain session.
         const res = expectOk(
@@ -604,7 +685,24 @@ function buildTools(config: McpControlConfig, sleep: (ms: number) => Promise<voi
         );
         const info = res.type === "response.ok" ? (res.data as SessionInfo | undefined) : undefined;
         if (info?.id) ctx.sessionId = info.id;
-        return { session: info ? summarize(info) : null };
+        if (args.mode !== "autonomous" || !info?.id) return { session: info ? summarize(info) : null };
+        // A workspace that is the home leaves everything but credentials writable
+        // (shell startup files included): never made autonomous from here.
+        if (info.sandbox?.homeWorkspace) {
+          return { session: summarize(info), mode: "guarded", autonomousRefused: "its workspace is your home directory; pick a project folder" };
+        }
+        // The daemon's own set_mode decides: it refuses where the session's OS sandbox doesn't run.
+        // The session exists now: whatever happens to the switch, report it with the session, never as an error a caller would retry.
+        let set: DaemonMessage;
+        try {
+          set = await ctx.call({ type: "session.set_mode", sessionId: info.id, mode: "autonomous", maxTurns: args.maxToolCalls ?? AUTONOMOUS_DEFAULT_TOOL_CALLS });
+        } catch (err) {
+          return { session: summarize(info), mode: "guarded", autonomousRefused: err instanceof Error ? err.message : String(err) };
+        }
+        if (set.type === "response.error") {
+          return { session: summarize(info), mode: "guarded", autonomousRefused: set.error };
+        }
+        return { session: summarize(info), mode: "autonomous", maxToolCalls: args.maxToolCalls ?? AUTONOMOUS_DEFAULT_TOOL_CALLS };
       },
     },
     {
@@ -638,7 +736,7 @@ function buildTools(config: McpControlConfig, sleep: (ms: number) => Promise<voi
         })
         .strict(),
       async run(args, ctx) {
-        const id = await actionTarget(ctx, args.session as string);
+        const id = await actionTarget(ctx, args.session as string, { prompts: true });
         // Claim the wait slot BEFORE sending: refusing the wait after the
         // prompt went out would report an error for a send that happened, and
         // a retry would deliver the prompt twice.
@@ -773,6 +871,7 @@ export class ControlMcpHttp {
     this.#verifier = opts.verifier;
     this.#host = opts.host;
     this.#config = opts.config;
+    this.#resourceMetadataUrl = opts.resourceMetadataUrl ?? null;
     const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     this.#tools = buildTools(opts.config, sleep);
   }
@@ -780,6 +879,14 @@ export class ControlMcpHttp {
   /** Tools reachable at all under this config (before scope filtering). */
   get toolNames(): string[] {
     return this.#tools.filter((t) => this.#reachable(t)).map((t) => t.name);
+  }
+
+  readonly #resourceMetadataUrl: string | null;
+
+  /** A 401's `WWW-Authenticate`, naming the protected-resource metadata when the OAuth front door is on. */
+  #challenge(error?: string): string {
+    const parts = [error, this.#resourceMetadataUrl ? `resource_metadata="${this.#resourceMetadataUrl}"` : undefined].filter(Boolean);
+    return parts.length ? `Bearer ${parts.join(", ")}` : "Bearer";
   }
 
   #reachable(t: ToolDef): boolean {
@@ -833,7 +940,7 @@ export class ControlMcpHttp {
     // sessions; a query string ends up in proxy and shell history.
     const authz = req.headers.get("authorization");
     const token = authz && /^bearer\s+/i.test(authz) ? authz.replace(/^bearer\s+/i, "").trim() : "";
-    if (!token) return jsonError(401, "unauthorized", { "WWW-Authenticate": "Bearer" });
+    if (!token) return jsonError(401, "unauthorized", { "WWW-Authenticate": this.#challenge() });
 
     let auth: AuthContext;
     try {
@@ -841,10 +948,10 @@ export class ControlMcpHttp {
     } catch {
       // Fail closed, and don't echo why — the reason helps an attacker more
       // than a legitimate caller, who can check the token with `codeoid login`.
-      return jsonError(401, "unauthorized", { "WWW-Authenticate": 'Bearer error="invalid_token"' });
+      return jsonError(401, "unauthorized", { "WWW-Authenticate": this.#challenge('error="invalid_token"') });
     }
     if (typeof auth.exp === "number" && auth.exp > 0 && auth.exp <= Math.floor(Date.now() / 1000)) {
-      return jsonError(401, "unauthorized", { "WWW-Authenticate": 'Bearer error="invalid_token"' });
+      return jsonError(401, "unauthorized", { "WWW-Authenticate": this.#challenge('error="invalid_token"') });
     }
     // What MCP control sends is automation acting for the token's holder, never
     // the person themselves (#430) — on its own copy, never one a client shares.

@@ -66,8 +66,60 @@ Any MCP client that accepts a static header works too: run `codeoid mcp headers`
 
 An explicit comma-separated list works too.
 No preset includes `session:approve`, and the endpoint has no approve tool at all.
+A connector you approve with autonomy (below) carries `session:approve` for one purpose: starting a session in autonomous mode.
 
 A local-mode daemon (`codeoid start --local`) has one token that carries every scope, so `--scopes` cannot narrow it; the helper says so on stderr.
+
+## Connect Claude as a connector (Claude Duet, the Claude apps)
+
+The Claude apps, Claude Duet included, reach MCP servers through custom connectors.
+A connector is called by Anthropic's cloud, not your phone, so the daemon must be reachable at a public HTTPS address, and it signs in with OAuth.
+codeoid serves that sign-in itself; nothing is stored at Anthropic but the tokens codeoid issues.
+
+1. **Publish the daemon.** Put it behind an HTTPS tunnel or reverse proxy (cloudflared, Tailscale Funnel, Caddy), for example at `https://codeoid.example.com`.
+2. **Turn it on** (owner token; settings drawer → Fleet & Dispatch → External control (MCP), or the terminal), then restart the daemon:
+
+   ```bash
+   codeoid settings set mcpControl.enabled true
+   codeoid settings set mcpControl.allowActions true
+   codeoid settings set mcpControl.oauth.enabled true
+   codeoid settings set mcpControl.oauth.publicUrl https://codeoid.example.com
+   ```
+
+   Env: `CODEOID_MCP_CONTROL_OAUTH=true`, `CODEOID_MCP_CONTROL_PUBLIC_URL=…`.
+   Behind a tunnel or reverse proxy on the same host, also set `mcpControl.oauth.clientIpHeader` (in `~/.codeoid/config.json`) to the header it puts the caller's address in (`cf-connecting-ip` for cloudflared; `x-forwarded-for` for a proxy that appends to it, whose last entry is used), so the sign-in endpoints' rate limits are per caller rather than one bucket shared by everyone. It is read only from a loopback peer, and only set it when your proxy always writes that header: otherwise a caller can send their own.
+3. **Add the connector** at claude.ai → Settings → Connectors → Add custom connector, URL `https://codeoid.example.com/mcp/control`. Leave the OAuth client fields empty: Claude registers itself.
+4. **Approve the sign-in.** Claude opens codeoid's sign-in page, which shows a code such as `K7QM-3XPD`. Type that code into the web UI (Settings → Connections) or a terminal:
+
+   ```bash
+   codeoid mcp connections ls
+   codeoid mcp connections approve K7QM-3XPD               # list, read, create, prompt, stop
+   codeoid mcp connections approve K7QM-3XPD --autonomous  # also start autonomous (sandboxed) sessions
+   ```
+
+   The code appears only on that page, never in codeoid's list of waiting sign-ins, so typing it proves you are looking at the sign-in you opened. Never type a code someone sent you: that would connect their Claude to your sessions. The page returns to Claude by itself.
+
+Then ask Claude, on any device, to "start a codeoid session in ~/project and fix the failing test".
+A tool call the session's mode doesn't run unasked still waits for you in codeoid (web UI, Telegram, `codeoid approve`); Claude sees `waiting_approval`.
+
+**What a connection is.** It acts as you, delegated (`delegatedBy` is you): operate scopes, plus `session:approve` only when approved with autonomy, and never a scope the approving token lacks.
+Delegated means everything owner-only stays refused to it: settings, sandbox changes, approving a tool call, accounts.
+Without autonomy it can't prompt a session you made autonomous either. With autonomy it can, but only while that session's sandbox is on and enforced, without container-runtime access, and not working in your home directory; and it never makes such a session autonomous itself. The same holds for every delegated caller of `/mcp/control` (an agent's token); your own token, however narrow, isn't delegated and prompts your sessions as before.
+Its access token lasts `mcpControl.oauth.accessTokenMinutes` (60) and is accepted at `/mcp/control` only, never at the WebSocket or anywhere else. Its refresh token lasts `refreshTokenDays` (30) and rotates on each use. A refresh token used again more than 10 seconds after its first use revokes the connection; sooner, it is taken for the client retrying and only refused. The connection itself ends `grantDays` (90) after its approval, however often it refreshed: add the connector again then.
+`codeoid mcp connections revoke <id>` (or Revoke in the panel) stops it at once.
+Tokens are stored as hashes. Registrations, sign-ins, approvals, declines, token issues from a code, revocations and refresh-token reuse are audited (`mcp.oauth.*`); routine refreshes aren't.
+
+**Redirects.** Sign-in returns only to `https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`, a loopback address (a local MCP client), or what you list in `mcpControl.oauth.redirectUris`. Any other client is shown an error, never redirected.
+
+**Behind an access proxy (Cloudflare Access and similar).** Anthropic's cloud can't sign in to your proxy, so the machine endpoints must bypass it; codeoid's own OAuth guards them. Bypass:
+
+- `/mcp/control`
+- `/.well-known/oauth-protected-resource` (and below it)
+- `/.well-known/oauth-authorization-server` (and below it)
+- `/mcp/oauth/register`
+- `/mcp/oauth/token`
+
+Keep `/mcp/oauth/authorize` behind the proxy if you like: it opens in your own browser, so the proxy's sign-in is one more check that it is you.
 
 ## Tools
 
@@ -78,7 +130,8 @@ A local-mode daemon (`codeoid start --local`) has one token that carries every s
 | `read_transcript` | observe | `session:watch` | Messages, newest page first; pass the returned `before` cursor to page back. |
 | `get_usage` | observe | `session:list` | Usage for one session, or daily totals across yours (daily totals come from the memory store; with memory off they read zero). |
 | `wait_for_session` | observe | `session:list` | Block until the session stops working: its turn ended, or it is waiting on its owner. |
-| `create_session` | act | `session:create` | A plain session: name, workdir, and optionally backend and model. |
+| `list_workdirs` | observe | `session:list` | The folders your sessions work in, most recently used first (at most 30): where a new session can go. |
+| `create_session` | act | `session:create` | A plain session: name, workdir, and optionally backend, model and `mode`. `mode: "autonomous"` (needs `session:approve`) runs its tool calls without asking, inside its OS sandbox, up to `maxToolCalls` (default 200); where autonomy is refused the session stays guarded and the reply says why (`autonomousRefused`). |
 | `send_message` | act | `session:send` | Prompt a session. With `wait: true`, returns the reply. `idempotencyKey` makes a retried send deliver once. |
 | `interrupt_session` | act | `session:interrupt` | Stop the current turn. |
 | `destroy_session` | act | `session:destroy` | Destroy the session and its transcript. |
@@ -99,6 +152,7 @@ Once the prompt has been delivered, `send_message` always reports `sent: true`, 
 If the daemon does not confirm the send in time, the tool fails with `send_unconfirmed`: the prompt may still be delivered, so retry only with the same `idempotencyKey`.
 
 Each caller may hold 16 waits at once; past that, poll `get_session` instead.
+A wait with no `timeoutSeconds` lasts 40 seconds (at most `maxWaitSeconds`), short enough for a connector's tool-call deadline.
 
 ## Security model
 
@@ -108,12 +162,16 @@ This endpoint can start agents and prompt them, so it gets no shortcuts.
 - **Same authorization.** Each tool becomes an ordinary protocol message, checked by the protocol schema and handled by the same function that enforces scopes and tenancy for every WebSocket client. A token that cannot create a session over WebSocket cannot create one here.
 - **Driving is not authorizing.** There is no approve tool. A session prompted through this endpoint still parks every guarded tool call (a shell command, a file write) on its owner's approval, exactly as if the prompt had been typed.
 - **Sessions something else is steering are off limits for actions.** The conductor, its workers, a collaborative goal's orchestrator and role children, and a session a live SDLC pipeline run is driving are steered by codeoid itself; this endpoint can read them but not prompt, interrupt, or destroy them. A pipeline's session becomes an ordinary session again once its run finishes. Because that check needs the target's role, every act tool also requires `session:list`; all three presets include it.
-- **Plain sessions only.** `create_session` accepts a name, workdir, backend, and model, and nothing else: no roles, collaborations, or packs.
+- **Plain sessions only.** `create_session` accepts a name, workdir, backend, model and mode, and nothing else: no roles, collaborations, or packs. Autonomous mode is the same `session.set_mode` the web UI sends: it needs `session:approve`, and it is refused where the session's OS sandbox doesn't run.
 - **Forged tokens are cheap to refuse.** A token naming a signing key the daemon has not seen is checked against the list of key ids the issuer publishes, which the daemon re-reads at most once every 10 seconds; a key the issuer does not publish is refused without contacting it again. So a flood of forged tokens costs at most one read of the issuer's keys per 10 seconds, over this endpoint or the WebSocket handshake, and a token signed by a known key is never slowed.
 - **Every call is attributed.** Each call writes an `mcp.control.call` audit row under the caller's subject, with the delegating principal for an agent token and the outcome, alongside the rows the ordinary path writes (`session.send`, `session.create`, …). A prompt sent by an agent appears in the transcript as that agent's message.
 
 ### Known limits
 
+- A connector's sign-in is approved by its pairing code, not by a login at the page: anyone who reaches the sign-in page can start one, but nothing is granted until you type its code. Pending sign-ins expire after 10 minutes; at most 3 wait from one address and 50 in all. Ten wrong codes in 10 minutes pause your approvals for a while.
+- Waiting sign-ins aren't tied to a tenant until approved, so on a shared daemon every owner sees each one's client name and host (never its code).
+- A connection's grant doesn't follow your ZeroID key: revoking the key leaves a connection you approved working until you revoke it or it ends (`grantDays`).
+- A registered client is forgotten an hour after registering once no connection uses it and none ended in the last 30 days; at most 200 are kept. A connection that has ended (revoked, `grantDays` up) stops being listed and its tokens are deleted.
 - Revocation takes effect when the token is next verified, which is every request, but a revoked ZeroID token that has not expired is still accepted until expiry, as it is on a WebSocket connection.
 - `requireDelegated` needs tokens minted by delegation (RFC 8693). `codeoid mcp headers` exchanges the configured API key, so the caller's identity is the key's identity. A handshake in which each external agent exchanges its own credential for a codeoid-scoped delegated token is the next step.
 - Responses are single JSON documents, so there is no progress stream; long work is followed with `wait_for_session`.

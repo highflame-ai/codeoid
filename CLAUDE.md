@@ -240,6 +240,7 @@ codeoid sandbox add|remove <session> <dir>   # another dir its commands write, a
 codeoid settings ls [filter] | get <key> | set <key> [value] | unset <key>  # the settings drawer from a terminal (docs/CONFIGURATION.md)
 codeoid mcp config [--scopes observe|operate|full]  # MCP client entry for /mcp/control
 codeoid mcp headers [--scopes …]                    # fresh bearer header (an MCP headersHelper)
+codeoid mcp connections ls | approve <code> [--autonomous] | deny <code> | revoke <id>  # OAuth sign-ins to /mcp/control (a Claude connector, Duet; docs/mcp-control.md)
 codeoid mcp reconnect <session> <server>            # redial a backend MCP server that's down (#389)
 codeoid mcp refresh <session>                       # apply MCP servers changed in Claude's config (#395)
 codeoid mcp approve <session> <server> [--path <f>] [--yes <fingerprint>]  # review, then approve a project's MCP server for every backend (#395)
@@ -646,6 +647,7 @@ TELEGRAM_ALLOWED_USER_IDS=123,456   # Required with bot token
 CODEOID_SLACK_APP_TOKEN=xapp-...             # Optional, with CODEOID_SLACK_BOT_TOKEN and CODEOID_SLACK_ALLOWED_USER_IDS: the Slack frontend (docs/slack.md)
 CODEOID_MCP_CONTROL_ENABLED=false   # mount /mcp/control (docs/mcp-control.md)
 CODEOID_MCP_CONTROL_ACTIONS=false   # also allow create / send / interrupt / destroy there
+CODEOID_MCP_CONTROL_OAUTH=false     # OAuth sign-in there for a Claude connector (Duet), with CODEOID_MCP_CONTROL_PUBLIC_URL=https://… (docs/mcp-control.md)
 CODEOID_ROUTINES_ENABLED=true       # scheduler + routine commands (docs/routines.md)
 CODEOID_DEFAULT_EFFORT=             # thinking effort for new sessions: off|minimal|low|medium|high|xhigh|max (docs/thinking-effort.md)
 CODEOID_SANDBOX=auto                # OS sandbox for agents' commands: auto|bwrap|seatbelt|docker|off (docs/sandbox.md)

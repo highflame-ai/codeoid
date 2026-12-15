@@ -1191,6 +1191,12 @@ export const approvalRulesAddSchema = z.object({
 });
 export const approvalRulesRemoveSchema = z.object({ ...base, type: z.literal("approval_rules.remove"), ruleId: z.string().min(1).max(LIMITS.ID_MAX) });
 
+const pairingCodeField = z.string().min(4).max(32).regex(/^[0-9A-Za-z-]+$/);
+export const mcpConnectionsListSchema = z.object({ ...base, type: z.literal("mcp.connections.list") });
+export const mcpConnectionsApproveSchema = z.object({ ...base, type: z.literal("mcp.connections.approve"), code: pairingCodeField, autonomous: z.boolean().optional() });
+export const mcpConnectionsDenySchema = z.object({ ...base, type: z.literal("mcp.connections.deny"), code: pairingCodeField });
+export const mcpConnectionsRevokeSchema = z.object({ ...base, type: z.literal("mcp.connections.revoke"), connectionId: z.string().min(1).max(LIMITS.ID_MAX) });
+
 export const skillGrantSchema = z.object({
   ...base,
   type: z.literal("skill.grant"),
@@ -1443,6 +1449,10 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   approvalRulesListSchema,
   approvalRulesAddSchema,
   approvalRulesRemoveSchema,
+  mcpConnectionsListSchema,
+  mcpConnectionsApproveSchema,
+  mcpConnectionsDenySchema,
+  mcpConnectionsRevokeSchema,
   sessionTurnsSchema,
   sessionApprovalsSchema,
   claudeAccountsListSchema,
