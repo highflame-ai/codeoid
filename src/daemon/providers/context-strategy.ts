@@ -128,10 +128,10 @@ export function renderSessionMap(input: SessionMapInput): string {
   parts.push(`Workspace: ${input.workdir}. Session: "${input.sessionName}".`);
   parts.push("");
   parts.push(
-    "The full prior history is preserved verbatim in codeoid memory — page any of it in on demand (nothing is summarized):",
+    "Use codeoid memory to retrieve earlier turns and the tool output that the backend recorded:",
   );
-  parts.push("  - recall(query)              — semantic search across all prior episodes");
-  parts.push("  - timeline(offset?, limit?)  — walk the full history in order; each line has an episode_id");
+  parts.push("  - recall(query)              — search prior sessions; set include_current_session to true for earlier turns of this session");
+  parts.push("  - timeline(offset?, limit?)  — walk the full history in order; open a listed entry with timeline({episode_id})");
   parts.push("  - get_episode(episode_id)    — fetch one past turn or tool result verbatim");
   parts.push("  - recall_file(path)          — the most recent prior read of a file");
   parts.push("The workspace index in your system prompt lists the topics + hot files in memory.");
@@ -191,9 +191,9 @@ export function renderRotationSeed(input: RotationSeedInput): string {
   );
   parts.push("");
   parts.push("Prior turns are preserved verbatim in codeoid memory. Retrieve on demand:");
-  parts.push("  - `recall(query)`               — semantic search across all prior episodes");
+  parts.push("  - `recall(query)`               — search prior sessions; set include_current_session to true for earlier turns of this session");
   parts.push("  - `recall_file(path)`           — most recent prior Read of a specific file");
-  parts.push("  - `timeline(offset?, limit?)`   — walk activity in order; each line has an episode_id");
+  parts.push("  - `timeline(offset?, limit?)`   — walk activity in order; open a listed entry with timeline({episode_id})");
   parts.push("  - `get_episode(episode_id)`     — fetch one past turn or tool result verbatim");
   parts.push(
     "The workspace index in your system prompt already advertises what topics + files are in memory.",

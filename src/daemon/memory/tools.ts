@@ -171,14 +171,16 @@ export function memoryToolDefs(): MemoryToolDef[] {
   const timeline: MemoryToolDef = {
     name: "timeline",
     description:
-      "Ordered, paginated list of episodes in this workspace, newest first. Walk the whole history with `offset` (page size `limit`). Each line carries an episode_id you can pass to get_episode. Use this to orient a session or to reach any turn deterministically when recall doesn't surface it.",
+      "Ordered, paginated list of episodes in this workspace, newest first. Walk the whole history with `offset` (page size `limit`). Pass an episode_id to timeline itself to open the stored episode. In that mode offset counts characters. Use this to orient a session or to reach any turn deterministically when recall doesn't surface it.",
     zodShape: {
+      episode_id: z.string().optional().describe("Open a listed episode; offset then counts characters"),
       limit: z.number().int().min(1).max(60).optional().describe("Page size (default 20, max 60)"),
       offset: z.number().int().min(0).optional().describe("How many newest episodes to skip (default 0)"),
     },
     jsonSchema: {
       type: "object",
       properties: {
+        episode_id: { type: "string", description: "Open a listed episode; offset then counts characters" },
         limit: { type: "integer", minimum: 1, maximum: 60, description: "Page size (default 20, max 60)" },
         offset: { type: "integer", minimum: 0, description: "How many newest episodes to skip (default 0)" },
       },
@@ -186,6 +188,7 @@ export function memoryToolDefs(): MemoryToolDef[] {
       additionalProperties: false,
     },
     async run(args, ctx) {
+      if (args.episode_id !== undefined) return getEpisode.run({ episode_id: args.episode_id, offset: args.offset }, ctx);
       const limit = clampInt(args.limit, 1, 60, 20);
       const offset = clampInt(args.offset, 0, Number.MAX_SAFE_INTEGER, 0);
       const episodes = ctx.engine.timeline(ctx.workspaceId, limit, offset, readable(ctx).workstreams);
@@ -324,7 +327,7 @@ export function formatTimeline(episodes: Episode[], currentSessionId: string, of
     priorCount > 0
       ? `Showing ${episodes.length} episode(s)${range}, newest first, across sessions (${priorCount} prior). Use offset to page further back.\n\n`
       : `Showing ${episodes.length} episode(s)${range}, newest first — all from the current session.\n\n`;
-  return header + lines.join("\n");
+  return header + lines.join("\n") + "\nOpen an entry with timeline({episode_id: \"…\"}) or get_episode.";
 }
 
 /** get_episode page size: default, and the most one call may ask for. */
@@ -352,7 +355,7 @@ export function formatEpisode(
     "",
     ep.content.slice(offset, end),
     ...(end < total
-      ? ["", `…[${total - end} more chars — call get_episode with episode_id "${ep.id}" and offset ${end} to continue]`]
+      ? ["", `…[${total - end} more chars — call get_episode or timeline with episode_id "${ep.id}" and offset ${end} to continue]`]
       : []),
   ].join("\n");
 }

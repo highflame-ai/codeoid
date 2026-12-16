@@ -84,6 +84,15 @@ describe("GeminiAcpProvider over fake-acp", () => {
     }
   });
 
+  it("preserves an ACP memory tool title alongside raw arguments in the transcript", async () => {
+    const p = makeProvider();
+    const events = await collect(p.runTurn(turnOpts("memory-timeline")));
+    await p.teardown();
+    expect(events.find(e => e.type === "tool_start")).toMatchObject({
+      name: "acp_other", input: { title: "codeoid_memory / timeline", limit: 2 },
+    });
+  });
+
   it("A2: permission request routes through canUseTool; allow runs the tool", async () => {
     const p = makeProvider();
     const gated: Array<{ name: string; input: Record<string, unknown> }> = [];

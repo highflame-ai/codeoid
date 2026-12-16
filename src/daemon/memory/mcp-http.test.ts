@@ -101,12 +101,12 @@ describe("MemoryMcpHttp", () => {
     expect(body.result.content[0]!.text).toContain("alpha unicorn deployment");
   });
 
-  test("tools/call get_episode is tenant-scoped by the token: wsA token cannot read a wsB episode", async () => {
+  test.each(["get_episode", "timeline"])("tools/call %s opens episodes under the token scope", async (name) => {
     const { endpoint, ids } = await setup();
     const tokenA = endpoint.mint({ workspaceId: "wsA", sessionId: "sA1" });
     const foreign = await post(endpoint, tokenA, {
       jsonrpc: "2.0", id: 4, method: "tools/call",
-      params: { name: "get_episode", arguments: { episode_id: ids.b1 } },
+      params: { name, arguments: { episode_id: ids.b1 } },
     });
     const fbody = (await foreign.json()) as { result: { content: Array<{ text: string }> } };
     expect(fbody.result.content[0]!.text).toContain("not found in this workspace");
@@ -116,7 +116,7 @@ describe("MemoryMcpHttp", () => {
     const tokenB = endpoint.mint({ workspaceId: "wsB", sessionId: "sB1" });
     const own = await post(endpoint, tokenB, {
       jsonrpc: "2.0", id: 5, method: "tools/call",
-      params: { name: "get_episode", arguments: { episode_id: ids.b1 } },
+      params: { name, arguments: { episode_id: ids.b1 } },
     });
     const obody = (await own.json()) as { result: { content: Array<{ text: string }> } };
     expect(obody.result.content[0]!.text).toContain("gamma telescope migration");

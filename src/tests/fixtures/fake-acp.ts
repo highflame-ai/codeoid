@@ -59,6 +59,11 @@ function update(sessionId: string, u: Record<string, unknown>): void {
 }
 
 async function runTurn(sessionId: string, prompt: string): Promise<string> {
+  if (prompt.includes("memory-timeline")) {
+    update(sessionId, { sessionUpdate: "tool_call", toolCallId: "memory", title: "codeoid_memory / timeline", kind: "other", rawInput: { limit: 2 } });
+    update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "memory", status: "completed", rawOutput: "two entries" });
+    return "end_turn";
+  }
   if (prompt.includes("use-tool")) {
     const resp = await serverRequest("session/request_permission", {
       sessionId,

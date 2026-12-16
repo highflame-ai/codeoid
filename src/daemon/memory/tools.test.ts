@@ -106,6 +106,15 @@ describe("memory tool registry", () => {
     expect(empty).toContain("No more episodes past offset 99");
   });
 
+  test("timeline opens an episode with the same content and isolation as get_episode", async () => {
+    const { engine, ids } = await engineWith();
+    const ctx = ctxFor(engine, "wsA", "sA1");
+    for (const episode_id of [ids.a1, ids.b1]) {
+      const args = { episode_id, offset: 3 };
+      expect(await defs().timeline!.run(args, ctx)).toBe(await defs().get_episode!.run(args, ctx));
+    }
+  });
+
   test("get_episode returns verbatim content for a same-workspace id", async () => {
     const { engine, ids } = await engineWith();
     const text = await defs().get_episode!.run({ episode_id: ids.a1 }, ctxFor(engine, "wsA", "sA1"));

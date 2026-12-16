@@ -173,6 +173,11 @@ describe("MemoryEngine — lossless storage", () => {
     expect(first).toContain(`chars 0–${GET_EPISODE_DEFAULT_PAGE} of ${full.length}`);
     expect(first).toContain(`offset ${GET_EPISODE_DEFAULT_PAGE} to continue`);
 
+    const timeline = memoryToolDefs().find(d => d.name === "timeline")!;
+    expect(await timeline.run({ episode_id: saved.id }, ctx)).toContain("or timeline with episode_id");
+    const next = await timeline.run({ episode_id: saved.id, offset: GET_EPISODE_DEFAULT_PAGE }, ctx);
+    expect(next).toContain(full.slice(GET_EPISODE_DEFAULT_PAGE, GET_EPISODE_DEFAULT_PAGE * 2));
+
     // Read every page back and reassemble the body exactly.
     let rebuilt = "";
     let offset = 0;

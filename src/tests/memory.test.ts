@@ -586,6 +586,19 @@ describe("EpisodeChunker", () => {
     expect(emitted[1]!.kind).toBe("user_turn");
   });
 
+  it("indexes ACP shell commands and named generic calls and preserves provider previews", () => {
+    const episodes: Array<{ summary: string; content: string }> = [];
+    const chunker = new EpisodeChunker({ workspaceId: "w", sessionId: "s", createdBy: "u" }, ep => episodes.push(ep));
+    const t = new Date().toISOString();
+    const preview = "The tool's output was truncated due to being too long. See the provider output.";
+    for (const [name, input] of [["Bash", { CommandLine: "git status" }], ["acp_other", { title: "memory / timeline" }]] as const) {
+      chunker.onMessage(msgTool(name, name, { phase: "executing" }, input, t));
+      chunker.onMessage(msgTool(name, name, { phase: "completed", output: preview }, input, t));
+    }
+    expect(episodes.map(e => e.summary)).toEqual(["Bash(git status)", "acp_other(memory / timeline)"]);
+    expect(episodes[0]!.content).toContain("stored preview)\n" + preview);
+  });
+
   it("keeps tool output whole — truncation is no longer the chunker's job", () => {
     // MemoryEngine.ingest splits a large body into a stored payload and a
     // bounded index view; the chunker hands it everything.

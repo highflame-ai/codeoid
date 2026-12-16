@@ -177,6 +177,8 @@ describe("rotation seed prompt", () => {
       lastUserTurn: "refactor the auth module",
     });
     expect(seed).toContain("`recall(query)`");
+    expect(seed).toContain("include_current_session");
+    expect(seed).toContain("timeline({episode_id})");
     expect(seed).toContain("`recall_file(path)`");
     expect(seed).toContain("`timeline(offset?, limit?)`");
     expect(seed).toContain("`get_episode(episode_id)`");
