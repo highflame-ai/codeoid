@@ -1,7 +1,7 @@
 import { describe, test, expect } from "bun:test";
 import { SqliteEpisodeStore } from "./store";
 import { MemoryEngine } from "./engine";
-import { MemoryMcpHttp, MEMORY_MCP_PATH } from "./mcp-http";
+import { MemoryMcpHttp, MEMORY_MCP_PATH, compactSchema } from "./mcp-http";
 import type { Embedder } from "./embedder";
 import type { Episode } from "./types";
 
@@ -89,27 +89,89 @@ describe("MemoryMcpHttp", () => {
     for (const t of body.result.tools) expect(t.inputSchema.type).toBe("object");
   });
 
-  test("compact declarations retain all four tool signatures and do not affect other sessions", async () => {
+  test("compact declarations retain all four tool signatures, run tools/call, and do not affect other sessions", async () => {
     const { endpoint } = await setup();
     async function list(compactDeclarations: boolean) {
-      const token = endpoint.mint({ workspaceId: "wsA", sessionId: "sA1", compactDeclarations });
+      const token = endpoint.mint({ workspaceId: "wsA", sessionId: "sOther", compactDeclarations });
       const response = await post(endpoint, token, { jsonrpc: "2.0", id: 1, method: "tools/list" });
       const body = await response.json() as { result: { tools: Array<{
         name: string;
         description: string;
         inputSchema: { properties: Record<string, { description?: string }> };
       }> } };
-      return body.result.tools;
+      return { token, tools: body.result.tools };
     }
-    const compact = await list(true);
-    const regular = await list(false);
+    const { token: compactToken, tools: compact } = await list(true);
+    const { tools: regular } = await list(false);
     expect(compact.map(tool => tool.name)).toEqual(["recall", "recall_file", "timeline", "get_episode"]);
     for (const [i, tool] of compact.entries()) {
       const expected = structuredClone(regular[i]!.inputSchema);
       for (const prop of Object.values(expected.properties)) delete prop.description;
       expect(tool.inputSchema).toEqual(expected);
+      expect(tool.description.length).toBeGreaterThan(0);
       expect(tool.description.length).toBeLessThan(regular[i]!.description.length);
     }
+    // tools/call continues to work normally under a compact-declaration token.
+    const callRes = await post(endpoint, compactToken, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "recall", arguments: { query: "unicorn deployment" } },
+    });
+    const callBody = await callRes.json() as { result: { isError: boolean; content: Array<{ text: string }> } };
+    expect(callBody.result.isError).toBe(false);
+    expect(callBody.result.content[0]!.text).toContain("unicorn");
+  });
+
+  test("compactSchema strips nested descriptions without mutating the source schema", () => {
+    const source = {
+      type: "object",
+      description: "root prose",
+      properties: {
+        nested: {
+          type: "object",
+          description: "nested prose",
+          properties: { leaf: { type: "string", description: "leaf prose", enum: ["a", "b"] } },
+          additionalProperties: { type: "number", description: "extra prose", minimum: 0 },
+        },
+        list: {
+          type: "array",
+          description: "list prose",
+          items: { type: "integer", description: "item prose", maximum: 10 },
+        },
+        union: {
+          anyOf: [
+            { type: "string", description: "branch 1" },
+            { type: "boolean", description: "branch 2" },
+          ],
+        },
+        boolSchema: true,
+      },
+      required: ["nested"],
+      additionalProperties: false,
+    };
+    const snapshot = structuredClone(source);
+    expect(compactSchema(source)).toEqual({
+      type: "object",
+      properties: {
+        nested: {
+          type: "object",
+          properties: { leaf: { type: "string", enum: ["a", "b"] } },
+          additionalProperties: { type: "number", minimum: 0 },
+        },
+        list: {
+          type: "array",
+          items: { type: "integer", maximum: 10 },
+        },
+        union: {
+          anyOf: [{ type: "string" }, { type: "boolean" }],
+        },
+        boolSchema: true,
+      },
+      required: ["nested"],
+      additionalProperties: false,
+    });
+    expect(source).toEqual(snapshot);
   });
 
   test("tools/call recall runs under the token's tenant scope, returns verbatim content", async () => {

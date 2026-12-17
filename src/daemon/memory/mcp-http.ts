@@ -211,17 +211,41 @@ export class MemoryMcpHttp {
 
 
 // Antigravity budgets the model-facing declarations separately from MCP discovery.
-// Drop prose from properties while retaining all input names and validation constraints.
-function compactSchema(schema: Record<string, unknown>): Record<string, unknown> {
-  const properties = schema.properties;
-  if (!properties || typeof properties !== "object") return schema;
-  return {
-    ...schema,
-    properties: Object.fromEntries(
-      Object.entries(properties as Record<string, Record<string, unknown>>).map(([name, property]) => {
-        const { description: _description, ...constraints } = property;
-        return [name, constraints];
-      }),
-    ),
-  };
+// Recursively drop prose descriptions while retaining all input names and validation constraints.
+export function compactSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const { description: _description, ...rest } = schema;
+  const out: Record<string, unknown> = { ...rest };
+  if (out.properties && typeof out.properties === "object" && !Array.isArray(out.properties)) {
+    out.properties = Object.fromEntries(
+      Object.entries(out.properties as Record<string, unknown>).map(([name, property]) => [
+        name,
+        property && typeof property === "object" && !Array.isArray(property)
+          ? compactSchema(property as Record<string, unknown>)
+          : property,
+      ]),
+    );
+  }
+  if (out.items && typeof out.items === "object") {
+    out.items = Array.isArray(out.items)
+      ? out.items.map((item) =>
+          item && typeof item === "object" && !Array.isArray(item)
+            ? compactSchema(item as Record<string, unknown>)
+            : item,
+        )
+      : compactSchema(out.items as Record<string, unknown>);
+  }
+  if (out.additionalProperties && typeof out.additionalProperties === "object" && !Array.isArray(out.additionalProperties)) {
+    out.additionalProperties = compactSchema(out.additionalProperties as Record<string, unknown>);
+  }
+  for (const key of ["anyOf", "oneOf", "allOf"] as const) {
+    const branch = out[key];
+    if (Array.isArray(branch)) {
+      out[key] = branch.map((item) =>
+        item && typeof item === "object" && !Array.isArray(item)
+          ? compactSchema(item as Record<string, unknown>)
+          : item,
+      );
+    }
+  }
+  return out;
 }

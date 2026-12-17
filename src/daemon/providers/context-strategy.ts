@@ -167,7 +167,7 @@ export interface RotationSeedInput {
   workdir: string;
   sessionName: string;
   rotationCount: number;
-  /** The last user turn before the rotation, or null when memory is off. */
+  /** The last user turn before the rotation, or null if none was found. */
   lastUserTurn: string | null;
 }
 

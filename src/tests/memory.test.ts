@@ -463,14 +463,28 @@ describe("SqliteEpisodeStore — vector cache incrementality", () => {
     };
   }
 
-  it("finds the session rotation anchor beneath newer calls and other sessions' turns", () => {
+  it("finds the session rotation anchor beneath newer calls, breaks ties, and handles empty turns", () => {
     const store = new SqliteEpisodeStore(dbPath);
     try {
-      store.insert(makeEpisode("last user request"));
-      for (let i = 0; i < 42; i++) store.insert({ ...makeEpisode("shell"), kind: "tool_call" });
-      store.insert({ ...makeEpisode("other request"), sessionId: "other" });
+      expect(store.latestUserTurn(WS, "sess-empty")).toBeNull();
+      store.insert({ ...makeEpisode("only tool"), sessionId: "sess-tools-only", kind: "tool_call" });
+      expect(store.latestUserTurn(WS, "sess-tools-only")).toBeNull();
+
+      // Multiple user turns: picks newest by createdAt, then rowid DESC on same timestamp.
+      const baseTime = 1_700_000_000_000;
+      store.insert({ ...makeEpisode("older user request"), createdAt: baseTime });
+      store.insert({ ...makeEpisode("same-ts first"), createdAt: baseTime + 100 });
+      store.insert({ ...makeEpisode("last user request"), createdAt: baseTime + 100 });
+      for (let i = 0; i < 42; i++) store.insert({ ...makeEpisode("shell"), kind: "tool_call", createdAt: baseTime + 200 + i });
+      store.insert({ ...makeEpisode("other request"), sessionId: "other", createdAt: baseTime + 999 });
       expect(store.latestUserTurn(WS, "sess-vec")).toBe("last user request");
       expect(store.latestUserTurn("different-workspace", "sess-vec")).toBeNull();
+
+      // Whitespace-only content falls back to summary; both empty/whitespace returns null.
+      store.insert({ ...makeEpisode("summary fallback"), sessionId: "sess-fallback", content: "   ", createdAt: baseTime });
+      expect(store.latestUserTurn(WS, "sess-fallback")).toBe("summary fallback");
+      store.insert({ ...makeEpisode("   "), sessionId: "sess-blank", content: "  ", createdAt: baseTime });
+      expect(store.latestUserTurn(WS, "sess-blank")).toBeNull();
     } finally {
       store.close();
     }
@@ -609,12 +623,14 @@ describe("EpisodeChunker", () => {
     const preview = "The tool's output was truncated due to being too long. Preview...";
 
     chunker.onMessage(msgTool("m1", "Bash", { phase: "executing" }, { CommandLine: "git status", WaitMsBeforeAsync: 5000, toolSummary: "Check git status" }, t));
-    chunker.onMessage(msgTool("m1", "Bash", { phase: "completed", success: true, output: preview }, { CommandLine: "git status", WaitMsBeforeAsync: 5000, toolSummary: "Check git status" }, t));
+    chunker.onMessage(msgTool("m1", "Bash", { phase: "completed", success: true, output: `\n  ${preview}` }, { CommandLine: "git status", WaitMsBeforeAsync: 5000, toolSummary: "Check git status" }, t));
     chunker.onMessage(msgTool("m2", "acp_other", { phase: "executing" }, { title: "codeoid_memory / timeline", limit: 10 }, t));
     chunker.onMessage(msgTool("m2", "acp_other", { phase: "completed", success: true, output: "ok" }, { title: "codeoid_memory / timeline", limit: 10 }, t));
+    chunker.onMessage(msgTool("m3", "Bash", { phase: "executing" }, { toolSummary: "   ", CommandLine: "bun test" }, t));
+    chunker.onMessage(msgTool("m3", "Bash", { phase: "completed", success: true, output: "pass" }, { toolSummary: "   ", CommandLine: "bun test" }, t));
 
-    expect(emitted.map((e) => e.summary)).toEqual(["Bash(Check git status)", "acp_other(codeoid_memory / timeline)"]);
-    expect(emitted[0]!.content).toContain(`## Result (provider reported truncation; stored preview)\n${preview}`);
+    expect(emitted.map((e) => e.summary)).toEqual(["Bash(Check git status)", "acp_other(codeoid_memory / timeline)", "Bash(bun test)"]);
+    expect(emitted[0]!.content).toContain(`## Result (provider reported truncation; stored preview)\n\n  ${preview}`);
     expect(emitted[1]!.content).toContain("## Result\nok");
   });
 
