@@ -463,6 +463,19 @@ describe("SqliteEpisodeStore — vector cache incrementality", () => {
     };
   }
 
+  it("finds the session rotation anchor beneath newer calls and other sessions' turns", () => {
+    const store = new SqliteEpisodeStore(dbPath);
+    try {
+      store.insert(makeEpisode("last user request"));
+      for (let i = 0; i < 42; i++) store.insert({ ...makeEpisode("shell"), kind: "tool_call" });
+      store.insert({ ...makeEpisode("other request"), sessionId: "other" });
+      expect(store.latestUserTurn(WS, "sess-vec")).toBe("last user request");
+      expect(store.latestUserTurn("different-workspace", "sess-vec")).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
   it("setEmbedding extends a built matrix in place instead of clearing it", () => {
     const store = new SqliteEpisodeStore(dbPath);
     store.insert(makeEpisode("first", new Float32Array([1, 0, 0, 0])));
@@ -584,6 +597,25 @@ describe("EpisodeChunker", () => {
     // Second episode is a user_turn — the pending user prompt + final assistant reply
     // get merged into one episode keyed by user intent.
     expect(emitted[1]!.kind).toBe("user_turn");
+  });
+
+  it("summarizes Antigravity shell and generic ACP tool inputs and labels provider-truncated previews", () => {
+    const emitted: Array<{ summary: string; content: string }> = [];
+    const chunker = new EpisodeChunker(
+      { workspaceId: workspaceIdFromPath("/tmp/project", TENANT_A), sessionId: "s1", createdBy: "u" },
+      (ep) => emitted.push({ summary: ep.summary, content: ep.content }),
+    );
+    const t = new Date().toISOString();
+    const preview = "The tool's output was truncated due to being too long. Preview...";
+
+    chunker.onMessage(msgTool("m1", "Bash", { phase: "executing" }, { CommandLine: "git status", WaitMsBeforeAsync: 5000, toolSummary: "Check git status" }, t));
+    chunker.onMessage(msgTool("m1", "Bash", { phase: "completed", success: true, output: preview }, { CommandLine: "git status", WaitMsBeforeAsync: 5000, toolSummary: "Check git status" }, t));
+    chunker.onMessage(msgTool("m2", "acp_other", { phase: "executing" }, { title: "codeoid_memory / timeline", limit: 10 }, t));
+    chunker.onMessage(msgTool("m2", "acp_other", { phase: "completed", success: true, output: "ok" }, { title: "codeoid_memory / timeline", limit: 10 }, t));
+
+    expect(emitted.map((e) => e.summary)).toEqual(["Bash(Check git status)", "acp_other(codeoid_memory / timeline)"]);
+    expect(emitted[0]!.content).toContain(`## Result (provider reported truncation; stored preview)\n${preview}`);
+    expect(emitted[1]!.content).toContain("## Result\nok");
   });
 
   it("keeps tool output whole — truncation is no longer the chunker's job", () => {

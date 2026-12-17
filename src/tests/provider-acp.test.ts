@@ -18,6 +18,7 @@ import { describe, expect, it } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AntigravityProvider } from "../daemon/providers/antigravity/index.js";
 import { GeminiAcpProvider } from "../daemon/providers/acp/index.js";
 import { resolveGeminiCliCommand } from "../daemon/providers/acp/resolve.js";
 import { createDefaultProviderRegistry } from "../daemon/providers/registry.js";
@@ -82,6 +83,16 @@ describe("GeminiAcpProvider over fake-acp", () => {
       expect(done.result.stopReason).toBe("end_turn");
       expect(done.result.inputTokens).toBe(0); // ACP carries no usage — honest zeros
     }
+  });
+
+  it("preserves an ACP memory tool title alongside raw arguments in the transcript", async () => {
+    const p = makeProvider();
+    const events = await collect(p.runTurn(turnOpts("memory-timeline")));
+    await p.teardown();
+    expect(events.find((e) => e.type === "tool_start")).toMatchObject({
+      name: "acp_other",
+      input: { title: "codeoid_memory / timeline", limit: 2 },
+    });
   });
 
   it("A2: permission request routes through canUseTool; allow runs the tool", async () => {
@@ -306,8 +317,8 @@ async function makeEndpoint(): Promise<{ endpoint: MemoryMcpHttp; engine: Memory
 
 const MOUNT_URL = "http://127.0.0.1:65535/mcp/memory";
 
-function makeProviderWithMount(endpoint: MemoryMcpHttp): GeminiAcpProvider {
-  return new GeminiAcpProvider({
+function makeProviderWithMount(endpoint: MemoryMcpHttp, Provider = GeminiAcpProvider) {
+  return new Provider({
     sessionId: "sess-1",
     initialBackingId: "sess-1",
     command: process.execPath,
@@ -333,9 +344,9 @@ describe("GeminiAcpProvider — VWS memory mount (#178 Phase 2)", () => {
     await engine.close();
   });
 
-  it("mounts the shared endpoint as an ACP http MCP server with a bearer token", async () => {
+  it.each([GeminiAcpProvider, AntigravityProvider])("mounts the memory endpoint with provider-specific declarations", async (Provider) => {
     const { endpoint, engine } = await makeEndpoint();
-    const p = makeProviderWithMount(endpoint);
+    const p = makeProviderWithMount(endpoint, Provider);
     const events = await collect(p.runTurn(turnOpts("echo-mcp")));
     const raw = textOf(events).replace(/^MCP:/, "");
     const servers = JSON.parse(raw) as Array<{ type: string; name: string; url: string; headers: Array<{ name: string; value: string }> }>;
@@ -345,6 +356,13 @@ describe("GeminiAcpProvider — VWS memory mount (#178 Phase 2)", () => {
     expect(servers[0]!.url).toBe(MOUNT_URL);
     const authHeader = servers[0]!.headers.find((h) => h.name.toLowerCase() === "authorization");
     expect(authHeader?.value).toMatch(/^Bearer mmt_/);
+    const listing = await endpoint.handle(new Request(MOUNT_URL, {
+      method: "POST", headers: { Authorization: authHeader!.value },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }));
+    const body = await listing.json() as { result: { tools: Array<{ inputSchema: { properties: { query?: { description?: string } } } }> } };
+    const query = body.result.tools[0]!.inputSchema.properties.query!;
+    expect(typeof query.description === "string").toBe(Provider === GeminiAcpProvider);
     // A live token is scoped for this session; teardown revokes it.
     expect(endpoint.activeTokens).toBe(1);
     await p.teardown();

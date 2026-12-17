@@ -50,6 +50,7 @@ export const MEMORY_MCP_TOKEN_ENV = "CODEOID_MEMORY_TOKEN";
 
 /** Tenant scope a token is bound to — identical to the in-process binding. */
 export interface MemoryMcpBinding {
+  compactDeclarations?: boolean;
   workspaceId: string;
   sessionId: string;
 }
@@ -140,7 +141,7 @@ export class MemoryMcpHttp {
     let sawInitialize = false;
     for (const m of messages) {
       if (m && m.method === "initialize") sawInitialize = true;
-      const res = await this.#dispatch(m, ctx);
+      const res = await this.#dispatch(m, ctx, binding.compactDeclarations === true);
       if (res) responses.push(res);
     }
 
@@ -155,7 +156,7 @@ export class MemoryMcpHttp {
     return new Response(JSON.stringify(batch ? responses : responses[0]), { status: 200, headers });
   }
 
-  async #dispatch(msg: JsonRpcMessage | null, ctx: MemoryToolContext): Promise<JsonRpcResponse | null> {
+  async #dispatch(msg: JsonRpcMessage | null, ctx: MemoryToolContext, compact: boolean): Promise<JsonRpcResponse | null> {
     const id = msg?.id ?? null;
     const method = msg?.method;
     // JSON-RPC notifications carry no id — acknowledge with no response.
@@ -178,8 +179,8 @@ export class MemoryMcpHttp {
         return ok(id, {
           tools: this.#defs.map((d) => ({
             name: d.name,
-            description: d.description,
-            inputSchema: d.jsonSchema,
+            description: compact ? d.shortDescription : d.description,
+            inputSchema: compact ? compactSchema(d.jsonSchema) : d.jsonSchema,
           })),
         });
       case "tools/call": {
@@ -206,4 +207,21 @@ export class MemoryMcpHttp {
         return rpcErr(id, -32601, `Method not found: ${String(method)}`);
     }
   }
+}
+
+
+// Antigravity budgets the model-facing declarations separately from MCP discovery.
+// Drop prose from properties while retaining all input names and validation constraints.
+function compactSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const properties = schema.properties;
+  if (!properties || typeof properties !== "object") return schema;
+  return {
+    ...schema,
+    properties: Object.fromEntries(
+      Object.entries(properties as Record<string, Record<string, unknown>>).map(([name, property]) => {
+        const { description: _description, ...constraints } = property;
+        return [name, constraints];
+      }),
+    ),
+  };
 }

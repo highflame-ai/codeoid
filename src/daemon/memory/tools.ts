@@ -35,6 +35,7 @@ export interface MemoryToolContext {
 export interface MemoryToolDef {
   name: string;
   description: string;
+  shortDescription: string;
   /** zod shape for the Claude Agent SDK's `tool()` adapter. */
   zodShape: ZodRawShape;
   /** JSON Schema for MCP-stdio / OpenAI functions / Gemini declarations. */
@@ -87,6 +88,7 @@ export const MEMORY_INSTRUCTIONS = [
 export function memoryToolDefs(): MemoryToolDef[] {
   const recall: MemoryToolDef = {
     name: "recall",
+    shortDescription: "Search recorded episodes.",
     description:
       "Search past episodes (tool calls + user intents + assistant reasoning) from this workspace, across all past and current sessions. Returns the most relevant episodes verbatim. Use this whenever you need context from earlier work — do not rely on summaries.",
     zodShape: {
@@ -143,6 +145,7 @@ export function memoryToolDefs(): MemoryToolDef[] {
 
   const recallFile: MemoryToolDef = {
     name: "recall_file",
+    shortDescription: "Find prior reads of a file.",
     description:
       "Check whether a file has been read in this workspace recently (across all sessions) and retrieve the most recent read verbatim. Useful to avoid re-reading unchanged files.",
     zodShape: {
@@ -170,6 +173,7 @@ export function memoryToolDefs(): MemoryToolDef[] {
 
   const timeline: MemoryToolDef = {
     name: "timeline",
+    shortDescription: "List recent episodes.",
     description:
       "Ordered, paginated list of episodes in this workspace, newest first. Walk the whole history with `offset` (page size `limit`). Each line carries an episode_id you can pass to get_episode. Use this to orient a session or to reach any turn deterministically when recall doesn't surface it.",
     zodShape: {
@@ -195,6 +199,7 @@ export function memoryToolDefs(): MemoryToolDef[] {
 
   const getEpisode: MemoryToolDef = {
     name: "get_episode",
+    shortDescription: "Read a recorded episode by ID.",
     description:
       "Fetch one episode by its episode_id (from recall or timeline output) and return its full verbatim content — nothing is truncated in storage. This is how you page an exact past turn or tool result back into context. Long episodes come back a page at a time: pass `offset` to read further.",
     zodShape: {

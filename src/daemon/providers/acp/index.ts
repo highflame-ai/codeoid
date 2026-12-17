@@ -614,6 +614,7 @@ export class AcpProvider implements SessionProvider {
       // resetToNewSession/re-auth-retry may create more than one backing session.
       if (this.#memoryToken) mount.endpoint.revoke(this.#memoryToken);
       this.#memoryToken = mount.endpoint.mint({
+        ...(this.id === "antigravity" ? { compactDeclarations: true } : {}),
         workspaceId: this.#workspaceId,
         sessionId: this.#sessionId,
       });
@@ -897,7 +898,11 @@ function acpToolInput(toolCall: Record<string, unknown>, withTitle = true): Reco
   };
   if (Array.isArray(toolCall.locations)) for (const l of toolCall.locations) pathOf(l);
   if (Array.isArray(toolCall.content)) for (const c of toolCall.content) if ((c as { type?: unknown } | null)?.type === "diff") pathOf(c);
-  const base = raw ?? (withTitle ? { title: toolCall.title ?? "" } : {});
+  const displayTitle =
+    withTitle && toolCall.kind === "other" && typeof toolCall.title === "string" && toolCall.title.length > 0
+      ? toolCall.title
+      : undefined;
+  const base = raw && displayTitle ? { title: displayTitle, ...raw } : (raw ?? (withTitle ? { title: toolCall.title ?? "" } : {}));
   if (paths.length === 0) return base;
   const own = Array.isArray(base.locations) ? base.locations : [];
   return { ...base, locations: [...own, ...paths] };

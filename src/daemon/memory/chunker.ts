@@ -239,7 +239,10 @@ export class EpisodeChunker {
     if (raw !== null) {
       parts.push(`## Result (uncompressed — the agent saw a compressed version)\n${raw}`);
     } else if (output) {
-      parts.push(`## Result\n${output}`);
+      const heading = output.startsWith("The tool's output was truncated due to being too long.")
+        ? "## Result (provider reported truncation; stored preview)"
+        : "## Result";
+      parts.push(`${heading}\n${output}`);
     }
 
     const content = parts.join("\n\n");
@@ -339,10 +342,10 @@ function summarizeInput(v: unknown): string {
   const rec = v as Record<string, unknown>;
   const keys = Object.keys(rec);
   if (keys.length === 0) return "";
-  // Prefer path-like fields in the summary.
-  for (const key of ["file_path", "path", "pattern", "command"]) {
+  // Prefer path-like and descriptive fields in the summary.
+  for (const key of ["file_path", "path", "pattern", "command", "title", "toolSummary", "CommandLine"]) {
     const val = rec[key];
-    if (typeof val === "string") return truncate(val, 60);
+    if (typeof val === "string" && val.length > 0) return truncate(val, 60);
   }
   return keys.slice(0, 3).join(", ");
 }

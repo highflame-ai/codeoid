@@ -9263,12 +9263,7 @@ export class Session {
     const store = this.#memory?.store;
     if (!store) return null;
     try {
-      const recent = store.listRecent(this.#workspaceId, 40);
-      for (const ep of recent) {
-        if (ep.sessionId === this.id && ep.kind === "user_turn") {
-          return ep.content || ep.summary;
-        }
-      }
+      return store.latestUserTurn(this.#workspaceId, this.id);
     } catch {
       /* graceful — fall through */
     }

@@ -1047,6 +1047,13 @@ export class SqliteEpisodeStore {
     return row !== null && row !== undefined;
   }
 
+  latestUserTurn(workspaceId: string, sessionId: string): string | null {
+    const row = this.#db.prepare(
+      "SELECT content, summary FROM episodes WHERE workspace_id = ? AND session_id = ? AND kind = 'user_turn' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    ).get(workspaceId, sessionId) as { content: string; summary: string } | null;
+    return row ? row.content || row.summary : null;
+  }
+
   listRecent(workspaceId: string, limit: number, offset = 0, workstreams?: readonly string[]): Episode[] {
     if (workstreams !== undefined) {
       // Only what the caller's workstreams may read (RecallQuery.workstreams), paged over that.

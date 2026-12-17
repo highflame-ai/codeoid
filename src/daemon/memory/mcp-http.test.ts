@@ -89,6 +89,29 @@ describe("MemoryMcpHttp", () => {
     for (const t of body.result.tools) expect(t.inputSchema.type).toBe("object");
   });
 
+  test("compact declarations retain all four tool signatures and do not affect other sessions", async () => {
+    const { endpoint } = await setup();
+    async function list(compactDeclarations: boolean) {
+      const token = endpoint.mint({ workspaceId: "wsA", sessionId: "sA1", compactDeclarations });
+      const response = await post(endpoint, token, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+      const body = await response.json() as { result: { tools: Array<{
+        name: string;
+        description: string;
+        inputSchema: { properties: Record<string, { description?: string }> };
+      }> } };
+      return body.result.tools;
+    }
+    const compact = await list(true);
+    const regular = await list(false);
+    expect(compact.map(tool => tool.name)).toEqual(["recall", "recall_file", "timeline", "get_episode"]);
+    for (const [i, tool] of compact.entries()) {
+      const expected = structuredClone(regular[i]!.inputSchema);
+      for (const prop of Object.values(expected.properties)) delete prop.description;
+      expect(tool.inputSchema).toEqual(expected);
+      expect(tool.description.length).toBeLessThan(regular[i]!.description.length);
+    }
+  });
+
   test("tools/call recall runs under the token's tenant scope, returns verbatim content", async () => {
     const { endpoint } = await setup();
     const token = endpoint.mint({ workspaceId: "wsA", sessionId: "sOther" });
