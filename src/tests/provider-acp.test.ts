@@ -18,7 +18,8 @@ import { describe, expect, it } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GeminiAcpProvider } from "../daemon/providers/acp/index.js";
+import { AntigravityProvider } from "../daemon/providers/antigravity/index.js";
+import { GeminiAcpProvider, acpToolInput } from "../daemon/providers/acp/index.js";
 import { resolveGeminiCliCommand } from "../daemon/providers/acp/resolve.js";
 import { createDefaultProviderRegistry } from "../daemon/providers/registry.js";
 import type { ProviderEvent, TurnOpts, TurnRun } from "../daemon/providers/interface.js";
@@ -82,6 +83,44 @@ describe("GeminiAcpProvider over fake-acp", () => {
       expect(done.result.stopReason).toBe("end_turn");
       expect(done.result.inputTokens).toBe(0); // ACP carries no usage — honest zeros
     }
+  });
+
+  it("preserves an ACP memory tool title alongside raw arguments in the transcript", async () => {
+    const p = makeProvider();
+    const events = await collect(p.runTurn(turnOpts("memory-timeline")));
+    await p.teardown();
+    expect(events.find((e) => e.type === "tool_start")).toMatchObject({
+      name: "acp_other",
+      input: { title: "codeoid_memory / timeline", limit: 2 },
+    });
+  });
+
+  it("acpToolInput handles existing title, empty/whitespace title, array rawInput, omitted kind, and withTitle=false", () => {
+    // Existing non-empty raw.title wins over toolCall.title; empty/undefined raw.title does not erase displayTitle.
+    expect(acpToolInput({ kind: "other", title: "fallback", rawInput: { title: "explicit", limit: 1 } })).toEqual({
+      title: "explicit",
+      limit: 1,
+    });
+    expect(acpToolInput({ kind: "other", title: "fallback", rawInput: { title: "", limit: 1 } })).toEqual({
+      title: "fallback",
+      limit: 1,
+    });
+    expect(acpToolInput({ kind: "other", title: "fallback", rawInput: { title: null, limit: 1 } })).toEqual({
+      title: "fallback",
+      limit: 1,
+    });
+    // Omitted kind also preserves displayTitle, with control chars normalized.
+    expect(acpToolInput({ title: "codeoid_memory\n/ recall", rawInput: { query: "hi" } })).toEqual({
+      title: "codeoid_memory / recall",
+      query: "hi",
+    });
+    // Non-other kinds do not inject title into rawInput.
+    expect(acpToolInput({ kind: "execute", title: "Run cmd", rawInput: { command: "ls" } })).toEqual({ command: "ls" });
+    // Array rawInput is ignored rather than spread into numeric keys.
+    expect(acpToolInput({ kind: "other", title: "tool", rawInput: ["a", "b"] })).toEqual({ title: "tool" });
+    // withTitle=false (permission gate) omits synthetic title.
+    expect(acpToolInput({ kind: "other", title: "tool", rawInput: { limit: 2 } }, false)).toEqual({ limit: 2 });
+    expect(acpToolInput({ kind: "other", title: "tool", rawInput: ["a"] }, false)).toEqual({});
   });
 
   it("A2: permission request routes through canUseTool; allow runs the tool", async () => {
@@ -306,8 +345,8 @@ async function makeEndpoint(): Promise<{ endpoint: MemoryMcpHttp; engine: Memory
 
 const MOUNT_URL = "http://127.0.0.1:65535/mcp/memory";
 
-function makeProviderWithMount(endpoint: MemoryMcpHttp): GeminiAcpProvider {
-  return new GeminiAcpProvider({
+function makeProviderWithMount(endpoint: MemoryMcpHttp, Provider = GeminiAcpProvider) {
+  return new Provider({
     sessionId: "sess-1",
     initialBackingId: "sess-1",
     command: process.execPath,
@@ -333,9 +372,9 @@ describe("GeminiAcpProvider — VWS memory mount (#178 Phase 2)", () => {
     await engine.close();
   });
 
-  it("mounts the shared endpoint as an ACP http MCP server with a bearer token", async () => {
+  it.each([GeminiAcpProvider, AntigravityProvider])("mounts the memory endpoint with provider-specific declarations", async (Provider) => {
     const { endpoint, engine } = await makeEndpoint();
-    const p = makeProviderWithMount(endpoint);
+    const p = makeProviderWithMount(endpoint, Provider);
     const events = await collect(p.runTurn(turnOpts("echo-mcp")));
     const raw = textOf(events).replace(/^MCP:/, "");
     const servers = JSON.parse(raw) as Array<{ type: string; name: string; url: string; headers: Array<{ name: string; value: string }> }>;
@@ -345,10 +384,39 @@ describe("GeminiAcpProvider — VWS memory mount (#178 Phase 2)", () => {
     expect(servers[0]!.url).toBe(MOUNT_URL);
     const authHeader = servers[0]!.headers.find((h) => h.name.toLowerCase() === "authorization");
     expect(authHeader?.value).toMatch(/^Bearer mmt_/);
+    const listing = await endpoint.handle(new Request(MOUNT_URL, {
+      method: "POST", headers: { Authorization: authHeader!.value },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }));
+    const body = await listing.json() as { result: { tools: Array<{ name: string; description: string; inputSchema: { properties: { query?: { description?: string } } } }> } };
+    const recall = body.result.tools.find((t) => t.name === "recall")!;
+    const query = recall.inputSchema.properties.query!;
+    expect(typeof query.description === "string").toBe(Provider === GeminiAcpProvider);
+    expect(recall.description.length).toBeGreaterThan(0);
+    expect(recall.description.length < 40).toBe(Provider === AntigravityProvider);
     // A live token is scoped for this session; teardown revokes it.
     expect(endpoint.activeTokens).toBe(1);
     await p.teardown();
     expect(endpoint.activeTokens).toBe(0);
+    await engine.close();
+  });
+
+  it("revokes the minted memory token when session/new fails on startup", async () => {
+    const { endpoint, engine } = await makeEndpoint();
+    const p = new AntigravityProvider({
+      sessionId: "sess-fail",
+      initialBackingId: "sess-fail",
+      command: process.execPath,
+      argsPrefix: [FIXTURE],
+      store: {} as Store,
+      workspaceId: "ws-acp",
+      extraEnv: { FAKE_ACP_UNAUTHENTICATED: "1" },
+      memoryMcp: { endpoint, url: MOUNT_URL },
+    });
+    const events = await collect(p.runTurn(turnOpts("hello")));
+    expect(events.some((e) => e.type === "error")).toBe(true);
+    expect(endpoint.activeTokens).toBe(0);
+    await p.teardown();
     await engine.close();
   });
 
