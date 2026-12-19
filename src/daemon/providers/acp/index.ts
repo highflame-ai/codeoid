@@ -448,7 +448,7 @@ export class AcpProvider implements SessionProvider {
     const usage = this.#spec.reportsUsage ? acpUsage(result.usage) : null;
     if (this.id === "antigravity") {
       // Correlate with agy's own logs without recording prompts or raw RPC payloads.
-      console.info("[antigravity] ACP prompt completed " + JSON.stringify({
+      console.info(`[antigravity] ACP prompt completed ${JSON.stringify({
         sessionId: this.#sessionId,
         acpSessionId,
         processId,
@@ -457,7 +457,7 @@ export class AcpProvider implements SessionProvider {
         durationMs: Date.now() - promptStartedAt,
         cancelled: turn.cancelled,
         usage,
-      }));
+      })}`);
     }
     const turnResult: NormalizedTurnResult = {
       providerId: this.id,
