@@ -427,11 +427,15 @@ export class AcpProvider implements SessionProvider {
       .filter((p) => p.length > 0)
       .join("\n\n");
 
+    const acpSessionId = this.#acpSessionId;
+    const processId = this.#proc!.pid;
+    const model = this.#turnModel;
+    const promptStartedAt = Date.now();
     // session/prompt resolves when the TURN ends — it IS the turn boundary.
     const result = (await this.#proc!.request(
       "session/prompt",
       {
-        sessionId: this.#acpSessionId,
+        sessionId: acpSessionId,
         prompt: [{ type: "text", text }],
       },
       // Turns run for minutes; Session's stall watchdog owns liveness.
@@ -442,6 +446,19 @@ export class AcpProvider implements SessionProvider {
     // Antigravity CLI: input/output/cached-read/thought tokens). Without it,
     // honest zeros (StatusBar shows n/a).
     const usage = this.#spec.reportsUsage ? acpUsage(result.usage) : null;
+    if (this.id === "antigravity") {
+      // Correlate with agy's own logs without recording prompts or raw RPC payloads.
+      console.info("[antigravity] ACP prompt completed " + JSON.stringify({
+        sessionId: this.#sessionId,
+        acpSessionId,
+        processId,
+        model,
+        stopReason: typeof result.stopReason === "string" ? result.stopReason.slice(0, 80) : null,
+        durationMs: Date.now() - promptStartedAt,
+        cancelled: turn.cancelled,
+        usage,
+      }));
+    }
     const turnResult: NormalizedTurnResult = {
       providerId: this.id,
       model: this.#turnModel,
