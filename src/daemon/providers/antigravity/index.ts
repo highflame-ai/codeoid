@@ -77,6 +77,7 @@ export class AntigravityProvider extends AcpProvider {
       chooseModel: chooseAgyModel,
       catalog: agyCatalog,
       reportsUsage: true,
+      compactMemoryDeclarations: true,
     });
   }
 }
