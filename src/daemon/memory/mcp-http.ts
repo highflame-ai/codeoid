@@ -50,6 +50,7 @@ export const MEMORY_MCP_TOKEN_ENV = "CODEOID_MEMORY_TOKEN";
 
 /** Tenant scope a token is bound to — identical to the in-process binding. */
 export interface MemoryMcpBinding {
+  compactDeclarations?: boolean;
   workspaceId: string;
   sessionId: string;
 }
@@ -140,7 +141,7 @@ export class MemoryMcpHttp {
     let sawInitialize = false;
     for (const m of messages) {
       if (m && m.method === "initialize") sawInitialize = true;
-      const res = await this.#dispatch(m, ctx);
+      const res = await this.#dispatch(m, ctx, binding.compactDeclarations === true);
       if (res) responses.push(res);
     }
 
@@ -155,7 +156,7 @@ export class MemoryMcpHttp {
     return new Response(JSON.stringify(batch ? responses : responses[0]), { status: 200, headers });
   }
 
-  async #dispatch(msg: JsonRpcMessage | null, ctx: MemoryToolContext): Promise<JsonRpcResponse | null> {
+  async #dispatch(msg: JsonRpcMessage | null, ctx: MemoryToolContext, compact: boolean): Promise<JsonRpcResponse | null> {
     const id = msg?.id ?? null;
     const method = msg?.method;
     // JSON-RPC notifications carry no id — acknowledge with no response.
@@ -178,8 +179,8 @@ export class MemoryMcpHttp {
         return ok(id, {
           tools: this.#defs.map((d) => ({
             name: d.name,
-            description: d.description,
-            inputSchema: d.jsonSchema,
+            description: compact ? d.shortDescription : d.description,
+            inputSchema: compact ? compactSchema(d.jsonSchema) : d.jsonSchema,
           })),
         });
       case "tools/call": {
@@ -206,4 +207,45 @@ export class MemoryMcpHttp {
         return rpcErr(id, -32601, `Method not found: ${String(method)}`);
     }
   }
+}
+
+
+// Antigravity budgets the model-facing declarations separately from MCP discovery.
+// Recursively drop prose descriptions while retaining all input names and validation constraints.
+export function compactSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const { description: _description, ...rest } = schema;
+  const out: Record<string, unknown> = { ...rest };
+  if (out.properties && typeof out.properties === "object" && !Array.isArray(out.properties)) {
+    out.properties = Object.fromEntries(
+      Object.entries(out.properties as Record<string, unknown>).map(([name, property]) => [
+        name,
+        property && typeof property === "object" && !Array.isArray(property)
+          ? compactSchema(property as Record<string, unknown>)
+          : property,
+      ]),
+    );
+  }
+  if (out.items && typeof out.items === "object") {
+    out.items = Array.isArray(out.items)
+      ? out.items.map((item) =>
+          item && typeof item === "object" && !Array.isArray(item)
+            ? compactSchema(item as Record<string, unknown>)
+            : item,
+        )
+      : compactSchema(out.items as Record<string, unknown>);
+  }
+  if (out.additionalProperties && typeof out.additionalProperties === "object" && !Array.isArray(out.additionalProperties)) {
+    out.additionalProperties = compactSchema(out.additionalProperties as Record<string, unknown>);
+  }
+  for (const key of ["anyOf", "oneOf", "allOf"] as const) {
+    const branch = out[key];
+    if (Array.isArray(branch)) {
+      out[key] = branch.map((item) =>
+        item && typeof item === "object" && !Array.isArray(item)
+          ? compactSchema(item as Record<string, unknown>)
+          : item,
+      );
+    }
+  }
+  return out;
 }
