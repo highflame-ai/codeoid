@@ -273,7 +273,7 @@ describe("EndpointStore", () => {
         hostname: "127.0.0.1",
         fetch(req) {
           if (new URL(req.url).pathname === "/props") {
-            return llamaServer ? Response.json({ default_generation_settings: { n_ctx: 4096 } }) : new Response("not found", { status: 404 });
+            return llamaServer ? Response.json({ default_generation_settings: { n_ctx: new URL(req.url).searchParams.get("model") === "m" ? 65_538 : 4096 } }) : new Response("not found", { status: 404 });
           }
           const sse = [
             chunk({ id: "c", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] }),
@@ -291,8 +291,9 @@ describe("EndpointStore", () => {
         const provider = registry.get("oai:box")!.create({ sessionId: "s" } as never);
         expect(provider.free).toBe(false); // not asked yet
         const run = provider.runTurn({ history: [], userMessage: "x", workdir: dir, canUseTool: async () => ({ behavior: "allow" }) } as never);
-        let done: { result: { costSource?: string } } | undefined;
+        let done: { result: { costSource?: string; contextWindow?: number } } | undefined;
         for await (const e of run.events) if (e.type === "turn_done") done = e as never;
+        expect(done?.result.contextWindow).toBe(llamaServer ? 65_538 : undefined);
         expect(done?.result.costSource).toBe(llamaServer ? "free" : undefined);
       } finally {
         local.stop(true);

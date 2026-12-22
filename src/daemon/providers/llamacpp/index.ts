@@ -34,9 +34,9 @@ const PROPS_TIMEOUT_MS = 2_000;
  * `/props` sits beside the OpenAI routes, not under them: strip a trailing
  * `/v1` from the configured base URL.
  */
-export function propsUrl(baseUrl: string): string {
+export function propsUrl(baseUrl: string, model?: string): string {
   const root = baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
-  return `${root}/props`;
+  return `${root}/props${model ? `?${new URLSearchParams({ model })}` : ""}`;
 }
 
 /**
@@ -47,8 +47,14 @@ export function propsUrl(baseUrl: string): string {
 export async function fetchServerContextWindow(
   baseUrl: string,
   fetchImpl: typeof fetch = fetch,
+  model?: string,
+  apiKey?: string,
 ): Promise<number | undefined> {
-  const res = await fetchImpl(propsUrl(baseUrl), { signal: AbortSignal.timeout(PROPS_TIMEOUT_MS) });
+  const res = await fetchImpl(propsUrl(baseUrl, model), {
+    signal: AbortSignal.timeout(PROPS_TIMEOUT_MS),
+    ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
+    redirect: "error",
+  });
   if (!res.ok) return undefined;
   const props = (await res.json()) as { default_generation_settings?: { n_ctx?: unknown } };
   const n = props.default_generation_settings?.n_ctx;
@@ -181,9 +187,9 @@ export function createLlamaCppProvider(
     // only: one pointed at a paid public host is priced (or unknown) instead.
     free: () => (cfg.free !== undefined ? cfg.free : llamaServer && isOwnServer(cfg.baseUrl)),
     // Before the first request, not only at a result: a first turn that fails or is stopped is priced too.
-    proveFree: async () => {
+    proveFree: async (model) => {
       if (cfg.free !== undefined || llamaServer || !isOwnServer(cfg.baseUrl)) return;
-      if ((await fetchServerContextWindow(cfg.baseUrl)) !== undefined) llamaServer = true;
+      if ((await fetchServerContextWindow(cfg.baseUrl, fetch, model, init.resolveApiKey?.()?.key ?? cfg.apiKey)) !== undefined) llamaServer = true;
     },
     apiKey: cfg.apiKey,
     baseURL: cfg.baseUrl,
@@ -192,8 +198,8 @@ export function createLlamaCppProvider(
     modelFilter: () => true,
     fallbackModels: [],
     // Asked before each turn's result is built, so its answer decides that turn's cost.
-    contextWindow: async () => {
-      const n = await fetchServerContextWindow(cfg.baseUrl);
+    contextWindow: async (model) => {
+      const n = await fetchServerContextWindow(cfg.baseUrl, fetch, model, init.resolveApiKey?.()?.key ?? cfg.apiKey);
       if (n !== undefined) llamaServer = true;
       return n;
     },
