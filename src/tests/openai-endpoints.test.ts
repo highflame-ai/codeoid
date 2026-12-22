@@ -1,3 +1,4 @@
+import { loadConfig } from "../config.js";
 /**
  * OpenAI-compatible endpoints (openai-endpoints.ts, providers/endpoint): the
  * store, the CLI helpers, and the daemon end to end against a real HTTP
@@ -696,6 +697,21 @@ describe("daemon", () => {
     const r = (await handle({ type: "models.list", id: "m", provider })) as unknown as { models: Array<{ value: string; displayName: string; contextWindow?: number }>; live: boolean };
     return { ids: r.models.map((m) => m.value), models: r.models, live: r.live };
   };
+
+  test("the built-in llama.cpp picker lists server models before the first turn", async () => {
+    manager = new SessionManager(store, transcript, undefined, undefined, undefined, {
+      endpoints,
+      config: loadConfig({ env: {}, quiet: true, raw: { dbPath: join(dir, "codeoid.db"), providers: { llamacpp: { enabled: true, baseUrl: baseUrl(), apiKey: validKey } } } }),
+    });
+    expect(await pickable("llamacpp")).toMatchObject({
+      live: true,
+      ids: ["served-a", "org/served-b.gguf"],
+      models: [
+        { value: "served-a", displayName: "served-a" },
+        { value: "org/served-b.gguf", displayName: "served-b.gguf" },
+      ],
+    });
+  });
 
   test("the server's list decides what's offered: configured models are settings, the reported case (2 configured, 5 served)", async () => {
     // The shape of the report: two models configured, the gateway serves five, one of them an embedding model.
