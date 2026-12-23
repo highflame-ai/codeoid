@@ -2596,7 +2596,30 @@ mcpHub: this.#mcpHub,
     opts?: { configuredOnly?: boolean },
   ): Promise<{ models: ModelInfo[]; live: boolean; source?: ModelsSource; notListed?: string[] }> {
     const endpoint = endpointNameOf(providerId);
-    if (endpoint === null) return this.#currentModels(providerId);
+    if (endpoint === null) {
+      const local = this.#config?.providers?.llamacpp;
+      if (providerId === "llamacpp" && local?.enabled) {
+        if (!opts?.configuredOnly) {
+          try {
+            const listed = await fetchListedModels(
+              { baseURL: local.baseUrl, apiKey: local.apiKey, headers: {} },
+              this.#endpointFetch,
+            );
+            return {
+              models: listed.filter((model) => model.chat).map(({ id }) => ({
+                value: id,
+                displayName: id.split("/").pop() || id,
+              })),
+              live: true,
+            };
+          } catch {
+            // The server may be offline while a configured model is still useful.
+          }
+        }
+        if (local.model) return { models: [{ value: local.model, displayName: local.model.split("/").pop() || local.model }], live: false };
+      }
+      return this.#currentModels(providerId);
+    }
     const { models, live, source, notListed } = opts?.configuredOnly
       ? this.#endpointCatalog.configured(endpoint)
       : await this.#endpointCatalog.models(endpoint);
@@ -2623,7 +2646,7 @@ mcpHub: this.#mcpHub,
     // configure it. Anyone else sees its configured models, and nothing is asked of the server.
     const scopes = auth.scopes as string[];
     const configuredOnly =
-      endpointNameOf(provider) !== null &&
+      (provider === "llamacpp" || endpointNameOf(provider) !== null) &&
       ![SCOPES.SESSION_CREATE, SCOPES.SESSION_SEND, SCOPES.SETTINGS_READ].some((sc) => hasScope(scopes, sc));
     const { models, live } = await this.#pickableModels(provider, { configuredOnly });
     return { type: "models.list.result", requestId: msg.id, models, live, provider };
