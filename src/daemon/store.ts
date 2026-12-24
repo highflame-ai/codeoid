@@ -2506,7 +2506,15 @@ export class Store {
     }
   }
 
+  #closed = false;
+
+  /** The store was closed: a late timer (a retention sweep) has nothing to do. */
+  get closed(): boolean {
+    return this.#closed;
+  }
+
   close(): void {
+    this.#closed = true;
     this.#db.close();
   }
 }
