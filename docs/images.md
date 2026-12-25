@@ -70,6 +70,9 @@ A tool's images are left out when codeoid changed its output:
 - when a `tool_result` hook rewrote the output.
 
 Codeoid can remove a secret from text, but it can't remove one from an image.
+Where the tool runs inside the backend's own MCP client (Codex, opencode,
+Claude through a server codeoid connects for it), the tool's text says
+`[image withheld: the result held a secret]` in place of each image instead.
 
 An exported session (a share pack) carries no tool images, only how many
 were left out. Importing a bundle drops any images in it.
