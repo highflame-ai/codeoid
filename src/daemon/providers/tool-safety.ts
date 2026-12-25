@@ -8,6 +8,7 @@
 import { BLACKBOARD_MCP_SERVER_NAME } from "../blackboard/mcp-http.js";
 import { MEMORY_MCP_SERVER_NAME } from "../memory/mcp-http.js";
 import { MEMORY_TOOL_NAMES } from "../memory/tools.js";
+import { OPEN_PULL_REQUEST_TOOL, PULL_REQUEST_STATUS_TOOL } from "../sandbox/pull-request-tools.js";
 import { REQUEST_DIRECTORY_TOOL, SANDBOX_MCP_SERVER_NAME } from "../sandbox/request-directory.js";
 import { FLEET_READ_TOOLS, FLEET_TOOL_PREFIX } from "../../protocol/types.js";
 
@@ -76,6 +77,11 @@ export function isRequestDirectoryTool(name: string): boolean {
   return SANDBOX_TOOL_PREFIXES.some((p) => name === `${p}${REQUEST_DIRECTORY_TOOL}`);
 }
 
+/** The sandbox's `open_pull_request`, as a backend that names MCP tools does (the ACP ones give a kind only, and ask): the session decides it (its own card where one is due), so no gate card asks first. A saved deny rule still refuses it. */
+export function isOpenPullRequestTool(name: string): boolean {
+  return SANDBOX_TOOL_PREFIXES.some((p) => name === `${p}${OPEN_PULL_REQUEST_TOOL}`);
+}
+
 export function isSafeTool(name: string): boolean {
   if (SAFE_TOOLS.has(name)) return true;
   for (const prefix of MEMORY_TOOL_PREFIXES) {
@@ -84,7 +90,8 @@ export function isSafeTool(name: string): boolean {
     }
   }
   for (const prefix of SANDBOX_TOOL_PREFIXES) {
-    if (name.startsWith(prefix)) return name.slice(prefix.length) === REQUEST_DIRECTORY_TOOL;
+    // A pull request's status is a read, of a repository the owner connected for agents.
+    if (name.startsWith(prefix)) return name.slice(prefix.length) === REQUEST_DIRECTORY_TOOL || name.slice(prefix.length) === PULL_REQUEST_STATUS_TOOL;
   }
   for (const prefix of BLACKBOARD_TOOL_PREFIXES) {
     if (name.startsWith(prefix)) {

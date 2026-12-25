@@ -40,11 +40,29 @@ export async function fetchMcpConnections(): Promise<void> {
   }
 }
 
+/** What the owner allows a connection besides operating their sessions: each off unless ticked. */
+export interface ConnectionPermissions {
+  autonomous: boolean;
+  git: boolean;
+  unsandboxed: boolean;
+}
+
 /** Approve the sign-in showing `code`. Throws with the daemon's reason (no such code, expired). */
-export async function approveMcpConnection(code: string, autonomous: boolean): Promise<McpConnectionInfo> {
+export async function approveMcpConnection(code: string, allow: ConnectionPermissions): Promise<McpConnectionInfo> {
   const id = newRequestId();
   const res = await getClient().request<McpConnectionsApproveResultMsg>(
-    { type: "mcp.connections.approve", id, code, ...(autonomous ? { autonomous: true } : {}) },
+    { type: "mcp.connections.approve", id, code, ...(allow.autonomous ? { autonomous: true } : {}), ...(allow.git ? { git: true } : {}), ...(allow.unsandboxed ? { unsandboxed: true } : {}) },
+    { waitForResult: (m) => (m.type === "mcp.connections.approve.result" && m.requestId === id ? m : undefined) },
+  );
+  await fetchMcpConnections();
+  return res.connection;
+}
+
+/** Change what a live connection may do; what isn't named stays. Throws with the daemon's reason. */
+export async function permitMcpConnection(connectionId: string, change: { git?: boolean; unsandboxed?: boolean }): Promise<McpConnectionInfo> {
+  const id = newRequestId();
+  const res = await getClient().request<McpConnectionsApproveResultMsg>(
+    { type: "mcp.connections.permit", id, connectionId, ...change },
     { waitForResult: (m) => (m.type === "mcp.connections.approve.result" && m.requestId === id ? m : undefined) },
   );
   await fetchMcpConnections();

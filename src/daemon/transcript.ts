@@ -172,6 +172,8 @@ export interface TranscriptMeta {
   sandbox?: SessionSandboxSetting;
   /** Made with a delegated token: none of the owner's git connections (docs/git-gateway-design.md). */
   createdByDelegate?: boolean;
+  /** The `/mcp/control` connection that made it: git is its to use while that connection's owner allows it (docs/git-gateway-design.md §12). */
+  createdByConnection?: string;
   /** A dispatch worker: its autonomous mode is the fleet's, so its pushes ask the owner (docs/git-gateway-design.md). */
   fleetAutonomy?: boolean;
   sessionId: string;

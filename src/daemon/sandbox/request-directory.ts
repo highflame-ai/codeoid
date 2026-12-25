@@ -16,11 +16,15 @@
  * mount a URL (Codex, the Gemini CLI, opencode). A token there is one
  * session's, minted for it and revoked with it: there is no parameter naming
  * a session.
+ *
+ * The same server carries `open_pull_request` and `pull_request_status`
+ * (pull-request-tools.ts) for a session that has a remote to open one on.
  */
 
 import { randomUUID } from "node:crypto";
 import { createSdkMcpServer, tool, type McpSdkServerConfigWithInstance } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
+import { OPEN_PULL_REQUEST_ARGS, OPEN_PULL_REQUEST_TOOL, PULL_REQUEST_STATUS_ARGS, PULL_REQUEST_STATUS_TOOL, PULL_REQUEST_TOOLS, type PullRequestHandler, runPullRequestTool } from "./pull-request-tools.js";
 import { DEFAULT_MCP_PROTOCOL_VERSION, ok, rpcErr, tokenFrom, type JsonRpcMessage, type JsonRpcResponse } from "../mcp/jsonrpc-http.js";
 
 export const SANDBOX_MCP_SERVER_NAME = "codeoid_sandbox";
@@ -67,8 +71,11 @@ function clean(input: Record<string, unknown>): RequestDirectoryInput | string {
   return { path, reason };
 }
 
-/** The tool as an in-process MCP server bound to one session (Claude; Qwen's SDK takes the same shape). */
-export function buildSandboxMcpServer(sessionId: string, handle: RequestDirectoryHandler): McpSdkServerConfigWithInstance {
+/**
+ * The tool as an in-process MCP server bound to one session (Claude; Qwen's SDK takes the same shape), with the
+ * pull request tools when the session has a remote to open one on.
+ */
+export function buildSandboxMcpServer(sessionId: string, handle: RequestDirectoryHandler, pullRequests?: PullRequestHandler): McpSdkServerConfigWithInstance {
   const request = tool(
     REQUEST_DIRECTORY_TOOL,
     REQUEST_DIRECTORY_DESCRIPTION,
@@ -82,13 +89,23 @@ export function buildSandboxMcpServer(sessionId: string, handle: RequestDirector
       return { content: [{ type: "text" as const, text }] };
     },
   );
-  return createSdkMcpServer({ name: SANDBOX_MCP_SERVER_NAME, version: "0.1.0", tools: [request] });
+  const text = async (name: string, args: unknown, run: PullRequestHandler) => ({ content: [{ type: "text" as const, text: await runPullRequestTool(name, args, run) }] });
+  const describe = (name: string): string => PULL_REQUEST_TOOLS.find((t) => t.name === name)?.description ?? "";
+  const pulls = pullRequests
+    ? [
+        tool(OPEN_PULL_REQUEST_TOOL, describe(OPEN_PULL_REQUEST_TOOL), OPEN_PULL_REQUEST_ARGS, (args) => text(OPEN_PULL_REQUEST_TOOL, args, pullRequests)),
+        tool(PULL_REQUEST_STATUS_TOOL, describe(PULL_REQUEST_STATUS_TOOL), PULL_REQUEST_STATUS_ARGS, (args) => text(PULL_REQUEST_STATUS_TOOL, args, pullRequests)),
+      ]
+    : [];
+  return createSdkMcpServer({ name: SANDBOX_MCP_SERVER_NAME, version: "0.1.0", tools: [request, ...pulls] });
 }
 
 /** What a session hands a URL-mounting backend. */
 export interface SandboxMcpMount {
   url: string;
   token: string;
+  /** Whether the pull request tools are among its tools now: a backend that keeps a mount's tool list mounts it again when this changes. */
+  pullRequests?: boolean;
 }
 
 /** The tool's input as JSON Schema (the HTTP endpoint's `tools/list`, pi's bridge). */
@@ -102,13 +119,16 @@ export const REQUEST_DIRECTORY_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
 };
 
-/** The daemon's `/mcp/sandbox` endpoint: one token per session, `request_directory` its one tool. */
+/** The daemon's `/mcp/sandbox` endpoint: one token per session; `request_directory`, and the pull request tools for a session that has them. */
 export class SandboxMcpHttp {
   readonly #tokens = new Map<string, string>();
   readonly #handle: RequestDirectoryHandler;
+  readonly #pullRequests: (sessionId: string) => PullRequestHandler | undefined;
 
-  constructor(handle: RequestDirectoryHandler) {
+  /** `pullRequests`: a session's handler for the pull request tools, or undefined when it has no remote to open one on (asked per call). */
+  constructor(handle: RequestDirectoryHandler, pullRequests: (sessionId: string) => PullRequestHandler | undefined = () => undefined) {
     this.#handle = handle;
+    this.#pullRequests = pullRequests;
   }
 
   /** A token scoped to `sessionId`: the scope of every call made with it. */
@@ -174,9 +194,11 @@ export class SandboxMcpHttp {
       case "ping":
         return ok(id, {});
       case "tools/list":
-        return ok(id, { tools: [{ name: REQUEST_DIRECTORY_TOOL, description: REQUEST_DIRECTORY_DESCRIPTION, inputSchema: REQUEST_DIRECTORY_SCHEMA }] });
+        return ok(id, { tools: [{ name: REQUEST_DIRECTORY_TOOL, description: REQUEST_DIRECTORY_DESCRIPTION, inputSchema: REQUEST_DIRECTORY_SCHEMA }, ...(this.#pullRequests(sessionId) ? PULL_REQUEST_TOOLS : [])] });
       case "tools/call": {
         const name = msg.params?.name;
+        const pulls = name === OPEN_PULL_REQUEST_TOOL || name === PULL_REQUEST_STATUS_TOOL ? this.#pullRequests(sessionId) : undefined;
+        if (pulls && typeof name === "string") return ok(id, { content: [{ type: "text", text: await runPullRequestTool(name, msg.params?.arguments, pulls) }], isError: false });
         if (name !== REQUEST_DIRECTORY_TOOL) return ok(id, { content: [{ type: "text", text: `Unknown tool: ${String(name)}` }], isError: true });
         const input = clean((msg.params?.arguments ?? {}) as Record<string, unknown>);
         const text = typeof input === "string" ? input : await this.#handle(sessionId, input).catch((e) => `Refused: ${e instanceof Error ? e.message : String(e)}`);

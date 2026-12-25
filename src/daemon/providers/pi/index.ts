@@ -19,7 +19,8 @@
  *   - `get_commands` → codeoid `session.commands` (slash passthrough)
  */
 
-import { REQUEST_DIRECTORY_DESCRIPTION, REQUEST_DIRECTORY_SCHEMA, REQUEST_DIRECTORY_TOOL_FQ, type RequestDirectoryInput } from "../../sandbox/request-directory.js";
+import { PULL_REQUEST_TOOLS, type PullRequestHandler, runPullRequestTool } from "../../sandbox/pull-request-tools.js";
+import { REQUEST_DIRECTORY_DESCRIPTION, REQUEST_DIRECTORY_SCHEMA, REQUEST_DIRECTORY_TOOL_FQ, type RequestDirectoryInput, SANDBOX_MCP_SERVER_NAME } from "../../sandbox/request-directory.js";
 import type { McpTenant } from "../../mcp/oauth.js";
 import { randomUUID } from "node:crypto";
 import { AsyncQueue } from "../../async-queue.js";
@@ -98,6 +99,8 @@ export interface PiProviderInit {
    * (sandbox/request-directory.ts): a bridge tool, as registry servers' are.
    */
   requestDirectory?: (input: RequestDirectoryInput) => Promise<string>;
+  /** The session's handler for the pull request tools (sandbox/pull-request-tools.ts); undefined: it has no remote to open one on. */
+  pullRequests?: () => PullRequestHandler | undefined;
   /**
    * This session's account for the backend, resolved when the process is
    * spawned (accounts.ts); null = the daemon's own login. Throws when the
@@ -148,6 +151,7 @@ export class PiProvider implements SessionProvider {
   #mcpRegistry: McpServerView | null;
   #mcpHub: McpHub | null;
   readonly #requestDirectory: ((input: RequestDirectoryInput) => Promise<string>) | null;
+  readonly #pullRequests: () => PullRequestHandler | undefined;
 
   #proc: PiRpcProcess | null = null;
   #bridgeReady = false;
@@ -185,6 +189,7 @@ export class PiProvider implements SessionProvider {
     this.#mcpRegistry = init.mcpRegistry ?? null;
     this.#mcpHub = init.mcpHub ?? null;
     this.#requestDirectory = init.requestDirectory ?? null;
+    this.#pullRequests = init.pullRequests ?? (() => undefined);
   }
 
   /**
@@ -821,6 +826,7 @@ export class PiProvider implements SessionProvider {
     const own: BridgeMcpTool[] = this.#requestDirectory
       ? [{ name: REQUEST_DIRECTORY_TOOL_FQ, description: REQUEST_DIRECTORY_DESCRIPTION, parameters: REQUEST_DIRECTORY_SCHEMA }]
       : [];
+    if (this.#pullRequests()) own.push(...PULL_REQUEST_TOOLS.map((t) => ({ name: `mcp__${SANDBOX_MCP_SERVER_NAME}__${t.name}`, description: t.description, parameters: t.inputSchema })));
     const view = this.#mcpToolsView();
     if (!view || !view.hasServers()) return own;
     const handles = await view.handles();
@@ -843,6 +849,12 @@ export class PiProvider implements SessionProvider {
         const path = typeof p.args?.path === "string" ? p.args.path : "";
         const reason = typeof p.args?.reason === "string" ? p.args.reason : "";
         reply(!path || !reason ? "Refused: give the directory's absolute path and why you need it." : await ask({ path, reason }).catch((e) => `Refused: ${e instanceof Error ? e.message : String(e)}`));
+        return;
+      }
+      const pull = PULL_REQUEST_TOOLS.find((t) => p.name === `mcp__${SANDBOX_MCP_SERVER_NAME}__${t.name}`);
+      if (pull) {
+        const run = this.#pullRequests();
+        reply(run ? await runPullRequestTool(pull.name, p.args, run) : "Refused: this session has no remote to open a pull request on (any more).");
         return;
       }
     }

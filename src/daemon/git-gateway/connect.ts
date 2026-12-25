@@ -44,6 +44,11 @@ export function connectionId(owner: string, url: string): string {
   return createHash("sha256").update(`${owner}\0${url}`).digest("hex");
 }
 
+/** Where a connection's credential for GitHub's API is kept, beside its git one: there only when its owner connected it for pull requests. */
+export function apiCredentialId(id: string): string {
+  return `${id}#api`;
+}
+
 /** The https credentials of connections, in a 0600 file of the daemon's (as accounts.json is). */
 export class GitCredentials {
   readonly #file: string;

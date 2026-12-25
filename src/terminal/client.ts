@@ -481,7 +481,7 @@ export class TerminalClient {
   }
 
   /** The git gateway's connections (docs/git-gateway-design.md): connect, disconnect or list the caller's. */
-  async sandboxGitConnect(action: "connect" | "disconnect" | "list", o: { url?: string; path?: string; remote?: string; token?: string }): Promise<void> {
+  async sandboxGitConnect(action: "connect" | "disconnect" | "list", o: { url?: string; path?: string; remote?: string; token?: string; pullRequests?: boolean; apiToken?: string }): Promise<void> {
     const resp = await this.#request({ type: "sandbox.git_connect", id: randomUUID(), action, ...o });
     if (resp.type !== "response.ok") {
       this.#printError(resp);
@@ -489,11 +489,11 @@ export class TerminalClient {
       process.exitCode = 1;
       return;
     }
-    const data = resp.data as { connections?: Array<{ url: string; kind: string; auth: string; connectedAt: number }>; url?: string; kind?: string; auth?: string; via?: string; removed?: boolean };
+    const data = resp.data as { connections?: Array<{ url: string; kind: string; auth: string; connectedAt: number; pullRequestsAs?: string }>; pullRequestsAs?: string; url?: string; kind?: string; auth?: string; via?: string; removed?: boolean };
     if (action === "list") {
       const list = data.connections ?? [];
       if (list.length === 0) console.log("No remote is connected for agents. Connect one: codeoid sandbox git connect [dir]");
-      for (const c of list) console.log(`  ${sanitizeTerminalOutput(c.url)}  ${c.kind}, ${c.auth === "ssh" ? "your ssh key" : c.auth === "token" ? "a token" : "your git credential"}  (since ${new Date(c.connectedAt).toISOString().slice(0, 10)})`);
+      for (const c of list) console.log(`  ${sanitizeTerminalOutput(c.url)}  ${c.kind}, ${c.auth === "ssh" ? "your ssh key" : c.auth === "token" ? "a token" : "your git credential"}${c.pullRequestsAs ? `, pull requests as ${sanitizeTerminalOutput(c.pullRequestsAs)}` : ""}  (since ${new Date(c.connectedAt).toISOString().slice(0, 10)})`);
       return;
     }
     if (action === "disconnect") {
@@ -504,6 +504,11 @@ export class TerminalClient {
     console.log(`Connected: agents in your sandboxed sessions may fetch from ${sanitizeTerminalOutput(data.url ?? "")} and push branches of their own, with ${how}.`);
     if (data.via) console.log(`  As your ssh config says now: ${sanitizeTerminalOutput(data.via)} (taken once, as data; later changes to your ssh config don't apply until you connect again).`);
     console.log("  Never a protected branch (sandbox.push.protectedBranches: main and master unless you set it) or the remote's default branch; no force push, no deletes, no tags. In guarded mode you're asked for each push.");
+    if (data.pullRequestsAs) console.log(`  They may also open pull requests there from the branches they push, as ${sanitizeTerminalOutput(data.pullRequestsAs)}, and read their checks. Nothing merges, closes or comments.`);
+    else if (o.pullRequests) {
+      console.error("  They may NOT open pull requests there: the daemon is older than this command. Update and restart it, then connect again.");
+      process.exitCode = 1;
+    }
     console.log("  A pushed branch runs the repository's CI as that branch defines it, with the CI's secrets.");
     if (process.platform === "linux") console.log("  On Linux, Claude's own sandbox can't let in one unix socket alone: with a remote connected, its commands can reach the other unix sockets they can see (local database sockets stay hidden).");
   }

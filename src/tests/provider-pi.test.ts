@@ -440,6 +440,28 @@ describe("PiProvider – memory tools (#178 Phase 4)", () => {
     await engine.close();
   });
 
+  it("the pull request tools run through the bridge while the session has them, and refuse once it hasn't", async () => {
+    let has = true;
+    const asked: unknown[] = [];
+    const open = async (call: unknown) => {
+      asked.push(call);
+      return "Opened #7";
+    };
+    const p = new PiProvider({
+      sessionId: "sess-pi", initialBackingId: "sess-pi", command: fakePi, store, workspaceId: "ws_pi",
+      requestDirectory: async () => "ok",
+      pullRequests: () => (has ? open : undefined),
+    });
+    provider = p;
+    const said = async () => (await collect(p.runTurn(turnOpts("pr-tool please")).events)).flatMap((e) => (e.type === "text_done" ? [e.content] : [])).join("");
+    expect(await said()).toContain("PR:Opened #7");
+    expect(asked).toEqual([expect.objectContaining({ kind: "open", branch: "b", title: "t" })]);
+    has = false;
+    expect(await said()).toContain("PR:Refused: this session has no remote");
+    expect(asked.length).toBe(1);
+    await p.teardown();
+  });
+
   it("routes a bridge external-MCP call to the daemon hub and returns the tool result", async () => {
     const raw = (p: Partial<RawMcpServerConfig>): RawMcpServerConfig =>
       ({ args: [], env: {}, headers: {}, trust: "prompt", scope: "session", enabled: true, native: false, ...p }) as RawMcpServerConfig;

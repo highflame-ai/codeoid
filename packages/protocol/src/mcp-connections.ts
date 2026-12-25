@@ -27,6 +27,10 @@ export interface McpConnectionInfo {
   scopes: string[];
   /** May put a session it starts in autonomous mode (sandboxed). */
   autonomous: boolean;
+  /** Sessions it makes may use the git remotes their owner connected: fetch, push branches of their own, open pull requests. Absent from an older daemon. */
+  git?: boolean;
+  /** May prompt its owner's autonomous sessions that no enforced sandbox holds: whatever it asks there runs as the owner on that machine. Absent from an older daemon. */
+  unsandboxed?: boolean;
   createdAt: number;
   lastUsedAt: number | null;
 }
@@ -53,6 +57,22 @@ export interface McpConnectionsApproveMsg {
   code: string;
   /** Let it start sessions in autonomous mode (only where the session's OS sandbox runs). */
   autonomous?: boolean;
+  /** Let sessions it makes use the git remotes the owner connected. */
+  git?: boolean;
+  /** Let it prompt the owner's autonomous sessions that no enforced sandbox holds. Needs `autonomous`. */
+  unsandboxed?: boolean;
+}
+
+/**
+ * Change what a live connection may do: a permission not named stays as it is, one set to false stops at once.
+ * Replies `mcp.connections.approve.result` with the connection as it is now.
+ */
+export interface McpConnectionsPermitMsg {
+  type: "mcp.connections.permit";
+  id: string;
+  connectionId: string;
+  git?: boolean;
+  unsandboxed?: boolean;
 }
 
 export interface McpConnectionsApproveResultMsg {
