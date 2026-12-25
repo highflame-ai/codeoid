@@ -110,3 +110,26 @@ describe("backends hand their images over", () => {
     expect(ev).toMatchObject({ type: "tool_complete", output: "shot", images: [{ data: IMAGES.png, mediaType: "image/png" }] });
   });
 });
+
+describe("codex", () => {
+  it("an MCP result's image is an image, never base64 in its output", async () => {
+    const { extractItemOutput } = await import("../daemon/providers/codex/index.js");
+    const item = { type: "mcpToolCall", result: { content: [{ type: "text", text: "shot" }, { type: "image", data: IMAGES.png, mimeType: "image/png" }] } };
+    expect(extractItemOutput(item)).toBe("shot\n[image]");
+    expect(toolCompleteImages(item.result).images).toEqual([{ data: IMAGES.png, mediaType: "image/png" }]);
+    // Without images, as before.
+    expect(extractItemOutput({ type: "mcpToolCall", result: { content: [{ type: "text", text: "x" }] } })).toContain('"text":"x"');
+  });
+});
+
+describe("decompression bombs", () => {
+  it("refuses an image whose header claims a size too big to decode, or gives none", () => {
+    const bomb = Buffer.from(IMAGES.png, "base64");
+    bomb.writeUInt32BE(30_000, 16); // IHDR width
+    bomb.writeUInt32BE(30_000, 20); // IHDR height
+    const noSize = Buffer.from(IMAGES.png, "base64").subarray(0, 12); // signature only
+    const r = admitToolImages([{ data: bomb.toString("base64") }, { data: noSize.toString("base64") }, { data: IMAGES.gif }]);
+    expect(r.images.map((i) => i.mediaType)).toEqual(["image/gif"]);
+    expect(r.omitted).toBe(2);
+  });
+});

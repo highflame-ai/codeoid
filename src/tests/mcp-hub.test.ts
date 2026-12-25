@@ -122,6 +122,18 @@ describe("McpHub — streamable-HTTP", () => {
     hub.closeAll();
   });
 
+  it("drops a result's images when its secret scrub changed the text (an image can't be scrubbed)", async () => {
+    const hub = new McpHub({ daemonEnv: DAEMON_ENV });
+    const s = spec({ name: "remote", transport: { kind: "http", url: HTTP_URL, headers: {}, bearerTokenEnv: "TOK" } });
+    hub.setResultScrub((t) => t);
+    expect((await hub.callTool(s, "shot", {}, SCOPE)).images?.length).toBe(1);
+    hub.setResultScrub((t) => t.replace("captured", "‹secret›"));
+    const res = await hub.callTool(s, "shot", {}, SCOPE);
+    expect(res.text).toBe("‹secret›");
+    expect(res.images).toBeUndefined();
+    hub.closeAll();
+  });
+
   it("returns isError when the bearer is missing (fails closed, no wedge)", async () => {
     const hub = new McpHub({ daemonEnv: { PATH: process.env.PATH, HOME: process.env.HOME } }); // no TOK
     const s = spec({ name: "remote", transport: { kind: "http", url: HTTP_URL, headers: {}, bearerTokenEnv: "TOK" } });

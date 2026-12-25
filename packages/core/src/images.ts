@@ -225,3 +225,20 @@ export function describeToolImages(
   const more = omitted > 0 && names.length > 0 ? ` (+${omitted} not shown)` : omitted > 0 ? " (not shown)" : "";
   return `${head}${shown}${more}${names.length > 0 ? " — open the web UI to see them" : ""}`;
 }
+
+/** Most pixels an image may declare and still be drawn (decoded, ~200 MB of RGBA). */
+export const MAX_IMAGE_PIXELS = 50_000_000;
+/** Longest side an image may declare and still be drawn. */
+export const MAX_IMAGE_SIDE = 16_384;
+
+/**
+ * True when a declared pixel size is safe for a browser to decode: known,
+ * within MAX_IMAGE_SIDE per side and MAX_IMAGE_PIXELS in all. A few MiB of
+ * PNG or WebP can declare a size that decodes to gigabytes.
+ */
+export function drawableSize(width: number | undefined, height: number | undefined): boolean {
+  return (
+    typeof width === "number" && typeof height === "number" &&
+    width > 0 && height > 0 && width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE && width * height <= MAX_IMAGE_PIXELS
+  );
+}

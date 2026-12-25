@@ -176,15 +176,24 @@ export async function openFilePath(sessionId: string, path: string): Promise<voi
     error: null,
   });
   try {
-    const id = newRequestId();
-    const result = await getClient().request<FsReadResultMsg>(
-      { type: "fs.read", id, sessionId, path, ...(hasImageExtension(path) ? { maxBytes: IMAGE_READ_MAX_BYTES } : {}) },
-      {
-        waitForResult: (m) =>
-          m.type === "fs.read.result" && m.requestId === id ? m : undefined,
-        timeoutMs: 15_000,
-      },
-    );
+    const read = async (maxBytes?: number) => {
+      const id = newRequestId();
+      return getClient().request<FsReadResultMsg>(
+        { type: "fs.read", id, sessionId, path, ...(maxBytes ? { maxBytes } : {}) },
+        {
+          waitForResult: (m) =>
+            m.type === "fs.read.result" && m.requestId === id ? m : undefined,
+          timeoutMs: 15_000,
+        },
+      );
+    };
+    let result = await read(hasImageExtension(path) ? IMAGE_READ_MAX_BYTES : undefined);
+    // An image under another name, cut at the default cap: read it again whole.
+    if (result.truncated && result.mimeType && !hasImageExtension(path) && result.size <= IMAGE_READ_MAX_BYTES) {
+      const cur = openFile();
+      if (!cur || cur.sessionId !== sessionId || cur.path !== path) return;
+      result = await read(IMAGE_READ_MAX_BYTES);
+    }
     // Race protection: if the user opened another file mid-flight, drop
     // this stale response.
     const cur = openFile();

@@ -14,8 +14,8 @@ image, not as text:
   between fit and 1:1.
 - The toolbar shows the image's size in pixels and the current zoom.
 - A checkerboard behind the image shows where it is transparent.
-- Images up to 10 MiB are shown. A larger one says it is too large. Use
-  `codeoid open` to save it instead.
+- Images up to 10 MiB and 50 megapixels are shown. A larger one says it is
+  too large. Use `codeoid open` to save it instead.
 
 The type is judged from the file's bytes, not its name. A `.png` that holds
 text opens as text, and an image with no extension still opens as an image.
@@ -32,9 +32,18 @@ thumbnail. Examples are a browser screenshot from an MCP server, or an image
 file the agent read. Click the thumbnail to see it full size, with the same
 zoom controls. Esc closes it.
 
-This works on every backend whose tool results carry images: Claude, Codex
-(MCP tools), opencode, pi, the Gemini CLI, Qwen Code, and the MCP tools that
-codeoid runs itself for the OpenAI, Gemini and llama.cpp backends.
+Images show from these backends:
+
+- Claude, including the MCP servers codeoid connects for it.
+- Codex, from its MCP tools.
+- opencode and pi.
+- The MCP tools codeoid runs itself for the OpenAI, Gemini and llama.cpp
+  backends.
+
+The Gemini CLI and Qwen Code don't show images yet, because their tool
+results don't carry them: those CLIs pass a tool's result on as text only.
+Codeoid reads their results the same way as the other backends', so an image
+will show if a later version of either CLI sends one.
 
 To keep the transcript and the scrollback a reasonable size, these limits
 apply:
@@ -42,14 +51,25 @@ apply:
 - Each tool call keeps at most 4 images.
 - Each image can be at most 2 MiB.
 - All of a call's images together can be at most 4 MiB.
+- An image can be at most 16384 pixels on a side and 50 megapixels in all,
+  and its header must give its size. A small file can claim a size so large
+  that decoding it would crash the browser tab.
 
 The card says how many images it left out. Only PNG, JPEG, GIF and WebP
 images are kept, and their type is checked from their bytes.
 
-Images are not shown when codeoid withholds the tool's output, for example
-when a command printed credentials, or when a `tool_result` hook rewrote the
-output. Codeoid can remove a secret from text, but it can't remove one from an
-image.
+A tool's images are left out when codeoid changed its output:
+
+- when codeoid withholds the output, for example because a command printed
+  credentials;
+- when the secret scrubber found a secret in the output's text, since a
+  screenshot of the same page may show it;
+- when a `tool_result` hook rewrote the output.
+
+Codeoid can remove a secret from text, but it can't remove one from an image.
+
+An exported session (a share pack) carries no tool images, only how many
+were left out. Importing a bundle drops any images in it.
 
 Images are kept with the session's transcript, so they come back after you
 reload the page or restart the daemon. They are not added to the conversation

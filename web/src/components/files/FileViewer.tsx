@@ -11,7 +11,7 @@
 
 import { Component, Show, createEffect, createMemo, createResource, createSignal, on } from "solid-js";
 
-import { rasterDataUrl, svgDataUrl } from "@highflame/codeoid-core";
+import { drawableSize, rasterDataUrl, svgDataUrl } from "@highflame/codeoid-core";
 
 import { closeFile, openedFile } from "../../state/files";
 import { formatBytes, formatTokens } from "../../lib/format";
@@ -83,6 +83,11 @@ type View =
 
 function viewOf(f: NonNullable<ReturnType<typeof openedFile>>): View {
   if (f.mimeType && f.truncated) return { kind: "too-large" };
+  // A raster image is drawn only at a size a browser can decode safely (the
+  // daemon reads it from the header); a few MiB can declare gigapixels.
+  if (f.mimeType && f.mimeType !== "image/svg+xml" && !drawableSize(f.width, f.height)) {
+    return f.width && f.height ? { kind: "too-large" } : { kind: "binary" };
+  }
   if (f.mimeType === "image/svg+xml" && f.encoding === "utf-8" && f.content !== null) {
     return { kind: "image", src: svgDataUrl(f.content), svg: true };
   }
@@ -156,9 +161,12 @@ const Body: Component = () => {
       </Show>
       <Show when={view().kind === "too-large"}>
         <div class="flex h-full flex-col items-center justify-center gap-1 px-4 py-6 text-center text-fg-muted">
-          <p class="text-sm">Image too large to preview ({formatBytes(file()?.size ?? 0)}).</p>
+          <p class="text-sm">
+            Image too large to preview ({formatBytes(file()?.size ?? 0)}
+            <Show when={file()?.width && file()?.height}>, {file()!.width} × {file()!.height} px</Show>).
+          </p>
           <p class="text-xs text-fg-faint">
-            The viewer shows images up to 10 MiB. Open it with <code>codeoid open</code>.
+            The viewer shows images up to 10 MiB and 50 megapixels. Open it with <code>codeoid open</code>.
           </p>
         </div>
       </Show>

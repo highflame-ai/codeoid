@@ -13,6 +13,7 @@
 import {
   base64ByteLength,
   decodeBase64,
+  drawableSize,
   imageDimensions,
   sniffImageType,
 } from "@highflame/codeoid-core";
@@ -86,7 +87,8 @@ function imageOf(block: unknown): RawToolImage | null {
 /**
  * The images to record for one tool call, and how many were left out. Each
  * must be valid base64 of a PNG, JPEG, GIF or WebP (by its bytes) of at most
- * TOOL_IMAGE_MAX_BYTES; at most TOOL_IMAGE_MAX_COUNT are kept, within
+ * TOOL_IMAGE_MAX_BYTES, whose header gives a size a browser can safely decode
+ * (`drawableSize`); at most TOOL_IMAGE_MAX_COUNT are kept, within
  * TOOL_IMAGE_MAX_TOTAL_BYTES. `seen` is how many the result held (more than
  * `raw` when the extractor stopped carrying them).
  */
@@ -95,8 +97,9 @@ export function admitToolImages(raw: readonly RawToolImage[], seen = raw.length)
   let total = 0;
   for (const r of raw) {
     if (images.length >= TOOL_IMAGE_MAX_COUNT) break;
-    // Sized first, from the length alone: an oversized block is never scanned.
-    if (base64ByteLength(r.data) > TOOL_IMAGE_MAX_BYTES * 1.5) continue;
+    // Sized first, from the length alone (room for a wrapped encoding's line
+    // breaks): an oversized block is never scanned.
+    if (r.data.length > TOOL_IMAGE_MAX_BYTES * 2) continue;
     const data = r.data.replace(/\s+/g, "");
     if (data.length === 0 || data.length % 4 !== 0) continue;
     const bytes = base64ByteLength(data);
@@ -108,8 +111,10 @@ export function admitToolImages(raw: readonly RawToolImage[], seen = raw.length)
     if (!head) continue;
     const mediaType = sniffImageType(head);
     if (!mediaType) continue;
+    // A size that can't be read, or one too big to decode safely, isn't shown.
     const size = imageDimensions(head, mediaType);
-    images.push({ mediaType, data, ...(size ? { width: size.width, height: size.height } : {}) });
+    if (!size || !drawableSize(size.width, size.height)) continue;
+    images.push({ mediaType, data, width: size.width, height: size.height });
     total += bytes;
   }
   return { images, omitted: Math.max(0, seen - images.length) };
@@ -120,4 +125,18 @@ export function toolCompleteImages(content: unknown): { images?: RawToolImage[];
   const { images, count } = toolResultImages(content);
   if (count === 0) return {};
   return { images, ...(count > images.length ? { imagesSeen: count } : {}) };
+}
+
+/**
+ * A message with its tool card's images taken out, counted in
+ * `imagesOmitted`. A share pack carries none (nothing in one can scrub an
+ * image), and an imported bundle's are dropped the same way, so images only
+ * ever enter a transcript through `admitToolImages`.
+ */
+export function withoutToolImages<M extends { tool?: { state: unknown } }>(msg: M): M {
+  const state = msg.tool?.state as { phase?: string; images?: unknown; imagesOmitted?: unknown } | undefined;
+  if (!state || state.phase !== "completed" || state.images === undefined) return msg;
+  const { images, imagesOmitted, ...rest } = state;
+  const dropped = (Array.isArray(images) ? images.length : 0) + (typeof imagesOmitted === "number" && imagesOmitted > 0 ? imagesOmitted : 0);
+  return { ...msg, tool: { ...msg.tool!, state: { ...rest, ...(dropped > 0 ? { imagesOmitted: dropped } : {}) } } };
 }

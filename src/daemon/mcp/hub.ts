@@ -229,7 +229,11 @@ export class McpHub {
     }
     try {
       const result = await withTimeout(client.callTool(tool, args, scope), this.#timeoutMs, `${spec.name}/${tool}`);
-      return this.#scrubResult && !spec.builtin ? { ...result, text: this.#scrubResult(result.text) } : result;
+      if (!this.#scrubResult || spec.builtin) return result;
+      const text = this.#scrubResult(result.text);
+      if (text === result.text || !result.images) return { ...result, text };
+      // A secret in the text: the result's images may show it, and nothing can scrub an image.
+      return { text, isError: result.isError };
     } catch (e) {
       if (e instanceof McpServerWantsSignIn && spec.transport.kind === "http") {
         this.markNeedsSignIn(spec.transport.url, scope.tenant);

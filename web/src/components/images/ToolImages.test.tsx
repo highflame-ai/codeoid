@@ -33,13 +33,14 @@ describe("ToolImages", () => {
           { mediaType: "image/png", data: btoa("<svg onload=alert(1)>") },
           { mediaType: "image/jpeg", data: IMAGES.gif },
         ]}
-        omitted={2}
+        omitted={1}
       />
     ));
     const imgs = r.container.querySelectorAll("img");
     expect(imgs.length).toBe(1);
     expect(imgs[0]!.getAttribute("src")).toBe(`data:image/png;base64,${IMAGES.png}`);
-    expect(r.getByText(/2 more images not shown/)).toBeTruthy();
+    // One the daemon left out, two refused here.
+    expect(r.getByText(/3 more images not shown/)).toBeTruthy();
   });
 
   it("renders nothing without images", () => {

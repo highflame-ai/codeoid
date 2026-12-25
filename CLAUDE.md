@@ -632,8 +632,10 @@ PNG/JPEG/GIF/WebP always base64, with `mimeType` and the header's pixel size) an
 document `image/svg+xml` (sent as text). The web shows every image only through `<img>` with a `data:` URL built
 from re-checked bytes (`rasterDataUrl`, `svgDataUrl`), never SVG as markup. Image blocks in a tool result (every
 backend's shape: `toolResultImages`, src/daemon/tool-images.ts) ride `tool_complete.images` unjudged; Session admits
-them (`admitToolImages`: sniffed type, `TOOL_IMAGE_MAX_*` caps) onto `ToolCompletedState.images` only when the
-output's verdict is keep and no tool_result hook rewrote it. They are never in the canonical history or memory.
+them (`admitToolImages`: sniffed type, `TOOL_IMAGE_MAX_*` caps, a header size within `drawableSize`) onto
+`ToolCompletedState.images` only when the output's verdict is keep, the secret scrub left its text unchanged and no
+tool_result hook rewrote it (the hub drops a result's images when its scrub changed the text). They are never in the
+canonical history, memory or a share pack (`withoutToolImages`, also on import).
 `codeoid open` (src/terminal/open-file.ts) hands only a sniffed raster image to the OS opener, under a name it makes.
 
 Routines (`src/daemon/routines/`, docs/routines.md) run sessions on a schedule

@@ -1560,7 +1560,7 @@ program
   .description("Show a file from a session's workdir: an image (PNG, JPEG, GIF, WebP) in your system's viewer; any file with --output or --stdout")
   .option("-o, --output <path>", "save a copy here instead of opening it")
   .option("--stdout", "write the file's bytes to stdout")
-  .option("-f, --force", "with --output, replace a file already there")
+  .option("-f, --force", "with --output, replace a file already there; with --stdout, write to a terminal too")
   .action(async (session: string, file: string, o: { output?: string; stdout?: boolean; force?: boolean }) => {
     if (o.output && o.stdout) {
       console.error("--output and --stdout don't go together");

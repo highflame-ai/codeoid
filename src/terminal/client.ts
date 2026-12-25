@@ -994,6 +994,13 @@ export class TerminalClient {
       console.error(`Note: ${S(resp.path)} isn't valid UTF-8 text; the copy has U+FFFD where its other bytes were.`);
     }
     if (opts.stdout) {
+      // The agent wrote these bytes: on a terminal they could be escape
+      // sequences (a clipboard write, a title). Pipe them, or say --force.
+      if (process.stdout.isTTY && opts.force !== true) {
+        console.error("Not writing a file's raw bytes to a terminal: pipe it somewhere, or add --force.");
+        process.exitCode = 1;
+        return;
+      }
       process.stdout.write(resultBytes(resp));
       return;
     }

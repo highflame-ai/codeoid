@@ -22,7 +22,7 @@ test("an image in the workdir opens as an image, zooms, and an SVG never runs it
   const fit = await img.evaluate((el) => {
     const r = el.getBoundingClientRect();
     const box = el.parentElement!.getBoundingClientRect();
-    return { w: r.width, h: r.height, boxW: box.width, natural: (el as HTMLImageElement).naturalWidth };
+    return { w: r.width, h: r.height, boxW: box.width, natural: (el as unknown as { naturalWidth: number }).naturalWidth };
   });
   expect(fit.natural).toBe(1280);
   expect(fit.w).toBeLessThanOrEqual(fit.boxW + 0.5);
@@ -46,11 +46,11 @@ test("an image in the workdir opens as an image, zooms, and an SVG never runs it
   const svg = pane.getByRole("img", { name: "icon.svg" });
   await expect(svg).toBeVisible();
   expect(await svg.getAttribute("src")).toMatch(/^data:image\/svg\+xml;base64,/);
-  expect(await page.evaluate(() => (window as { __svgRan?: boolean }).__svgRan)).toBeUndefined();
+  expect(await page.evaluate(() => (globalThis as { __svgRan?: boolean }).__svgRan)).toBeUndefined();
   expect(await page.locator("aside script, aside svg circle").count()).toBe(0);
   await pane.getByRole("button", { name: "source" }).click();
   await expect(pane).toContainText("window.__svgRan = true");
-  expect(await page.evaluate(() => (window as { __svgRan?: boolean }).__svgRan)).toBeUndefined();
+  expect(await page.evaluate(() => (globalThis as { __svgRan?: boolean }).__svgRan)).toBeUndefined();
 });
 
 test("a screenshot a tool returned shows on its card and opens full size", async ({ page, codeoid }) => {
@@ -120,7 +120,7 @@ test("codeoid open saves an image or any file, and won't hand an SVG to the syst
   expect(readFileSync(svgCopy, "utf8")).toBe(EVIL_SVG);
 
   // Outside the workdir is refused by the daemon, as for the web UI.
-  const escape = await codeoid.cli("open", "files", "../../etc/passwd", "--output", join(codeoid.root, "x"));
-  expect(escape.code).toBe(1);
-  expect(escape.output).toMatch(/escapes session workdir|no such path/);
+  const outside = await codeoid.cli("open", "files", "../../etc/passwd", "--output", join(codeoid.root, "x"));
+  expect(outside.code).toBe(1);
+  expect(outside.output).toMatch(/escapes session workdir|no such path/);
 });

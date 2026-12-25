@@ -53,6 +53,17 @@ describe("FileViewer images", () => {
     expect(r.queryByText(/preview not available/)).toBeNull();
   });
 
+  it("reads an image under another name again, whole, when the default cap cut it", async () => {
+    clientRequestMock.mockImplementation(async (msg) => ({
+      type: "fs.read.result", requestId: msg.id, path: msg.path, content: IMAGES.png, encoding: "base64",
+      size: 2 * 1024 * 1024, mimeType: "image/png", width: 3, height: 2, truncated: msg.maxBytes === undefined,
+    }));
+    const r = render(() => <FileViewer />);
+    await openFilePath("s1", "shot");
+    expect(clientRequestMock.mock.calls.map((c) => c[0].maxBytes)).toEqual([undefined, IMAGE_READ_MAX_BYTES]);
+    await waitFor(() => expect(r.container.querySelector("img")).not.toBeNull());
+  });
+
   it("asks for the default cap for a file that isn't named as an image", async () => {
     serve({ content: "hello", encoding: "utf-8", size: 5 });
     render(() => <FileViewer />);

@@ -9,7 +9,7 @@
  * `<embed>` or `<iframe>`, and never open its URL as a page.
  */
 
-import { Component, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js";
+import { Component, Show, createEffect, createSignal, on, onCleanup } from "solid-js";
 
 /** Zoom steps the +/− buttons walk through (1 = actual pixels). */
 const ZOOM_STEPS = [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];
@@ -65,14 +65,19 @@ const ImageViewer: Component<{
   };
   // The pane or window resizing changes what "fit" scales to: keep the shown
   // zoom true to what is drawn.
-  onMount(() => {
-    if (typeof ResizeObserver === "undefined" || !img) return;
-    const ro = new ResizeObserver(() => {
-      if (mode() === "fit") measureFit();
-    });
-    ro.observe(img);
-    onCleanup(() => ro.disconnect());
-  });
+  // Watches whichever <img> is mounted (a new one after a failed decode).
+  const ro =
+    typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(() => {
+          if (mode() === "fit") measureFit();
+        });
+  onCleanup(() => ro?.disconnect());
+  const setImg = (el: HTMLImageElement) => {
+    if (img) ro?.unobserve(img);
+    img = el;
+    ro?.observe(el);
+  };
 
   return (
     <div class="flex h-full min-h-0 flex-col">
@@ -127,7 +132,7 @@ const ImageViewer: Component<{
           onDblClick={() => setMode(mode() === "fit" ? 1 : "fit")}
         >
           <img
-            ref={img}
+            ref={setImg}
             src={props.src}
             alt={props.alt}
             draggable={false}

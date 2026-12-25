@@ -153,6 +153,16 @@ describe("tool images on the transcript", () => {
     expect(state!.imagesOmitted).toBe(2);
   });
 
+  test("an output the secret scrubber changed shows no image, only the count", async () => {
+    const token = "ghp_" + "Zx9Qw3Er5Ty7Ui1Op2As4Df6Gh8Jk0Lz3Xc5V";
+    script = [[...call("t1", "mcp__browser__snapshot", {}, { output: `page shows ${token}`, images: [{ data: IMAGES.png }] }), done]];
+    const { id } = await run();
+    const [state] = completedStates(id);
+    expect(state!.output).not.toContain(token);
+    expect(state!.images).toBeUndefined();
+    expect(state!.imagesOmitted).toBe(1);
+  });
+
   test("an output withheld for printing credentials shows no image", async () => {
     script = [[...call("t1", "Bash", { command: "gh auth token" }, { output: "unshaped-secret-1234567", images: [{ data: IMAGES.png }] }), done]];
     const { id } = await run();

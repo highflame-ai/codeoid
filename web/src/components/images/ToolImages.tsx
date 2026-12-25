@@ -8,7 +8,7 @@
 
 import { Component, For, Show, createMemo } from "solid-js";
 
-import { rasterDataUrl } from "@highflame/codeoid-core";
+import { drawableSize, rasterDataUrl } from "@highflame/codeoid-core";
 import type { ToolImage } from "../../protocol/types";
 import { openImageLightbox } from "./ImageLightbox";
 
@@ -16,12 +16,14 @@ const ToolImages: Component<{ images?: ToolImage[]; omitted?: number; toolName: 
   // Checked once per image list, not on every render.
   const shown = createMemo(() =>
     (props.images ?? []).flatMap((img, i) => {
-      const src = rasterDataUrl(img.data, img.mediaType);
+      const src = drawableSize(img.width, img.height) ? rasterDataUrl(img.data, img.mediaType) : null;
       return src ? [{ src, img, alt: `${props.toolName} image ${i + 1}` }] : [];
     }),
   );
+  // Left out by the daemon, plus any this check refused.
+  const omitted = () => (props.omitted ?? 0) + (props.images?.length ?? 0) - shown().length;
   return (
-    <Show when={shown().length > 0 || (props.omitted ?? 0) > 0}>
+    <Show when={shown().length > 0 || omitted() > 0}>
       <div class="flex flex-wrap items-end gap-2" data-testid="tool-images">
         <For each={shown()}>
           {(s) => (
@@ -47,9 +49,9 @@ const ToolImages: Component<{ images?: ToolImage[]; omitted?: number; toolName: 
             </button>
           )}
         </For>
-        <Show when={(props.omitted ?? 0) > 0}>
+        <Show when={omitted() > 0}>
           <span class="text-[11px] text-fg-faint">
-            {props.omitted} more {props.omitted === 1 ? "image" : "images"} not shown (too large or not a PNG, JPEG, GIF or WebP)
+            {omitted()} more {omitted() === 1 ? "image" : "images"} not shown (too large or not a PNG, JPEG, GIF or WebP)
           </span>
         </Show>
       </div>
