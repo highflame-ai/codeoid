@@ -8,8 +8,9 @@
  * inside.
  *
  * Read responses are UTF-8 by default; binary files (NUL byte detected
- * within the first 4 KiB) come back base64-encoded with
- * `encoding: "base64"` so frontends can decide whether to render them.
+ * within the first 4 KiB, or a PNG/JPEG/GIF/WebP signature) come back
+ * base64-encoded with `encoding: "base64"` so frontends can decide whether
+ * to render them. Images carry `mimeType` (and a raster one its pixel size).
  *
  * Hard ceilings:
  *   - List: 5 000 entries returned per call (truncate with no marker —
@@ -23,6 +24,8 @@
 import { promises as fs, realpathSync, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+import { hasSvgExtension, imageDimensions, looksLikeSvg, sniffImageType } from "@highflame/codeoid-core";
 
 import { getConfigDir } from "../config.js";
 import type {
@@ -314,18 +317,28 @@ export async function handleFsRead(
     );
   }
 
-  const isBinary = looksBinary(buf);
+  // An image is judged from its bytes, never its name: a raster one always
+  // goes as base64 (a JPEG or GIF can lack a NUL in its first 4 KiB, and as
+  // UTF-8 its bytes would be mangled); an SVG is a `.svg` name over an `<svg>`
+  // document, sent as text and shown by the client only as an image.
+  const raster = sniffImageType(buf);
+  const isBinary = raster !== null || looksBinary(buf);
+  const text = isBinary ? null : buf.toString("utf-8");
+  const svg = text !== null && hasSvgExtension(relative) && looksLikeSvg(text);
+  const size = raster ? imageDimensions(buf, raster) : null;
   const language = detectLanguage(relative);
 
   return {
     type: "fs.read.result",
     requestId: msg.id,
     path: relative,
-    content: isBinary ? buf.toString("base64") : buf.toString("utf-8"),
+    content: text ?? buf.toString("base64"),
     encoding: isBinary ? "base64" : "utf-8",
     size: stat.size,
     truncated,
     ...(language ? { language } : {}),
+    ...(raster ? { mimeType: raster } : svg ? { mimeType: "image/svg+xml" as const } : {}),
+    ...(size ? { width: size.width, height: size.height } : {}),
   };
 }
 
@@ -616,6 +629,7 @@ const EXT_TO_LANG: Record<string, string> = {
   dockerfile: "dockerfile",
   ini: "ini",
   xml: "xml",
+  svg: "xml",
   vue: "vue",
   svelte: "svelte",
   lua: "lua",

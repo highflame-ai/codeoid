@@ -1556,6 +1556,20 @@ program
   });
 
 program
+  .command("open <session> <file>")
+  .description("Show a file from a session's workdir: an image (PNG, JPEG, GIF, WebP) in your system's viewer; any file with --output or --stdout")
+  .option("-o, --output <path>", "save a copy here instead of opening it")
+  .option("--stdout", "write the file's bytes to stdout")
+  .option("-f, --force", "with --output, replace a file already there")
+  .action(async (session: string, file: string, o: { output?: string; stdout?: boolean; force?: boolean }) => {
+    if (o.output && o.stdout) {
+      console.error("--output and --stdout don't go together");
+      process.exit(1);
+    }
+    await withClient((c) => c.openSessionFile(session, file, o));
+  });
+
+program
   .command("interrupt <session>")
   .description("Interrupt a running agent")
   .action(async (session: string) => {

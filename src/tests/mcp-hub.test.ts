@@ -59,6 +59,7 @@ const httpServer = Bun.serve({
     if (msg.method === "tools/call") {
       const name = msg.params?.name;
       if (name === "slow") await new Promise((r) => setTimeout(r, 300));
+      if (name === "shot") return ok({ content: [{ type: "text", text: "captured" }, { type: "image", data: "R0lGODlh", mimeType: "image/gif" }], isError: false });
       return ok({ content: [{ type: "text", text: name === "ping" ? `pong:${JSON.stringify(msg.params?.arguments ?? {})}` : "slept" }], isError: false });
     }
     return Response.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "nope" } });
@@ -108,6 +109,16 @@ describe("McpHub — streamable-HTTP", () => {
     const res = await hub.callTool(s, "ping", { a: 1 }, SCOPE);
     expect(res.isError).toBe(false);
     expect(res.text).toBe('pong:{"a":1}');
+    expect(res.images).toBeUndefined();
+    hub.closeAll();
+  });
+
+  it("keeps a result's image blocks beside its text, for the transcript", async () => {
+    const hub = new McpHub({ daemonEnv: DAEMON_ENV });
+    const s = spec({ name: "remote", transport: { kind: "http", url: HTTP_URL, headers: {}, bearerTokenEnv: "TOK" } });
+    const res = await hub.callTool(s, "shot", {}, SCOPE);
+    expect(res.text).toBe("captured");
+    expect(res.images).toEqual([{ data: "R0lGODlh", mediaType: "image/gif" }]);
     hub.closeAll();
   });
 

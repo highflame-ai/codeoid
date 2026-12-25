@@ -4,6 +4,7 @@
  * Uses Bun's native WebSocket (no ws dependency).
  */
 
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { approvalSandboxLine, formatToolRisk, mcpRefreshSummary, modeSummary, sandboxSummary } from "@highflame/codeoid-core";
@@ -35,6 +36,7 @@ import { formatEvidence } from "./evidence-format.js";
 import { type PendingDialog, parseDialogAnswer } from "./dialog.js";
 import { formatRewind, parseUndoArgs } from "./rewind.js";
 import { awaitingApproval, compareSettled, formatCompare } from "./compare.js";
+import { OPEN_MAX_BYTES, openerCommand, planOpen, resultBytes, saveBytes, writeTempImage } from "./open-file.js";
 
 // ── Stream rendering (pure, exported for tests) ───────────────────────────────
 
@@ -959,6 +961,66 @@ export class TerminalClient {
     }
   }
 
+  /**
+   * `codeoid open` — fetch a file from the session's workdir through the
+   * daemon and show it: a raster image in the system's viewer (open-file.ts
+   * says why nothing else goes there), or any file saved / written to stdout.
+   */
+  async openSessionFile(
+    sessionIdOrName: string,
+    file: string,
+    opts: { output?: string; stdout?: boolean; force?: boolean } = {},
+  ): Promise<void> {
+    const sessionId = await this.#resolveSession(sessionIdOrName);
+    if (!sessionId) {
+      process.exitCode = 1;
+      return;
+    }
+    // A 10 MiB read is ~14 MB of base64 on the wire: give it longer than the default.
+    const resp = await this.#request({ type: "fs.read", id: randomUUID(), sessionId, path: file, maxBytes: OPEN_MAX_BYTES }, 120_000);
+    if (resp.type !== "fs.read.result") {
+      this.#printError(resp);
+      process.exitCode = 1;
+      return;
+    }
+    if ((opts.output || opts.stdout) && resp.truncated) {
+      console.error(`${S(resp.path)} is ${resp.size} bytes, more than the ${OPEN_MAX_BYTES / (1024 * 1024)} MiB the daemon reads.`);
+      process.exitCode = 1;
+      return;
+    }
+    // The daemon sends a file without NUL bytes as text: one that isn't valid
+    // UTF-8 then arrives with replacement characters, not its own bytes.
+    if ((opts.output || opts.stdout) && resp.encoding === "utf-8" && resp.content.includes("\uFFFD")) {
+      console.error(`Note: ${S(resp.path)} isn't valid UTF-8 text; the copy has U+FFFD where its other bytes were.`);
+    }
+    if (opts.stdout) {
+      process.stdout.write(resultBytes(resp));
+      return;
+    }
+    if (opts.output) {
+      try {
+        await saveBytes(opts.output, resultBytes(resp), opts.force === true);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        console.error(code === "EEXIST" ? `${opts.output} already exists (--force replaces it).` : `Couldn't write ${opts.output}: ${(err as Error).message}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`Saved ${S(resp.path)} to ${opts.output} (${resp.size} bytes).`);
+      return;
+    }
+    const plan = planOpen(resp);
+    if (plan.kind === "refuse") {
+      console.error(S(plan.reason));
+      process.exitCode = 1;
+      return;
+    }
+    const tmp = await writeTempImage(plan);
+    const argv = openerCommand(process.platform, tmp);
+    const opened = argv ? await launchDetached(argv) : false;
+    console.log(opened ? `Opened ${S(resp.path)} (${tmp}).` : `No viewer to open it with here; the image is at ${tmp}.`);
+  }
+
   /** `codeoid mcp refresh` — apply Claude's current MCP config to a session (#395). */
   async mcpRefresh(sessionIdOrName: string): Promise<void> {
     const sessionId = await this.#resolveSession(sessionIdOrName);
@@ -1704,4 +1766,20 @@ export function workstreamSummary(ws: SessionInfo["workstream"]): string | undef
     : ws.source === "migrated" ? `from its folder${ws.matchedBy ? ` (${ws.matchedBy})` : ""}`
     : ws.source;
   return `workstream: ${label} — ${how}${ws.orphaned ? " — no longer configured: move it to another workstream" : ""}`;
+}
+
+/** Start a viewer and leave it running; false when it couldn't be started. */
+function launchDetached(argv: string[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: "ignore" });
+      child.once("error", () => resolve(false));
+      child.once("spawn", () => {
+        child.unref();
+        resolve(true);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
 }

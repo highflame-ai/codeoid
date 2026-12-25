@@ -268,7 +268,14 @@ export async function executeMcpToolCall(
   // throwing path in tools.call still returns a string result, never a crash.
   try {
     const res = await deps.tools.call(toolName, (verdict.updatedInput ?? args) as Record<string, unknown>);
-    deps.emit({ type: "tool_complete", sdkToolUseId: toolId, output: res.text, success: !res.isError });
+    deps.emit({
+      type: "tool_complete",
+      sdkToolUseId: toolId,
+      output: res.text,
+      success: !res.isError,
+      ...(res.images ? { images: res.images } : {}),
+      ...(res.imagesSeen !== undefined ? { imagesSeen: res.imagesSeen } : {}),
+    });
     return res.text;
   } catch (e) {
     const msg = `Error calling ${toolName}: ${e instanceof Error ? e.message : String(e)}`;

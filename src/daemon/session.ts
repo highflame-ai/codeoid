@@ -135,6 +135,7 @@ import {
 import type { Store } from "./store.js";
 import type { AgentIdentityManager } from "./agent-identity.js";
 import { ScrollbackBuffer } from "./scrollback.js";
+import { admitToolImages } from "./tool-images.js";
 import { reconcileResumedMessage } from "./resume-reconcile.js";
 import type { TranscriptEntry, TranscriptFileMark, TranscriptStore } from "./transcript.js";
 import { canonicalFromTranscript, turnIndexFromHistory } from "./canonical-restore.js";
@@ -11483,10 +11484,19 @@ export class Session {
             const settled = cancelled
               ? { ...cancelled, ...(cancelled.message === undefined && typeof output === "string" && output !== "" ? { message: output } : {}) }
               : null;
+            // Images the tool returned, shown on its card: only with an output
+            // kept as it came — a withheld one (a credential) or one a
+            // tool_result hook rewrote (a redaction) shows none, since
+            // nothing can scrub an image.
+            const shown = !settled && verdict === "keep" && !hooked && event.images?.length
+              ? admitToolImages(event.images, event.imagesSeen ?? event.images.length)
+              : null;
             const completedState = (settled ?? {
               phase: "completed",
               success: event.success,
               output,
+              ...(shown && shown.images.length > 0 ? { images: shown.images } : {}),
+              ...(shown && shown.omitted > 0 ? { imagesOmitted: shown.omitted } : {}),
             }) as unknown as ToolState;
             this.#scrollback.updateMessage(msgId, (m) => {
               const sm = m as SessionMessage;

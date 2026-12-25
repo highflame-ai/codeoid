@@ -1,15 +1,22 @@
 /**
  * Right-pane file viewer. Read-only. Renders shiki-highlighted source
- * for text files; binary files surface their size + a "binary preview
- * not available" message. The pane animates in (via the parent grid
+ * for text files and images (PNG, JPEG, GIF, WebP, SVG) as images with
+ * zoom; other binary files surface their size + a "binary preview not
+ * available" message. The pane animates in (via the parent grid
  * `grid-template-columns` track transition) when `openedFile()` is non-null.
+ *
+ * An SVG is shown only through `<img>` (ImageViewer): an agent can write
+ * one with a `<script>` in it, and as an image nothing in it runs.
  */
 
-import { Component, Show, createResource } from "solid-js";
+import { Component, Show, createEffect, createMemo, createResource, createSignal, on } from "solid-js";
+
+import { rasterDataUrl, svgDataUrl } from "@highflame/codeoid-core";
 
 import { closeFile, openedFile } from "../../state/files";
-import { formatTokens } from "../../lib/format";
+import { formatBytes, formatTokens } from "../../lib/format";
 import { SHIKI_THEME, ensureLang } from "../../lib/shiki";
+import ImageViewer from "../images/ImageViewer";
 
 const FileViewer: Component = () => {
   return (
@@ -31,7 +38,9 @@ const FileViewer: Component = () => {
               </span>
             </Show>
             <span class="ml-auto font-mono text-[10px] text-fg-faint">
-              {file().size} bytes ≈ {formatTokens(Math.round(file().size / 4))} toks
+              <Show when={file().mimeType} fallback={<>{file().size} bytes ≈ {formatTokens(Math.round(file().size / 4))} toks</>}>
+                {formatBytes(file().size)}
+              </Show>
             </span>
             <button
               type="button"
@@ -62,12 +71,43 @@ const FileViewer: Component = () => {
   );
 };
 
+/**
+ * How the open file is shown: as an image (its `data:` URL, built from bytes
+ * checked here again), as an image too large to show whole, or as text.
+ */
+type View =
+  | { kind: "image"; src: string; svg: boolean }
+  | { kind: "too-large" }
+  | { kind: "text" }
+  | { kind: "binary" };
+
+function viewOf(f: NonNullable<ReturnType<typeof openedFile>>): View {
+  if (f.mimeType && f.truncated) return { kind: "too-large" };
+  if (f.mimeType === "image/svg+xml" && f.encoding === "utf-8" && f.content !== null) {
+    return { kind: "image", src: svgDataUrl(f.content), svg: true };
+  }
+  if (f.mimeType && f.mimeType !== "image/svg+xml" && f.encoding === "base64" && f.content !== null) {
+    const src = rasterDataUrl(f.content, f.mimeType);
+    if (src) return { kind: "image", src, svg: false };
+  }
+  return f.encoding === "base64" ? { kind: "binary" } : { kind: "text" };
+}
+
 const Body: Component = () => {
   const file = openedFile;
+  const view = createMemo(() => {
+    const f = file();
+    return f ? viewOf(f) : ({ kind: "text" } as View);
+  });
+  // An SVG can be read as source too (highlighted text — never markup).
+  const [svgSource, setSvgSource] = createSignal(false);
+  // Each file opens as an image again.
+  createEffect(on(() => file()?.path, () => setSvgSource(false), { defer: true }));
+  const showText = () => view().kind === "text" || (view().kind === "image" && (view() as { svg: boolean }).svg && svgSource());
   const [highlighted] = createResource(
     () => {
       const f = file();
-      return f && f.encoding === "utf-8" && f.content !== null
+      return f && showText() && f.encoding === "utf-8" && f.content !== null
         ? { content: f.content, language: f.language }
         : null;
     },
@@ -90,12 +130,47 @@ const Body: Component = () => {
     },
   );
 
+  const sourceToggle = () => (
+    <button
+      type="button"
+      class="rounded border border-border px-1.5 py-0.5 text-fg-muted hover:bg-bg"
+      onClick={() => setSvgSource(!svgSource())}
+      title={svgSource() ? "Show the SVG as an image" : "Show the SVG's source"}
+    >
+      {svgSource() ? "image" : "source"}
+    </button>
+  );
+
   return (
-    <div class="flex-1 overflow-auto">
-      <Show when={file()?.encoding === "base64"}>
+    <div class="flex min-h-0 flex-1 flex-col overflow-auto">
+      <Show when={view().kind === "image" && !showText() ? (view() as Extract<View, { kind: "image" }>) : null}>
+        {(v) => (
+          <ImageViewer
+            src={v().src}
+            alt={file()?.path ?? "image"}
+            {...(file()?.width ? { width: file()!.width! } : {})}
+            {...(file()?.height ? { height: file()!.height! } : {})}
+            {...(v().svg ? { extra: sourceToggle() } : {})}
+          />
+        )}
+      </Show>
+      <Show when={view().kind === "too-large"}>
+        <div class="flex h-full flex-col items-center justify-center gap-1 px-4 py-6 text-center text-fg-muted">
+          <p class="text-sm">Image too large to preview ({formatBytes(file()?.size ?? 0)}).</p>
+          <p class="text-xs text-fg-faint">
+            The viewer shows images up to 10 MiB. Open it with <code>codeoid open</code>.
+          </p>
+        </div>
+      </Show>
+      <Show when={view().kind === "binary"}>
         <BinaryPreview />
       </Show>
-      <Show when={file()?.encoding === "utf-8"}>
+      <Show when={showText()}>
+        <Show when={view().kind === "image"}>
+          <div class="flex items-center border-b border-border bg-bg-elev px-3 py-1 text-[11px]">
+            <span class="ml-auto">{sourceToggle()}</span>
+          </div>
+        </Show>
         <Show
           when={highlighted()}
           fallback={
@@ -116,7 +191,7 @@ const BinaryPreview: Component = () => (
   <div class="flex h-full flex-col items-center justify-center gap-1 px-4 py-6 text-center text-fg-muted">
     <p class="text-sm">Binary file — preview not available.</p>
     <p class="text-xs text-fg-faint">
-      Open in your shell with <code>open</code> or <code>xdg-open</code>.
+      Save a copy with <code>codeoid open &lt;session&gt; &lt;file&gt; --output &lt;path&gt;</code>.
     </p>
   </div>
 );

@@ -29,6 +29,7 @@
  *      the daemon's secrets. buildQwenEnv() blanks the rest — see its docs.
  */
 
+import { toolCompleteImages } from "../../tool-images.js";
 import type { McpTenant } from "../../mcp/oauth.js";
 import { allowedMcpNames } from "../acp/index.js";
 import { query, type Query, type SDKMessage, type SDKUserMessage } from "@qwen-code/sdk";
@@ -864,6 +865,7 @@ export function translateQwenMessage(
           sdkToolUseId: useId,
           output: extractToolResultText(block.content),
           success: block.is_error !== true,
+          ...toolCompleteImages(block.content),
         });
         const i = state.pendingTools.findIndex((p) => p.id === useId);
         if (i !== -1) state.pendingTools.splice(i, 1);

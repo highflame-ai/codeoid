@@ -5,6 +5,7 @@
  * without a subprocess.
  */
 
+import { toolCompleteImages } from "../../tool-images.js";
 import type { ProviderEvent } from "../interface.js";
 import type { PiFrame } from "./rpc.js";
 
@@ -89,6 +90,7 @@ export function translatePiEvent(frame: PiFrame): ProviderEvent[] {
           sdkToolUseId: toolCallId,
           output: piContentText(result?.content),
           success: frame.isError !== true,
+          ...toolCompleteImages(result?.content),
         },
       ];
     }

@@ -7,6 +7,7 @@ import { ctxWindowSeverity } from "@highflame/codeoid-core";
 export {
   ctxWindowSeverity,
   elapsedSince,
+  formatBytes,
   formatClock,
   formatCollaborationCost,
   formatCostUsd,

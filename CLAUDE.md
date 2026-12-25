@@ -230,6 +230,7 @@ codeoid new <n> [d]  # create session (workdir required unless --worktree); --mo
 codeoid attach <n>   # interactive attach (with scrollback replay)
 codeoid ui [--no-open]  # the web UI; local mode: a one-time link that signs a browser in (the page never carries the token)
 codeoid send <n> <m> # one-shot message
+codeoid open <n> <file> [--output <path> | --stdout] [--force]  # an image from its workdir in the system viewer (raster only, by bytes); any file saved (docs/images.md)
 codeoid interrupt <n>
 codeoid approve <n> [--deny] [--pick N | --id <approvalId>] [--yes]
 codeoid account ls|login <name>|add-key <name>|add-gateway|add-token|add-bedrock|default <name>|use <session> <name>|--follow-default|rm <name> [--backend <id>]  # accounts for every backend (docs/backend-accounts-design.md)
@@ -625,6 +626,15 @@ deny rules match words in order past options and are a best effort. The card's `
 (`#ruleOffer`), and `session.approve` `save` → `Session.saveApprovalRules`
 (owner's own token, rules worked out again from the gated input) before the
 approval settles; `approval_rules.*` in `SessionManager.#approvalRulesHandle`.
+
+Images (docs/images.md): `fs.read` judges an image from its bytes (`sniffImageType` in packages/core images.ts:
+PNG/JPEG/GIF/WebP always base64, with `mimeType` and the header's pixel size) and marks a `.svg` name over an `<svg>`
+document `image/svg+xml` (sent as text). The web shows every image only through `<img>` with a `data:` URL built
+from re-checked bytes (`rasterDataUrl`, `svgDataUrl`), never SVG as markup. Image blocks in a tool result (every
+backend's shape: `toolResultImages`, src/daemon/tool-images.ts) ride `tool_complete.images` unjudged; Session admits
+them (`admitToolImages`: sniffed type, `TOOL_IMAGE_MAX_*` caps) onto `ToolCompletedState.images` only when the
+output's verdict is keep and no tool_result hook rewrote it. They are never in the canonical history or memory.
+`codeoid open` (src/terminal/open-file.ts) hands only a sniffed raster image to the OS opener, under a name it makes.
 
 Routines (`src/daemon/routines/`, docs/routines.md) run sessions on a schedule
 or an API call. `RoutineService` owns the scheduler and runs; it reaches

@@ -46,6 +46,7 @@
  * history without pretending codeoid gated them.
  */
 
+import { toolCompleteImages } from "../../tool-images.js";
 import type { McpTenant } from "../../mcp/oauth.js";
 import { codexIsolationArgs, codexMountedNames } from "./isolation.js";
 import { randomUUID } from "node:crypto";
@@ -1303,6 +1304,8 @@ export class CodexProvider implements SessionProvider {
             sdkToolUseId: itemId,
             output: output || (status === "declined" ? "Declined — not run." : output),
             success: status === "completed",
+            // An MCP call's result: `{ content: [...] }`.
+            ...((item.type as string) === "mcpToolCall" ? toolCompleteImages(item.result) : {}),
             ...(exitCode !== undefined ? { exitCode } : {}),
             ...(durationMs !== undefined ? { durationMs } : {}),
           });

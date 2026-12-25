@@ -20,6 +20,7 @@
  * and recreated on the next call (simple reconnect — richer health/backoff is S6).
  */
 
+import { toolCompleteImages, type RawToolImage } from "../tool-images.js";
 import { StdioJsonRpcProcess } from "../providers/jsonrpc-stdio.js";
 import { memoryToolDefs, type MemoryToolContext } from "../memory/tools.js";
 import type { MemoryEngine } from "../memory/engine.js";
@@ -62,6 +63,9 @@ function deepStrings(v: unknown, fn: (s: string) => string, depth = 0): unknown 
 export interface McpCallResult {
   text: string;
   isError: boolean;
+  /** Image blocks the result held, for the transcript (tool-images.ts); never fed back as text. */
+  images?: RawToolImage[];
+  imagesSeen?: number;
 }
 
 interface McpClient {
@@ -661,7 +665,7 @@ interface RawTool {
   inputSchema?: unknown;
 }
 interface RawCallResult {
-  content?: Array<{ type?: string; text?: unknown }>;
+  content?: Array<{ type?: string; text?: unknown; data?: unknown; mimeType?: unknown }>;
   isError?: boolean;
 }
 
@@ -682,7 +686,7 @@ function normalizeCallResult(res: RawCallResult): McpCallResult {
     .filter((c) => typeof c === "object" && c !== null && (c.type === "text" || c.type === undefined))
     .map((c) => (typeof c.text === "string" ? c.text : ""))
     .join("");
-  return { text, isError: res?.isError === true };
+  return { text, isError: res?.isError === true, ...toolCompleteImages(content) };
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {

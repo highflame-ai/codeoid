@@ -17,6 +17,8 @@
 import { batch, createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 
+import { hasImageExtension } from "@highflame/codeoid-core";
+
 import { getClient, newRequestId } from "./connection";
 import type {
   FsEntry,
@@ -144,8 +146,19 @@ interface OpenFile {
   size: number;
   language?: string;
   truncated: boolean;
+  /** An image the viewer can show (the daemon judged it from its bytes). */
+  mimeType?: FsReadResultMsg["mimeType"];
+  width?: number;
+  height?: number;
   error: string | null;
 }
+
+/**
+ * Read cap for a file whose name says image: the daemon's ceiling, so a
+ * screenshot past the 1 MiB default still arrives whole. Other files keep the
+ * default; an image cut at the cap is shown as too large, never half-drawn.
+ */
+export const IMAGE_READ_MAX_BYTES = 10 * 1024 * 1024;
 
 const [openFile, setOpenFile] = createSignal<OpenFile | null>(null);
 
@@ -165,7 +178,7 @@ export async function openFilePath(sessionId: string, path: string): Promise<voi
   try {
     const id = newRequestId();
     const result = await getClient().request<FsReadResultMsg>(
-      { type: "fs.read", id, sessionId, path },
+      { type: "fs.read", id, sessionId, path, ...(hasImageExtension(path) ? { maxBytes: IMAGE_READ_MAX_BYTES } : {}) },
       {
         waitForResult: (m) =>
           m.type === "fs.read.result" && m.requestId === id ? m : undefined,
@@ -185,6 +198,9 @@ export async function openFilePath(sessionId: string, path: string): Promise<voi
       size: result.size,
       ...(result.language ? { language: result.language } : {}),
       truncated: result.truncated,
+      ...(result.mimeType ? { mimeType: result.mimeType } : {}),
+      ...(result.width ? { width: result.width } : {}),
+      ...(result.height ? { height: result.height } : {}),
       error: null,
     });
   } catch (err) {

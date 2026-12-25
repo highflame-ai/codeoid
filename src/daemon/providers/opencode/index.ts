@@ -33,6 +33,7 @@
  *     authoritative for files.
  */
 
+import { toolCompleteImages } from "../../tool-images.js";
 import { SANDBOX_MCP_SERVER_NAME, type SandboxMcpMount } from "../../sandbox/request-directory.js";
 import { join } from "node:path";
 import type { BackendHostFiles } from "../../sandbox/host-file-tools.js";
@@ -2531,6 +2532,7 @@ export class OpencodeProvider implements SessionProvider {
       sdkToolUseId: id,
       output: toolOutputText(d.content, success ? undefined : (d.error as OcError)),
       success,
+      ...toolCompleteImages(d.content),
       ...(typeof exit === "number" ? { exitCode: exit } : {}),
     });
     if (unasked && success && !ownRule) this.#ranUnasked(call!.name);
