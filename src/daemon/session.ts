@@ -175,7 +175,7 @@ import {
   type MemoryEngine,
   type MemoryMcpMount,
 } from "./memory/index.js";
-import { isElicitationTool, isRequestDirectoryTool, isSafeTool, isUnresolvedPathTool, roleDeniesTool } from "./providers/tool-safety.js";
+import { isElicitationTool, isOpenPullRequestTool, isRequestDirectoryTool, isSafeTool, isUnresolvedPathTool, roleDeniesTool } from "./providers/tool-safety.js";
 import type { PackActivation } from "./pipeline/index.js";
 import { McpRegistry } from "./mcp/registry.js";
 import { mcpSpecKey, SessionMcpView, type WorkdirReach } from "./mcp/session-view.js";
@@ -252,7 +252,8 @@ const NOT_STORED = "‹not stored›";
 import { ownerConfigProblem } from "./git-gateway/connect.js";
 import { redactCredentials, shownGitUrl, shownName } from "./git-gateway/text.js";
 import type { GitGatewaySpec } from "./sandbox/policy.js";
-import { REQUEST_DIRECTORY_SHORT_WAIT_MS, REQUEST_DIRECTORY_WAIT_MS, type RequestDirectoryInput, type SandboxMcpMount } from "./sandbox/request-directory.js";
+import { OPEN_PULL_REQUEST_TOOL, type PullRequestCall, type PullRequestHandler } from "./sandbox/pull-request-tools.js";
+import { REQUEST_DIRECTORY_SHORT_WAIT_MS, REQUEST_DIRECTORY_WAIT_MS, type RequestDirectoryInput, SANDBOX_MCP_SERVER_NAME, type SandboxMcpMount } from "./sandbox/request-directory.js";
 import {
   CLAUDE_PROVIDER_ID,
   findModel,
@@ -463,6 +464,22 @@ export interface FleetCardTarget {
   confirm?: { workdir: string; workstream?: string; revision: string; conflict?: string; asks: string[] };
 }
 
+/** `open_pull_request` as rules name it (and the backends that name MCP tools). */
+const OPEN_PULL_REQUEST_TOOL_FQ = `mcp__${SANDBOX_MCP_SERVER_NAME}__${OPEN_PULL_REQUEST_TOOL}`;
+
+/** The most of a pull request's description its card shows. */
+const PULL_REQUEST_CARD_BODY = 3_000;
+
+/** What a session asks of the manager about the owner's git, besides the gateway itself (docs/git-gateway-design.md §11, §12). */
+export interface SessionGitHost {
+  /** Whether `connection` (a `/mcp/control` one) may use git: `ended` when it is no live one of `owner`'s. Asked on every use. */
+  connectionGit(connection: string, owner: Pick<AuthContext, "sub" | "accountId" | "projectId">): "allowed" | "off" | "ended";
+  /** Whether the session has a remote its agent could open a pull request on. */
+  canOpenPullRequests(sessionId: string): boolean;
+  /** Run a pull request tool's call for the session: the text its agent reads. */
+  pullRequest(sessionId: string, call: PullRequestCall): Promise<string>;
+}
+
 export interface SessionCreateOptions {
   name: string;
   workdir: string;
@@ -630,8 +647,12 @@ export interface SessionCreateOptions {
   sandboxCheckouts?: (sessionId: string) => OtherCheckout[];
   /** The session's git gateway (docs/git-gateway-design.md): what its sandbox is given; absent, none. */
   gitGateway?: (sessionId: string) => GitGatewaySpec | undefined;
-  /** Made with a delegated token (a resumed session: as its meta says). Such a session gets none of the owner's git access. */
+  /** What the session's connections and pull requests ask of the manager (docs/git-gateway-design.md §11, §12); absent, none. */
+  gitHost?: SessionGitHost;
+  /** Made with a delegated token (a resumed session: as its meta says). Such a session gets none of the owner's git access, unless {@link createdByConnection} may. */
   createdByDelegate?: boolean;
+  /** The `/mcp/control` connection that made it (a resumed session: as its meta says): its owner may have allowed it git. */
+  createdByConnection?: string;
   /**
    * Whether an autonomous initial mode is the owner's own choice (a push then needs no card): true only where the
    * creation says so (a loop or routine the owner started, a fork of a session whose autonomy was theirs). Anything
@@ -1216,6 +1237,11 @@ export class Session {
   readonly createdBy: string;
   /** Made with a delegated token: the owner's git connections aren't this session's to use. */
   readonly createdByDelegate: boolean;
+  /** The `/mcp/control` connection that made it, if one did (kept in the meta): its git access is that connection's, asked live. */
+  readonly createdByConnection: string | null;
+  /** The connection that chose the autonomous mode it is in now, if one did. */
+  #autonomousByConnection: string | null = null;
+  readonly #gitHost: SessionGitHost | null;
   /** Whether the session is autonomous by its owner's own choice (a fork carries it). */
   get autonomousIsOwners(): boolean {
     return this.#mode === "autonomous" && this.#autonomousByOwner;
@@ -2009,6 +2035,8 @@ export class Session {
     }
     this.createdBy = opts.auth.sub;
     this.createdByDelegate = opts.createdByDelegate ?? opts.auth.delegationDepth > 0;
+    this.createdByConnection = this.createdByDelegate ? (opts.createdByConnection ?? opts.auth.connection?.id ?? null) : null;
+    this.#gitHost = opts.gitHost ?? null;
     // The fleet's: said so (a resumed worker or child: `fleetAutonomy`), or autonomous at creation without the owner's word.
     this.#autonomyIsFleets = opts.autonomousByOwner === false || (opts.initialMode?.mode === "autonomous" && opts.autonomousByOwner !== true);
     this.#autonomousByOwner = opts.initialMode?.mode === "autonomous" ? opts.autonomousByOwner === true && !this.createdByDelegate : true;
@@ -2270,6 +2298,7 @@ export class Session {
         collaborationRole: this.collaborationRole,
         ...(this.workstreamAhead ? { workstream: this.workstreamAhead } : {}),
         createdByDelegate: this.createdByDelegate,
+        ...(this.createdByConnection ? { createdByConnection: this.createdByConnection } : {}),
         ...(this.#autonomyIsFleets ? { fleetAutonomy: true } : {}),
         madeByAgent: !this.#ownerIsPerson,
         // Fire-and-forget: saveMeta's write chain owns the failure log; an
@@ -2332,7 +2361,7 @@ export class Session {
       // provider when it next builds its server list.
       blackboardMcp: () => this.#blackboardMcp,
       // The sandbox's ask for a directory to write (sandbox/request-directory.ts): decided here, every backend.
-      ...(this.#sandbox ? { requestDirectory: (input: RequestDirectoryInput) => this.requestDirectory(input), sandboxMcp: () => this.#sandboxMcp?.(this.id) } : {}),
+      ...(this.#sandbox ? { requestDirectory: (input: RequestDirectoryInput) => this.requestDirectory(input), pullRequests: () => this.pullRequests(), sandboxMcp: () => this.#sandboxMcp?.(this.id) } : {}),
       mcpRegistry: this.#mcpView ?? this.#mcpRegistry,
       mcpHub: this.#mcpHub,
       fleet: this.#fleet,
@@ -3657,6 +3686,8 @@ export class Session {
     // Autonomous as the owner's own choice (their undelegated token, or the daemon's own) or someone else's.
     // The daemon's own re-arm (no sender) of a dispatch worker is still the fleet's.
     if (mode === "autonomous") this.#autonomousByOwner = sender ? sender.sub === this.createdBy && sender.delegationDepth === 0 : !this.#autonomyIsFleets;
+    // A connection's choice, on its own owner's session: its pushes go unasked only while that owner allows it git.
+    this.#autonomousByConnection = mode === "autonomous" && sender?.sub === this.createdBy ? (sender.connection?.id ?? null) : null;
     this.#turnsRemaining = mode === "autonomous" ? maxTurns : undefined;
     // A fresh autonomous budget is a new attempt's: the spent flag is the old one's.
     if (mode === "autonomous") this.#budgetExhausted = false;
@@ -5010,6 +5041,8 @@ export class Session {
   #preparingSends = 0;
   /** Bumped by every Stop, so a send queued before it knows it was stopped. */
   #stopGen = 0;
+  /** Moves on at every stop of what runs, one that keeps queued sends (a routine's) included: {@link stopWatch}. */
+  #stops = 0;
   /**
    * True while a send is queued or still preparing its turn: the session
    * looks idle, but a turn is about to start. drain() counts this as work.
@@ -6542,6 +6575,7 @@ export class Session {
       if (!opts.keepQueuedSends) {
         this.#store.audit(sender.sub, "session.interrupt", this.id, "queued messages");
         this.#stopGen++;
+        this.#stops++;
       }
       return;
     }
@@ -6553,6 +6587,7 @@ export class Session {
     // — unless the caller already claimed its stop point (a rewind does, so
     // messages queued AFTER it survive).
     if (!opts.keepQueuedSends) this.#stopGen++;
+    this.#stops++;
     this.#pendingMidTurnCount = 0; // cancel pending mid-turn continuations
     // Finalize any in-flight streaming messages RIGHT NOW so the UI's live
     // region stops spinning on content the model won't finish emitting,
@@ -9364,7 +9399,9 @@ export class Session {
    * workspace (docs/sandbox.md, "Working across repositories"), as the
    * running sandbox has it, and how to ask for more: a write outside fails
    * with the OS's bare "Read-only file system". Changes only when a change
-   * of directories is applied (between turns), so the prefix stays stable.
+   * of directories is applied (between turns), so the prefix stays stable;
+   * and with what git may do ({@link #gitPromptLines}), never while
+   * background work runs, which a changed prompt would end with its query.
    */
   #sandboxDirsPromptAppend(): string | null {
     const sbx = this.#sandbox;
@@ -9380,15 +9417,31 @@ export class Session {
     if (added.length > 0) lines.push(`Besides the workspace, they can write ${added.map((d) => `${d}/`).join(", ")} (git structure and project settings there read-only, as in the workspace).`);
     if (this.#requestDirectoryMounted()) lines.push("To write in another directory, call the `request_directory` tool (path, reason). What it grants is writable from your next turn.");
     else lines.push("To write in another directory, ask the owner to add it (`/sandbox add <dir>`).");
-    if (sbx.runtime?.spec.gatewaySockets?.length && !this.gitAccessProblem("git-upload-pack")) {
+    lines.push(...this.#gitPromptLines());
+    return lines.join("\n");
+  }
+
+  /** What the agent is told of git and pull requests, as last worked out. */
+  #gitPrompt: string[] | null = null;
+
+  /** What git the running sandbox gives the agent. Kept as it was while background work runs: each request is judged live anyway. */
+  #gitPromptLines(): string[] {
+    if (this.#gitPrompt && this.#hasAgentBackgroundWork()) return this.#gitPrompt;
+    const lines: string[] = [];
+    const sbx = this.#sandbox;
+    if (sbx?.runtime?.spec.gatewaySockets?.length && !this.gitAccessProblem("git-upload-pack")) {
       const noPush = this.gitAccessProblem("git-receive-pack");
       lines.push(
         noPush
           ? `\`git fetch\` works for remotes the owner connected: codeoid reaches them for you with the owner's credentials (you never see them). Pushes are refused here: ${noPush}.`
           : `\`git fetch\` and \`git push\` work for remotes the owner connected: codeoid reaches them for you with the owner's credentials (you never see them). Commit, then push a branch of your own; pushes to ${this.gitProtectedBranches.join(", ") || "protected branches"} or the remote's default branch, force pushes, deletes and tags are refused, and the owner may be asked first.`,
       );
+      if (!noPush && this.pullRequests()) {
+        lines.push("For a branch you pushed, `open_pull_request` opens its pull request on GitHub as the owner, and `pull_request_status` reads its checks. There is no `gh` login here, and nothing merges for you.");
+      }
     }
-    return lines.join("\n");
+    this.#gitPrompt = lines;
+    return lines;
   }
 
   /**
@@ -9399,7 +9452,8 @@ export class Session {
     const sbx = this.#sandbox;
     if (!sbx || sbx.info?.state !== "on") return "this session's commands aren't sandboxed";
     if (this.#destroyed || this.#draining) return "the session is closing";
-    if (this.createdByDelegate) return "this session was made with a delegated token, or before codeoid recorded who made it: the owner's git connections aren't used for it (start a new session)";
+    const withheld = this.gitWithheld();
+    if (withheld) return withheld;
     // Its commands may write the owner's git or ssh config (a workspace that is the home): nothing of the owner's runs.
     const ownConfig = ownerConfigProblem(this.sandboxAgentWritable);
     if (ownConfig) return ownConfig;
@@ -9411,6 +9465,120 @@ export class Session {
     }
     if (role && push && role.write === false) return `role "${this.#pack?.roleName}" is read-only (write: false): it doesn't push`;
     return null;
+  }
+
+  /**
+   * Why the owner's git connections aren't this session's to use at all, or null: a delegated token made it, unless
+   * that was a `/mcp/control` connection its owner allows git (asked live: taken back, or the connection ended, it
+   * stops at once).
+   */
+  gitWithheld(): string | null {
+    if (!this.createdByDelegate) return null;
+    if (!this.createdByConnection) return "this session was made with a delegated token, or before codeoid recorded who made it: the owner's git connections aren't used for it (start a new session)";
+    const git = this.#connectionGit(this.createdByConnection);
+    if (git === "allowed") return null;
+    return git === "off"
+      ? `the connection that made this session isn't allowed to use the owner's git remotes: its owner can allow it (codeoid mcp connections permit ${this.createdByConnection} --git, or Settings → Connections)`
+      : "the connection that made this session has ended, and its use of the owner's git remotes with it (start a new session from the one connected now)";
+  }
+
+  /** Whether the owner allows this `/mcp/control` connection of theirs git, now. */
+  #connectionGit(connection: string): "allowed" | "off" | "ended" {
+    return this.#gitHost?.connectionGit(connection, { sub: this.createdBy, accountId: this.accountId, projectId: this.projectId }) ?? "ended";
+  }
+
+  /**
+   * Whether what the agent does with the owner's git goes without a card: autonomous mode, chosen by the owner
+   * themselves or by a connection they allow git. A delegated token otherwise (or the fleet that started a worker)
+   * doesn't decide what the owner's credentials do.
+   */
+  #gitUnasked(): boolean {
+    return this.#mode === "autonomous" && (this.#autonomousByOwner || (this.#autonomousByConnection !== null && this.#connectionGit(this.#autonomousByConnection) === "allowed"));
+  }
+
+  /**
+   * Whether what was decided for a push or a pull request still holds, for right before it goes: null, or why not. Its
+   * access; and, where nobody was `asked`, what made that so (the mode, or the connection's git, may have changed).
+   */
+  #gitStill(asked: boolean): string | null {
+    const problem = this.gitAccessProblem("git-receive-pack");
+    if (problem) return problem;
+    return asked || this.#gitUnasked() ? null : "the session stopped being autonomous meanwhile: try again, and the owner is asked";
+  }
+
+  /** The session's handler for the pull request tools (sandbox/pull-request-tools.ts), while it has a remote to open one on. */
+  pullRequests(): PullRequestHandler | undefined {
+    const host = this.#gitHost;
+    if (!host || this.gitAccessProblem("git-upload-pack") || !host.canOpenPullRequests(this.id)) return undefined;
+    return (call) => host.pullRequest(this.id, call);
+  }
+
+  /** From now on: whether the session was stopped (an interrupt, its end), for work the daemon does for its agent that a stop should end. */
+  stopWatch(): () => boolean {
+    const stops = this.#stops;
+    return () => this.#destroyed || this.#draining || stops !== this.#stops;
+  }
+
+  /** Text the agent wrote for others to read, with no secret codeoid knows or recognises in it. */
+  scrubForOthers(text: string): string {
+    return this.#scrubText(text);
+  }
+
+  /**
+   * The session's word on a pull request the daemon is about to open as the owner: as a push's
+   * ({@link decideGitPush}). The card shows where it goes, from whom, and its text.
+   */
+  async decidePullRequest(p: { repo: string; branch: string; sha: string; base: string; title: string; body: string; draft: boolean; as: string }): Promise<{ ok: true; still: () => string | null } | { refused: string }> {
+    const what = `${p.repo}: ${shownName(p.branch)} (${p.sha.slice(0, 12)}) -> ${shownName(p.base)} as ${p.as}`;
+    this.#store.audit(SYSTEM_IDENTITY.sub, "session.pull_request_ask", this.id, what.slice(0, 2000));
+    const problem = this.gitAccessProblem("git-receive-pack");
+    if (problem) return { refused: problem };
+    // The owner's saved deny rules, here too: a backend that never asks codeoid's gate (Codex in autonomous mode) gets this far.
+    const denied = (): string | null => {
+      const ruled = this.#ruleVerdict(OPEN_PULL_REQUEST_TOOL_FQ, { branch: p.branch, title: p.title }, null, undefined);
+      if (ruled?.kind !== "deny") return null;
+      this.#store.audit(SYSTEM_IDENTITY.sub, "session.rule_deny", this.id, `rule=${ruled.rule.id} scope=${ruled.rule.scope} tool=${OPEN_PULL_REQUEST_TOOL_FQ}`);
+      return ruleRefusalText(ruled.rule).replace(/\.$/, "");
+    };
+    const rule = denied();
+    if (rule) return { refused: rule };
+    if (this.#gitUnasked()) return { ok: true, still: () => this.#gitStill(false) ?? denied() };
+    let answeredBy: string | undefined;
+    const shownBody = p.body.length > PULL_REQUEST_CARD_BODY ? `${p.body.slice(0, PULL_REQUEST_CARD_BODY)}\n… (${p.body.length - PULL_REQUEST_CARD_BODY} more characters: the call in the transcript has them)` : p.body;
+    const visible = (text: string): string => text.split("\n").map(shownName).join("\n");
+    const answer = await this.requestUserInput(
+      {
+        method: "confirm",
+        title: `The agent opens a pull request on ${p.repo}`,
+        message: `"${shownName(this.name)}" opens a ${p.draft ? "draft " : ""}pull request on ${p.repo} as ${p.as}: ${shownName(p.branch)} (${p.sha.slice(0, 12)}) into ${shownName(p.base)}.\n\n${visible(p.title)}\n\n${visible(shownBody) || "(no description)"}`,
+        // Under every backend's limit on a tool call (opencode's is about a minute).
+        timeoutMs: this.#provider.id === "opencode" ? REQUEST_DIRECTORY_SHORT_WAIT_MS : REQUEST_DIRECTORY_WAIT_MS,
+      },
+      {
+        ownerOnly: true,
+        onAnswer: (sub) => {
+          answeredBy = sub;
+        },
+      },
+    );
+    if (answer.cancelled || answer.confirmed !== true) {
+      const why = answer.reason === "unattended" ? "nobody is there to approve it in this unattended run" : answer.cancelled ? `the owner didn't answer (${answer.reason ?? "closed"})` : "the owner declined";
+      this.#store.audit(answeredBy ?? SYSTEM_IDENTITY.sub, "session.pull_request_denied", this.id, `${what}: ${why}`.slice(0, 2000));
+      return { refused: why };
+    }
+    this.#store.audit(answeredBy ?? this.createdBy, "session.pull_request_approved", this.id, what.slice(0, 2000));
+    return { ok: true, still: () => this.#gitStill(true) ?? denied() };
+  }
+
+  /** What became of a pull request the agent asked for: audited, and said in the transcript. */
+  notePullRequest(e: { ok: boolean; detail: string }): void {
+    const detail = shownName(redactCredentials(e.detail));
+    this.#store.audit(SYSTEM_IDENTITY.sub, e.ok ? "session.pull_request_opened" : "session.pull_request_refused", this.id, detail.slice(0, 2000));
+    // Destroyed meanwhile: its transcript is gone, and stays so.
+    if (this.#destroyed) return;
+    const m = this.#makeMessage("info", e.ok ? `⬆ Opened ${detail}` : `⬆ The agent asked for a pull request: refused (${detail})`, SYSTEM_IDENTITY, undefined, undefined, { event: e.ok ? "sandbox.pull_request_opened" : "sandbox.pull_request_refused" });
+    this.#persistAndBuffer(m);
+    this.#broadcastRaw(m);
   }
 
   /** The owner's git connections changed: applied between turns (a process backend restarted then). */
@@ -9445,7 +9613,7 @@ export class Session {
         method: "confirm",
         title: `The agent's git reached for ${shownGitUrl(url)}`,
         ...(signal ? { signal } : {}),
-        message: `"${this.name}" ran git against ${shownGitUrl(url)}, which you haven't connected for agents.\n\nConnect it? Agents in your sandboxed sessions could then fetch from it, and push to branches of their own (never ${this.gitProtectedBranches.join(", ") || "a protected branch"} or its default branch, never a force push, a delete or a tag), with ${how}. Your credential stays with codeoid; the agent never sees it. A pushed branch runs the repository's CI as that branch defines it, with its secrets.`,
+        message: `"${shownName(this.name)}" ran git against ${shownGitUrl(url)}, which you haven't connected for agents.\n\nConnect it? Agents in your sandboxed sessions could then fetch from it, and push to branches of their own (never ${this.gitProtectedBranches.join(", ") || "a protected branch"} or its default branch, never a force push, a delete or a tag), with ${how}. Your credential stays with codeoid; the agent never sees it. A pushed branch runs the repository's CI as that branch defines it, with its secrets.`,
         timeoutMs: 100_000,
       },
       {
@@ -9465,20 +9633,18 @@ export class Session {
    * The session's word on a push the gateway checked: autonomous mode pushes; guarded and interactive ask the owner
    * (a card naming the branches, commits and URL), with an answer before the agent's git gives up waiting.
    */
-  async decideGitPush(push: { url: string; updates: ReadonlyArray<{ old: string; new: string; ref: string }> }, signal?: AbortSignal): Promise<{ ok: true } | { refused: string }> {
+  async decideGitPush(push: { url: string; updates: ReadonlyArray<{ old: string; new: string; ref: string }> }, signal?: AbortSignal): Promise<{ ok: true; still: () => string | null } | { refused: string }> {
     const what = push.updates.map((u) => `${shownName(u.ref.replace(/^refs\/heads\//, ""))} (${u.new.slice(0, 12)})`).join(", ");
     this.#store.audit(SYSTEM_IDENTITY.sub, "session.git_push_request", this.id, `${what} -> ${shownGitUrl(push.url)}`.slice(0, 2000));
     const problem = this.gitAccessProblem("git-receive-pack");
     if (problem) return { refused: problem };
-    // Autonomous mode lets a push go without a card only when the owner chose it: a delegated token that set it (or
-    // the fleet that started a worker) doesn't decide what the owner's credentials push.
-    if (this.#mode === "autonomous" && this.#autonomousByOwner) return { ok: true };
+    if (this.#gitUnasked()) return { ok: true, still: () => this.#gitStill(false) };
     let answeredBy: string | undefined;
     const answer = await this.requestUserInput(
       {
         method: "confirm",
         title: `The agent pushes ${push.updates.length === 1 ? shownName(push.updates[0]?.ref.replace(/^refs\/heads\//, "") ?? "") : `${push.updates.length} branches`}`,
-        message: `"${this.name}" pushes ${what} to ${shownGitUrl(push.url)} with your credentials. No force, no delete, no tags; checked already.\n\nThe branch runs the repository's CI as it defines it, with its secrets.`,
+        message: `"${shownName(this.name)}" pushes ${what} to ${shownGitUrl(push.url)} with your credentials. No force, no delete, no tags; checked already.\n\nThe branch runs the repository's CI as it defines it, with its secrets.`,
         timeoutMs: 100_000,
         // The agent's git gone (a tool's time limit, an interrupt): the card closes, and nothing is pushed.
         ...(signal ? { signal } : {}),
@@ -9496,7 +9662,7 @@ export class Session {
       return { refused: why };
     }
     this.#store.audit(answeredBy ?? this.createdBy, "session.git_push_approved", this.id, what.slice(0, 2000));
-    return { ok: true };
+    return { ok: true, still: () => this.#gitStill(true) };
   }
 
   /** What the git gateway did for this session: audited, and a push (or a refusal) said in the transcript. */
@@ -9636,6 +9802,12 @@ export class Session {
 
     // An ask itself (sandbox/request-directory.ts): the session decides it, so it never waits on a card first.
     if (isRequestDirectoryTool(toolName)) return true;
+    // So does opening a pull request (Session#decidePullRequest). It is an act, though, and spends autonomous budget
+    // as one: with none left the session is guarded from here, and that decision asks the owner.
+    if (isOpenPullRequestTool(toolName)) {
+      if (this.#mode === "autonomous") this.#spendAutonomousCall(toolName);
+      return true;
+    }
 
     if (this.#mode === "interactive") return false;
 
@@ -9647,22 +9819,25 @@ export class Session {
     if (this.#isReadonlyMcpTool(toolName)) return true;
 
     // Write / exec tools — only auto-approved in autonomous mode.
-    if (this.#mode === "autonomous") {
-      if (this.#turnsRemaining === undefined) return true;
-      if (this.#turnsRemaining <= 0) {
-        // Budget exhausted — revert to guarded (reads stay frictionless,
-        // writes/exec start prompting again) and fall through to ask. Said
-        // on the session and in the transcript the moment it happens.
-        this.setMode("guarded");
-        this.#noteAutonomousBudgetSpent(toolName);
-        return false;
-      }
-      this.#turnsRemaining -= 1;
-      this.#broadcastInfoUpdate();
-      return true;
-    }
+    if (this.#mode === "autonomous") return this.#spendAutonomousCall(toolName);
 
     return false;
+  }
+
+  /** Spend one call of the autonomous budget; false when none was left. */
+  #spendAutonomousCall(toolName: string): boolean {
+    if (this.#turnsRemaining === undefined) return true;
+    if (this.#turnsRemaining <= 0) {
+      // Budget exhausted — revert to guarded (reads stay frictionless,
+      // writes/exec start prompting again) and fall through to ask. Said
+      // on the session and in the transcript the moment it happens.
+      this.setMode("guarded");
+      this.#noteAutonomousBudgetSpent(toolName);
+      return false;
+    }
+    this.#turnsRemaining -= 1;
+    this.#broadcastInfoUpdate();
+    return true;
   }
 
   /**
@@ -9708,7 +9883,7 @@ export class Session {
     if (isFleetSendTool(toolName)) return false;
     if (isElicitationTool(toolName)) return false;
     if (isUnresolvedPathTool(toolName)) return false;
-    if (isRequestDirectoryTool(toolName)) return true;
+    if (isRequestDirectoryTool(toolName) || isOpenPullRequestTool(toolName)) return true;
     if (this.#mode === "interactive") return false;
     if (isSafeTool(toolName)) return true;
     if (this.#isReadonlyMcpTool(toolName)) return true;
@@ -10894,6 +11069,7 @@ export class Session {
     // Stop sends still preparing their turn too, as interrupt() does.
     this.#turnInterrupted = true;
     this.#stopGen++;
+    this.#stops++;
     this.#cancelAllUiRequests("interrupted");
     this.#earlyApprovals.clear();
     this.#approvalPatchKeys.clear();
@@ -12391,7 +12567,10 @@ export class Session {
     // Claim the stop point now, synchronously: sends queued before this
     // rewind (still preparing) are stopped with what runs; sends queued
     // after it capture the new generation and go ahead once it's done.
-    if (opts.canStop) this.#stopGen++;
+    if (opts.canStop) {
+      this.#stopGen++;
+      this.#stops++;
+    }
     const job = this.#sendChain.catch(() => undefined).then(() => this.#rewindInner(turnId, opts, sender));
     this.#sendChain = job.then(
       () => undefined,
@@ -13120,6 +13299,7 @@ export class Session {
       ...(this.#sandbox?.setting ? { sandbox: this.#sandbox.setting } : {}),
       ...(this.#backingFresh ? { backingFresh: true } : {}),
       createdByDelegate: this.createdByDelegate,
+      ...(this.createdByConnection ? { createdByConnection: this.createdByConnection } : {}),
       ...(this.#autonomyIsFleets ? { fleetAutonomy: true } : {}),
       ...(this.#redactedBackings.size > 0 ? { redactedBackings: [...this.#redactedBackings] } : {}),
       forkedFrom: this.forkedFrom,

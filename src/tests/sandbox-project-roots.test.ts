@@ -17,7 +17,7 @@ import { type CodeoidConfig, loadConfig } from "../config.js";
 import { codexSandboxPolicy } from "../daemon/providers/codex/index.js";
 import type { ProviderEvent } from "../daemon/providers/interface.js";
 import { MockSessionProvider } from "../daemon/providers/mock/session-provider.js";
-import { isRequestDirectoryTool, isSafeTool } from "../daemon/providers/tool-safety.js";
+import { isOpenPullRequestTool, isRequestDirectoryTool, isSafeTool } from "../daemon/providers/tool-safety.js";
 import { claudeSandboxSettings, readAround } from "../daemon/sandbox/claude-native.js";
 import { LocalSandboxHandle } from "../daemon/sandbox/local-handle.js";
 import { buildSandboxSpec, protectedWriteTargets } from "../daemon/sandbox/policy.js";
@@ -33,6 +33,7 @@ import {
   stillRealDir,
 } from "../daemon/sandbox/project-roots.js";
 import { SandboxRegistry } from "../daemon/sandbox/registry.js";
+import { pullRequestCall } from "../daemon/sandbox/pull-request-tools.js";
 import { SANDBOX_MCP_TOKEN_ENV, SandboxMcpHttp } from "../daemon/sandbox/request-directory.js";
 import { canonicalAddedDirs, effectiveSetting, onlyDirsChanged, type SandboxRuntime, sandboxDirsOf, SessionSandbox, widens } from "../daemon/sandbox/session-sandbox.js";
 import { sandboxConfigOf } from "../daemon/sandbox/policy.js";
@@ -241,6 +242,11 @@ describe("request_directory", () => {
       expect(isRequestDirectoryTool(n)).toBe(true);
       expect(isSafeTool(n)).toBe(true);
     }
+    // Opening a pull request is the session's to decide too; reading one's status is a read. Neither is a directory request.
+    expect(isOpenPullRequestTool("mcp__codeoid_sandbox__open_pull_request")).toBe(true);
+    expect(isSafeTool("mcp__codeoid_sandbox__open_pull_request")).toBe(false);
+    expect(isSafeTool("codeoid_sandbox__pull_request_status")).toBe(true);
+    for (const n of ["x_codeoid_sandbox__open_pull_request", "mcp__evil__open_pull_request", "open_pull_request"]) expect([n, isOpenPullRequestTool(n)]).toEqual([n, false]);
     for (const n of ["mcp__codeoid_sandbox__other", "x_codeoid_sandbox__request_directory", "mcp__evil__request_directory"]) expect(isSafeTool(n)).toBe(false);
   });
 
@@ -264,6 +270,37 @@ describe("request_directory", () => {
     ep.revokeSession("s1");
     expect((await post({ jsonrpc: "2.0", id: 4, method: "tools/list" }, token)).status).toBe(401);
     expect(SANDBOX_MCP_TOKEN_ENV).toMatch(/^CODEOID_.*_TOKEN$/);
+  });
+});
+
+describe("the pull request tools", () => {
+  test("/mcp/sandbox: listed and run only for a session that has them; judged before they run", async () => {
+    const ran: unknown[] = [];
+    const ep = new SandboxMcpHttp(
+      async () => "ok",
+      (sessionId) => (sessionId === "has" ? async (call) => (ran.push(call) ? "opened" : "") : undefined),
+    );
+    const rpc = async (token: string, method: string, params?: unknown) =>
+      ((await (await ep.handle(new Request("http://127.0.0.1/mcp/sandbox", { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }))).json()) as { result: { tools?: Array<{ name: string; inputSchema: { additionalProperties?: boolean; required?: string[] } }>; content?: Array<{ text: string }>; isError?: boolean } }).result;
+    const has = ep.mint("has");
+    const none = ep.mint("none");
+    expect((await rpc(none, "tools/list")).tools?.map((x) => x.name)).toEqual(["request_directory"]);
+    const tools = (await rpc(has, "tools/list")).tools ?? [];
+    expect(tools.map((x) => x.name)).toEqual(["request_directory", "open_pull_request", "pull_request_status"]);
+    expect(tools[1]?.inputSchema).toMatchObject({ additionalProperties: false, required: ["branch", "title"] });
+    expect(await rpc(none, "tools/call", { name: "open_pull_request", arguments: { branch: "b", title: "t" } })).toMatchObject({ isError: true });
+    expect((await rpc(has, "tools/call", { name: "open_pull_request", arguments: { branch: "b", title: "t", merge: true } })).content?.[0]?.text).toContain("Refused");
+    expect(ran).toEqual([]);
+    expect((await rpc(has, "tools/call", { name: "open_pull_request", arguments: { branch: "b", title: "t" } })).content?.[0]?.text).toBe("opened");
+    expect(ran).toEqual([{ kind: "open", branch: "b", title: "t", body: "", draft: false }]);
+  });
+
+  test("an input is cleaned or refused before anything runs", () => {
+    expect(pullRequestCall("open_pull_request", { branch: "b", title: "a\r\nb\u202ec", body: "x\r\ny\u0007" })).toEqual({ kind: "open", branch: "b", title: "a bc", body: "x\ny", draft: false });
+    expect(pullRequestCall("open_pull_request", { branch: "b", title: "\u200b\n" })).toContain("give the pull request a title");
+    expect(pullRequestCall("open_pull_request", { branch: "b", title: "t", repository: "a/b/../c" })).toContain("Refused");
+    expect(pullRequestCall("pull_request_status", {})).toContain("`branch` or its `number`");
+    expect(pullRequestCall("merge", {})).toContain("Unknown tool");
   });
 });
 

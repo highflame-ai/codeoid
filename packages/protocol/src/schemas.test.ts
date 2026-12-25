@@ -184,6 +184,7 @@ const samples: { [T in ClientTypes]: Extract<ClientMessage, { type: T }> } = {
   "approval_rules.remove": { type: "approval_rules.remove", id: "ar3", ruleId: "r1" },
   "mcp.connections.list": { type: "mcp.connections.list", id: "mc1" },
   "mcp.connections.approve": { type: "mcp.connections.approve", id: "mc2", code: "ABCD-EFGH", autonomous: true },
+  "mcp.connections.permit": { type: "mcp.connections.permit", id: "mc5", connectionId: "mcpg_x", git: true, unsandboxed: false },
   "mcp.connections.deny": { type: "mcp.connections.deny", id: "mc3", code: "ABCD-EFGH" },
   "mcp.connections.revoke": { type: "mcp.connections.revoke", id: "mc4", connectionId: "mcpg_x" },
   "session.turns": { type: "session.turns", id: "r94", sessionId: "s1" },

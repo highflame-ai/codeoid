@@ -79,6 +79,7 @@ import type {
 } from "./approval-rules.js";
 import type {
   McpConnectionsApproveMsg,
+  McpConnectionsPermitMsg,
   McpConnectionsApproveResultMsg,
   McpConnectionsDenyMsg,
   McpConnectionsListMsg,
@@ -1419,6 +1420,7 @@ export type ClientMessage =
   | ApprovalRulesRemoveMsg
   | McpConnectionsListMsg
   | McpConnectionsApproveMsg
+  | McpConnectionsPermitMsg
   | McpConnectionsDenyMsg
   | McpConnectionsRevokeMsg
   | SecretRevealMsg
@@ -2070,6 +2072,13 @@ export interface SandboxGitConnectMsg extends BaseClientMsg {
   remote?: string;
   /** A dedicated token for an https remote (`user:token` or a token), instead of the caller's own credential. */
   token?: string;
+  /**
+   * Connect it for pull requests too (a repository on github.com): agents may open one from a branch they pushed, as
+   * the caller, and read its checks. With `apiToken` (a GitHub token; needed for an ssh remote), or an https
+   * remote's own credential.
+   */
+  pullRequests?: boolean;
+  apiToken?: string;
 }
 
 /** One entry of the `sandbox.providers` reply's `data.providers`. */
@@ -3679,6 +3688,12 @@ export interface AuthContext {
   delegationDepth: number;
   /** Who delegated (if delegated) */
   delegatedBy?: string;
+  /**
+   * Set by the daemon on a caller that signed in through `/mcp/control`'s OAuth front door: which connection it is,
+   * and whether its owner allowed it to prompt their autonomous sessions that no enforced sandbox holds. Never read
+   * from a token.
+   */
+  connection?: { id: string; unsandboxed: boolean };
   /** Account ID (multi-tenant) */
   accountId: string;
   /** Project ID */
