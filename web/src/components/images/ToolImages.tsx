@@ -51,7 +51,7 @@ const ToolImages: Component<{ images?: ToolImage[]; omitted?: number; toolName: 
         </For>
         <Show when={omitted() > 0}>
           <span class="text-[11px] text-fg-faint">
-            {omitted()} more {omitted() === 1 ? "image" : "images"} not shown (too large or not a PNG, JPEG, GIF or WebP)
+            {omitted()} more {omitted() === 1 ? "image" : "images"} not shown
           </span>
         </Show>
       </div>

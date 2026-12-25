@@ -14,11 +14,14 @@ image, not as text:
   between fit and 1:1.
 - The toolbar shows the image's size in pixels and the current zoom.
 - A checkerboard behind the image shows where it is transparent.
-- Images up to 10 MiB and 50 megapixels are shown. A larger one says it is
-  too large. Use `codeoid open` to save it instead.
+- Images up to 10 MiB are shown, and PNG, JPEG, GIF and WebP images up to 50
+  megapixels. A larger one says it is too large. Use `codeoid open` to save it
+  instead.
 
 The type is judged from the file's bytes, not its name. A `.png` that holds
-text opens as text, and an image with no extension still opens as an image.
+text opens as text, and a PNG, JPEG, GIF or WebP with no extension still opens
+as an image. An SVG is text, so it opens as an image only when its name ends
+in `.svg` and the file is an SVG document.
 
 **SVG files are shown only as images.** An agent can write an SVG with a
 script in it. Codeoid draws SVGs through an image element, where the browser
@@ -86,6 +89,9 @@ codeoid open <session> <file>                  # show an image in your system's 
 codeoid open <session> <file> --output <path>  # save a copy of any file (--force replaces an existing file)
 codeoid open <session> <file> --stdout         # write the file's bytes to stdout
 ```
+
+`--stdout` won't write to a terminal unless you add `--force`, because the
+agent chose the bytes and they could hold escape sequences. Pipe it instead.
 
 The file is read through the daemon, from the session's folder, so this also
 works with a daemon on another machine. The same rules apply as in the web UI:

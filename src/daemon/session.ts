@@ -11489,12 +11489,12 @@ export class Session {
             // scrubber changed (a secret in it: a screenshot of the same page
             // may show it) or one a tool_result hook rewrote (a redaction)
             // shows none, since nothing can scrub an image — they are counted.
-            const imageCount = event.images?.length ? (event.imagesSeen ?? event.images.length) : 0;
+            const imageCount = event.imagesSeen ?? event.images?.length ?? 0;
             const scrubbed = typeof event.output === "string" && stored !== event.output;
             const keepImages = !settled && verdict === "keep" && !scrubbed && !hooked;
             const shown = imageCount > 0 && !settled
               ? keepImages
-                ? admitToolImages(event.images!, imageCount)
+                ? admitToolImages(event.images ?? [], imageCount)
                 : { images: [], omitted: imageCount }
               : null;
             const completedState = (settled ?? {

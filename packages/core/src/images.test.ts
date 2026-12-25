@@ -51,7 +51,7 @@ describe("sniffImageType + imageDimensions", () => {
     for (const name of ["png", "jpeg", "gif", "webpLossy", "webpLossless", "webpExtended"] as const) {
       const bytes = testImageBytes(TEST_IMAGES[name]);
       const type = sniffImageType(bytes)!;
-      expect(imageDimensions(bytes.subarray(0, name === "gif" ? 8 : 12), type)).toBeNull();
+      expect(imageDimensions(bytes.subarray(0, 12), type)).toBeNull();
     }
   });
 });
@@ -121,5 +121,19 @@ describe("describeToolImages", () => {
       "3 images: PNG 2×1, JPEG (+1 not shown) — open the web UI to see them",
     );
     expect(describeToolImages([], 2)).toBe("2 images (not shown)");
+  });
+});
+
+describe("GIF size", () => {
+  it("is the screen grown to the first frame, which a small screen can't hide", () => {
+    // 1×1 screen, no colour table, one 60000×60000 image descriptor.
+    const gif = new Uint8Array([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0,
+      0x21, 0xf9, 4, 0, 0, 0, 0, 0, // a graphic control extension first
+      0x2c, 0, 0, 0, 0, 0x60, 0xea, 0x60, 0xea, 0,
+    ]);
+    expect(imageDimensions(gif, "image/gif")).toEqual({ width: 60000, height: 60000 });
+    // A descriptor not within the bytes: no size (so it isn't drawn).
+    expect(imageDimensions(gif.subarray(0, 22), "image/gif")).toBeNull();
   });
 });

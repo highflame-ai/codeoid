@@ -74,9 +74,30 @@ export function imageDimensions(bytes: Uint8Array, type: RasterMediaType): { wid
       // Signature, then the IHDR chunk: length(4) "IHDR"(4) width(4) height(4).
       if (b.length < 24 || b[12] !== 0x49 || b[13] !== 0x48 || b[14] !== 0x44 || b[15] !== 0x52) return null;
       return ok(u32be(16), u32be(20));
-    case "image/gif":
-      if (b.length < 10) return null;
-      return ok(u16le(6), u16le(8));
+    case "image/gif": {
+      // The canvas browsers draw is the logical screen grown to the first
+      // frame (a 1×1 screen can carry a 60000×60000 frame), so the first
+      // image descriptor is read too; none within the bytes = no size.
+      if (b.length < 13) return null;
+      let w = u16le(6);
+      let h = u16le(8);
+      let i = 13;
+      if (b[10]! & 0x80) i += 3 * (1 << ((b[10]! & 7) + 1)); // global colour table
+      while (i < b.length) {
+        const block = b[i]!;
+        if (block === 0x2c) {
+          if (i + 9 > b.length) return null;
+          w = Math.max(w, u16le(i + 1) + u16le(i + 5));
+          h = Math.max(h, u16le(i + 3) + u16le(i + 7));
+          return ok(w, h);
+        }
+        if (block !== 0x21 || i + 2 >= b.length) return null; // only extensions come before it
+        i += 2; // introducer, label
+        while (i < b.length && b[i] !== 0) i += b[i]! + 1; // data sub-blocks
+        i++; // terminator
+      }
+      return null;
+    }
     case "image/webp": {
       if (b.length < 30) return null;
       const chunk = String.fromCharCode(b[12]!, b[13]!, b[14]!, b[15]!);

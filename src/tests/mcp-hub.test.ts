@@ -122,6 +122,18 @@ describe("McpHub — streamable-HTTP", () => {
     hub.closeAll();
   });
 
+  it("a relayed result's images become placeholders when its scrub changed the text", () => {
+    const hub = new McpHub({});
+    hub.setResultScrub((t) => t.replace("sk-live", "‹secret›"));
+    const img = { type: "image", data: "R0lGODlh", mimeType: "image/gif" };
+    const clean = hub.scrubRelayed("tools/call", { content: [{ type: "text", text: "ok" }, img] });
+    expect(clean.content[1]).toEqual(img);
+    const dirty = hub.scrubRelayed("tools/call", { content: [{ type: "text", text: "key sk-live" }, img] });
+    expect(dirty.content).toEqual([{ type: "text", text: "key ‹secret›" }, { type: "text", text: "[image withheld: the result held a secret]" }]);
+    const structured = hub.scrubRelayed("tools/call", { content: [img], structuredContent: { k: "sk-live" } });
+    expect(structured.content[0]).toMatchObject({ type: "text" });
+  });
+
   it("drops a result's images when its secret scrub changed the text (an image can't be scrubbed)", async () => {
     const hub = new McpHub({ daemonEnv: DAEMON_ENV });
     const s = spec({ name: "remote", transport: { kind: "http", url: HTTP_URL, headers: {}, bearerTokenEnv: "TOK" } });
@@ -130,7 +142,8 @@ describe("McpHub — streamable-HTTP", () => {
     hub.setResultScrub((t) => t.replace("captured", "‹secret›"));
     const res = await hub.callTool(s, "shot", {}, SCOPE);
     expect(res.text).toBe("‹secret›");
-    expect(res.images).toBeUndefined();
+    expect(res.images).toEqual([]);
+    expect(res.imagesSeen).toBe(1);
     hub.closeAll();
   });
 
