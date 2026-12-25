@@ -72,6 +72,13 @@ const TOKENS: Record<string, AuthContext> = {
   "tok-agent-auto": { ...AGENT, sub: "spiffe://test/agent/auto-bot", scopes: [...AGENT.scopes, SCOPES.SESSION_APPROVE] },
   // The owner's own `codeoid mcp headers --scopes operate`: undelegated, no session:approve.
   "tok-owner-operate": { ...OWNER, scopes: [...AGENT.scopes] },
+  // `/mcp/control` connections the owner approved with autonomy: one plain, one also allowed past the sandbox, and
+  // one of another person's so allowed.
+  "tok-conn": { ...AGENT, sub: OWNER.sub, scopes: [...AGENT.scopes, SCOPES.SESSION_APPROVE], connection: { id: "mcpg_plain", unsandboxed: false } },
+  "tok-conn-loose": { ...AGENT, sub: OWNER.sub, scopes: [...AGENT.scopes, SCOPES.SESSION_APPROVE], connection: { id: "mcpg_loose", unsandboxed: true } },
+  "tok-conn-loose-other": { ...AGENT, sub: "spiffe://test/user/teammate", delegatedBy: "spiffe://test/user/teammate", scopes: [...AGENT.scopes, SCOPES.SESSION_APPROVE], connection: { id: "mcpg_mate", unsandboxed: true } },
+  // The permission without autonomy decides nothing.
+  "tok-conn-loose-guarded": { ...AGENT, sub: OWNER.sub, connection: { id: "mcpg_odd", unsandboxed: true } },
   "tok-watcher": WATCHER,
   "tok-none": NO_SCOPES,
   "tok-other": OTHER_TENANT,
@@ -430,6 +437,28 @@ describe("create_session's mode (a connector starting unattended work)", () => {
     expect(own.text).not.toContain("autonomous");
     const ownOperate = await call(ep, "tok-owner-operate", "send_message", { session: s.id, text: "hi again" });
     expect(ownOperate.text).not.toContain("autonomous");
+  });
+
+  it("a connection prompts its owner's autonomous session without a sandbox only when allowed to, and the audit says it did", async () => {
+    const s = await wsCreate(OWNER, "owners-loose");
+    const sink = { id: "ws", auth: OWNER, send: () => {} };
+    await manager.handle({ type: "session.set_sandbox", id: "sb", sessionId: s.id, provider: "off" } as never, OWNER, sink);
+    expect(await manager.handle({ type: "session.set_mode", id: "m", sessionId: s.id, mode: "autonomous", maxTurns: 5 }, OWNER, sink)).toMatchObject({ type: "response.ok" });
+    const ep = endpoint();
+    const plain = await call(ep, "tok-conn", "send_message", { session: s.id, text: "hi" });
+    expect(plain.isError).toBe(true);
+    expect(plain.text).toContain("its owner can also allow this connection to");
+    for (const token of ["tok-conn-loose-other", "tok-conn-loose-guarded"]) {
+      const r = await call(ep, token, "send_message", { session: s.id, text: "hi" });
+      expect([token, r.isError]).toEqual([token, true]);
+      expect(r.text).toContain("forbidden");
+    }
+    expect(audits.some((a) => a.detail?.includes("unsandboxed=1"))).toBe(false);
+    const loose = await call(ep, "tok-conn-loose", "send_message", { session: s.id, text: "carry on" });
+    expect([loose.isError, loose.text]).toEqual([false, expect.stringContaining("sent")]);
+    const row = audits.filter((a) => a.action === "mcp.control.call").at(-1);
+    expect(row).toMatchObject({ sessionId: s.id });
+    expect(row?.detail).toContain("connection=mcpg_loose unsandboxed=1");
   });
 });
 

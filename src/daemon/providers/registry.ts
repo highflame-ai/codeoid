@@ -48,6 +48,7 @@ import type { EndpointStore } from "../openai-endpoints.js";
 import { AccountError, type AccountStore, type ResolvedAccount } from "../accounts.js";
 import { type EndpointCatalog, syncEndpointProviders } from "./endpoint/index.js";
 import { registerSecretPaths } from "../secret-paths.js";
+import type { PullRequestHandler } from "../sandbox/pull-request-tools.js";
 import type { RequestDirectoryInput, SandboxMcpMount } from "../sandbox/request-directory.js";
 import type { SandboxRuntime } from "../sandbox/session-sandbox.js";
 
@@ -81,6 +82,8 @@ export interface ProviderSessionInit {
    * or a bridge (pi) serve it from this; present when the daemon sandboxes.
    */
   requestDirectory?: (input: RequestDirectoryInput) => Promise<string>;
+  /** The session's handler for the pull request tools (sandbox/pull-request-tools.ts), or undefined when it has no remote to open one on: asked at each build of the tool list. */
+  pullRequests?: () => PullRequestHandler | undefined;
   /** The same tool over the daemon's `/mcp/sandbox`, for the backends that mount a URL (Codex, the Gemini CLI, opencode). */
   sandboxMcp?: () => SandboxMcpMount | undefined;
   /** Cross-backend MCP registry — the servers to mount on this session's backend. */
@@ -476,6 +479,7 @@ export function createDefaultProviderRegistry(
         loop: init.loop,
         blackboardMcp: init.blackboardMcp,
         requestDirectory: init.requestDirectory,
+        pullRequests: init.pullRequests,
         mcpRegistry: init.mcpRegistry,
         mcpHub: init.mcpHub,
         config: init.config,
@@ -559,6 +563,7 @@ export function createDefaultProviderRegistry(
             extraEnv: init.extraEnv,
             sandbox: init.sandbox,
             requestDirectory: init.requestDirectory,
+            pullRequests: init.pullRequests,
           }),
       });
     } else {
@@ -703,6 +708,7 @@ export function createDefaultProviderRegistry(
           extraEnv: init.extraEnv,
           sandbox: init.sandbox,
           requestDirectory: init.requestDirectory,
+          pullRequests: init.pullRequests,
         }),
     });
   }

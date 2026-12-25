@@ -2534,6 +2534,34 @@ describe("opencode MCP mounts", () => {
     expect(after.mcpRemoved.map((r: { name: string }) => r.name)).toContain(mount.name);
   });
 
+  it("the sandbox's server is mounted anew when the session gains the pull request tools, or loses them; else once", async () => {
+    const { server } = makeServer();
+    let pullRequests = false;
+    const p = makeProvider(server, { sandboxMcp: () => ({ url: "http://127.0.0.1:65535/mcp/sandbox", token: "sbx-token", pullRequests }) });
+    const mounts = async () => (await fakeState(server)).mcp.filter((m: { name: string }) => m.name.endsWith("codeoid_sandbox")).length;
+    for (const [has, expected] of [[false, 1], [false, 1], [true, 2], [true, 2], [false, 3]] as const) {
+      pullRequests = has;
+      await collect(p.runTurn(opts("hi")));
+      expect(await mounts()).toBe(expected);
+    }
+    await p.teardown();
+  });
+
+  it("a mount anew that fails is tried again at the next turn", async () => {
+    const { server } = makeServer({ FAKE_OPENCODE_FAIL_MOUNT: "codeoid_sandbox:2" });
+    let pullRequests = false;
+    const p = makeProvider(server, { sandboxMcp: () => ({ url: "http://127.0.0.1:65535/mcp/sandbox", token: "sbx-token", pullRequests }) });
+    const live = async () => ((await fakeState(server)).mounts["/tmp/oc-work"] ?? []).filter((name: string) => name.endsWith("codeoid_sandbox")).length;
+    await collect(p.runTurn(opts("hi")));
+    expect(await live()).toBe(1);
+    pullRequests = true;
+    await collect(p.runTurn(opts("hi")));
+    expect(await live()).toBe(0);
+    await collect(p.runTurn(opts("hi")));
+    expect(await live()).toBe(1);
+    await p.teardown();
+  });
+
   it("a teardown while the turn is still attaching leaves no mount on the server and no live token", async () => {
     // Round-19 audit: the attach was waiting on the fork's move when the
     // backend was torn down; it then mounted the session's servers with a

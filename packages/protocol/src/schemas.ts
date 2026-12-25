@@ -340,6 +340,8 @@ export const sandboxGitConnectSchema = z.object({
   path: z.string().min(1).max(4096).optional(),
   remote: z.string().min(1).max(100).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/).optional(),
   token: z.string().min(1).max(4096).optional(),
+  pullRequests: z.boolean().optional(),
+  apiToken: z.string().min(1).max(4096).optional(),
 });
 
 export const sessionPinSchema = z.object({
@@ -1193,7 +1195,8 @@ export const approvalRulesRemoveSchema = z.object({ ...base, type: z.literal("ap
 
 const pairingCodeField = z.string().min(4).max(32).regex(/^[0-9A-Za-z-]+$/);
 export const mcpConnectionsListSchema = z.object({ ...base, type: z.literal("mcp.connections.list") });
-export const mcpConnectionsApproveSchema = z.object({ ...base, type: z.literal("mcp.connections.approve"), code: pairingCodeField, autonomous: z.boolean().optional() });
+export const mcpConnectionsApproveSchema = z.object({ ...base, type: z.literal("mcp.connections.approve"), code: pairingCodeField, autonomous: z.boolean().optional(), git: z.boolean().optional(), unsandboxed: z.boolean().optional() });
+export const mcpConnectionsPermitSchema = z.object({ ...base, type: z.literal("mcp.connections.permit"), connectionId: z.string().min(1).max(LIMITS.ID_MAX), git: z.boolean().optional(), unsandboxed: z.boolean().optional() });
 export const mcpConnectionsDenySchema = z.object({ ...base, type: z.literal("mcp.connections.deny"), code: pairingCodeField });
 export const mcpConnectionsRevokeSchema = z.object({ ...base, type: z.literal("mcp.connections.revoke"), connectionId: z.string().min(1).max(LIMITS.ID_MAX) });
 
@@ -1451,6 +1454,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   approvalRulesRemoveSchema,
   mcpConnectionsListSchema,
   mcpConnectionsApproveSchema,
+  mcpConnectionsPermitSchema,
   mcpConnectionsDenySchema,
   mcpConnectionsRevokeSchema,
   sessionTurnsSchema,

@@ -138,6 +138,8 @@ interface CallContext {
   call(msg: Record<string, unknown>): Promise<DaemonMessage>;
   /** The session the call ended up acting on — recorded in the audit row. */
   sessionId?: string;
+  /** Set when the call prompted an autonomous session no enforced sandbox holds: recorded in the audit row. */
+  unsandboxed?: true;
 }
 
 interface ToolDef {
@@ -312,7 +314,9 @@ async function actionTarget(ctx: CallContext, ref: string, opts: { prompts?: boo
   // prompts it only when it may itself start autonomous work (session:approve),
   // and only while the session is held as the daemon would hold one a
   // delegated caller made autonomous: a sandbox enforced, no container
-  // runtime, not the home as its workspace.
+  // runtime, not the home as its workspace. A connection whose owner allowed
+  // it more (`unsandboxed`, their own approval) prompts that owner's own
+  // sessions past the sandbox too: what it asks there runs as them.
   if (opts.prompts && found.mode === "autonomous" && isDelegated(ctx.auth)) {
     if (!hasScope(ctx.auth.scopes as string[], SCOPES.SESSION_APPROVE)) {
       throw new ToolError(
@@ -321,8 +325,10 @@ async function actionTarget(ctx: CallContext, ref: string, opts: { prompts?: boo
       );
     }
     const unheld = unheldAutonomy(found.sandbox);
-    if (unheld) {
-      throw new ToolError(`"${found.name}" is autonomous ${unheld} — prompt it from codeoid itself, or make it guarded`, "forbidden");
+    if (unheld && ctx.auth.connection?.unsandboxed === true && found.createdBy === ctx.auth.sub) {
+      ctx.unsandboxed = true;
+    } else if (unheld) {
+      throw new ToolError(`"${found.name}" is autonomous ${unheld} — prompt it from codeoid itself, or make it guarded${ctx.auth.connection && found.createdBy === ctx.auth.sub ? " (its owner can also allow this connection to: codeoid mcp connections permit, or Settings → Connections)" : ""}`, "forbidden");
     }
   }
   ctx.sessionId = found.id;
@@ -1094,6 +1100,8 @@ export class ControlMcpHttp {
           `tool=${tool ? tool.name : "unknown"}`,
           `outcome=${isError ? `error:${code ?? "error"}` : "ok"}`,
           ...(auth.delegatedBy ? [`delegatedBy=${auth.delegatedBy}`] : []),
+          ...(auth.connection ? [`connection=${auth.connection.id}`] : []),
+          ...(ctx.unsandboxed ? ["unsandboxed=1"] : []),
         ].join(" "),
       );
       const text = typeof data === "string" ? data : JSON.stringify(data, null, 2);

@@ -48,6 +48,7 @@ import { mcpToolPrefix, resolveEnvMap } from "../../mcp/types.js";
 import type { CompressionRegistry } from "../../compress/index.js";
 import { FLEET_TOOL_NAMES } from "../../fleet.js";
 import { LOOP_MCP_SERVER_NAME, LOOP_REPORT_TOOL_FQ } from "../../loops/tools.js";
+import type { PullRequestHandler } from "../../sandbox/pull-request-tools.js";
 import { buildSandboxMcpServer, REQUEST_DIRECTORY_TOOL_FQ, type RequestDirectoryInput, SANDBOX_MCP_SERVER_NAME } from "../../sandbox/request-directory.js";
 import { rewriteBashToolInput } from "../../compress/index.js";
 import { type CodeoidConfig, getConfigDir } from "../../../config.js";
@@ -204,6 +205,8 @@ export interface ClaudeProviderInit {
   blackboardMcp?: () => { url: string; token: string } | undefined;
   /** The sandbox's `request_directory`, decided by the session (sandbox/request-directory.ts): mounted in-process. */
   requestDirectory?: (input: RequestDirectoryInput) => Promise<string>;
+  /** The session's handler for the pull request tools (sandbox/pull-request-tools.ts); undefined: it has no remote to open one on. Asked at each build. */
+  pullRequests?: () => PullRequestHandler | undefined;
   /** Cross-backend MCP registry — external servers are mounted natively on the
    *  SDK (claude owns its own MCP client); approval flows through canUseTool. */
   mcpRegistry?: McpServerView;
@@ -1105,7 +1108,7 @@ export class ClaudeProvider implements SessionProvider {
       ...(init.fleet ? { codeoid_fleet: init.fleet } : {}),
       ...(init.loop ? { [LOOP_MCP_SERVER_NAME]: init.loop } : {}),
       // The sandbox's ask for a directory to write (sandbox/request-directory.ts): in-process, no token.
-      ...(init.requestDirectory ? { [SANDBOX_MCP_SERVER_NAME]: buildSandboxMcpServer(init.sessionId, (_id, input) => (init.requestDirectory as (i: RequestDirectoryInput) => Promise<string>)(input)) } : {}),
+      ...(init.requestDirectory ? { [SANDBOX_MCP_SERVER_NAME]: buildSandboxMcpServer(init.sessionId, (_id, input) => (init.requestDirectory as (i: RequestDirectoryInput) => Promise<string>)(input), init.pullRequests?.()) } : {}),
       // Collaboration children only — the role-scoped goal blackboard. Mounted
       // over HTTP rather than in-process precisely so the SAME surface works on
       // gemini/codex; claude deliberately gets no privileged path here (#245).

@@ -5,11 +5,15 @@
  * at the page your own sign-in opened), and revoke connections. A connection
  * acts as you, delegated: it can create, prompt and stop sessions, never
  * change settings or approve a tool call; revoking one stops its tokens at once.
+ * Two more permissions are each off unless you turn them on, when approving or
+ * later: git (your connected remotes, for sessions it makes) and unsandboxed
+ * (prompting your autonomous sessions no enforced sandbox holds), which says
+ * what it means and asks again first.
  */
 
-import { type Component, For, Show, createSignal, onCleanup, onMount } from "solid-js";
+import { type Component, For, Index, Show, createSignal, onCleanup, onMount } from "solid-js";
 
-import { approveMcpConnection, denyMcpConnection, fetchMcpConnections, mcpConnectionsState, revokeMcpConnection } from "../state/mcp-connections";
+import { approveMcpConnection, denyMcpConnection, fetchMcpConnections, mcpConnectionsState, permitMcpConnection, revokeMcpConnection } from "../state/mcp-connections";
 
 const label = "text-[11px] font-medium uppercase tracking-wider text-fg-faint";
 const button =
@@ -20,6 +24,13 @@ const input = "w-40 rounded border border-border bg-bg px-2 py-1 font-mono text-
 function when(ms: number | null): string {
   return ms ? new Date(ms).toLocaleString() : "never";
 }
+
+const GIT_LABEL = "git: sessions it makes use the remotes you connected";
+const GIT_MEANS =
+  "Sessions it makes may fetch from the git remotes you connected (codeoid sandbox git connect), push branches of their own, and open pull requests as you where you connected one for that. In autonomous mode they do it without asking you.";
+const UNSANDBOXED_LABEL = "your autonomous sessions without a sandbox";
+const UNSANDBOXED_MEANS =
+  "Whatever it asks one of these sessions to do runs as you on this machine, with your files and logins: your autonomous sessions that have no enforced sandbox, or have Docker access or your home as their workspace. Revoke the connection if you lose the app it belongs to.";
 
 export const McpConnectionsPanel: Component = () => {
   // A sign-in waits while you look at its page: check for new ones while this is open and sign-in is on.
@@ -36,14 +47,35 @@ export const McpConnectionsPanel: Component = () => {
   const [busy, setBusy] = createSignal(false);
   const [code, setCode] = createSignal("");
   const [autonomous, setAutonomous] = createSignal(false);
-  const run = async (fn: () => Promise<string | undefined>): Promise<void> => {
+  const [git, setGit] = createSignal(false);
+  const [unsandboxed, setUnsandboxed] = createSignal(false);
+  // The connection whose "without a sandbox" was just ticked: allowed only on a second, explained, yes.
+  const [asking, setAsking] = createSignal<string | null>(null);
+  let askedFrom: HTMLInputElement | undefined;
+  const dontAllow = (): void => {
+    setAsking(null);
+    askedFrom?.focus();
+  };
+  const permit = (id: string, change: { git?: boolean; unsandboxed?: boolean }): void => {
+    setAsking(null);
+    void run(async () => {
+      const g = await permitMcpConnection(id, change);
+      return `${g.clientName}: changed.`;
+    });
+  };
+  const run = async (fn: () => Promise<string | undefined>, typed = false): Promise<void> => {
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       const done = await fn();
-      setCode("");
-      setAutonomous(false);
+      // Only what was typed for a sign-in just answered: a change to a connection leaves one half typed as it is.
+      if (typed) {
+        setCode("");
+        setAutonomous(false);
+        setGit(false);
+        setUnsandboxed(false);
+      }
       if (done) setNotice(done);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -53,12 +85,12 @@ export const McpConnectionsPanel: Component = () => {
   };
   const approve = (): void => {
     const c = code().trim();
-    const auto = autonomous();
+    const allow = { autonomous: autonomous(), git: git(), unsandboxed: autonomous() && unsandboxed() };
     if (!c) return;
     void run(async () => {
-      const g = await approveMcpConnection(c, auto);
+      const g = await approveMcpConnection(c, allow);
       return `Approved ${g.clientName}. Its sign-in page returns to it by itself.`;
-    });
+    }, true);
   };
   const decline = (): void => {
     const c = code().trim();
@@ -66,7 +98,7 @@ export const McpConnectionsPanel: Component = () => {
     void run(async () => {
       await denyMcpConnection(c);
       return "Declined.";
-    });
+    }, true);
   };
 
   return (
@@ -116,6 +148,14 @@ export const McpConnectionsPanel: Component = () => {
               <input type="checkbox" checked={autonomous()} onChange={(e) => setAutonomous(e.currentTarget.checked)} />
               also autonomous sessions (sandboxed)
             </label>
+            <label class="flex items-center gap-1.5 text-[12px] text-fg-muted">
+              <input type="checkbox" checked={git()} onChange={(e) => setGit(e.currentTarget.checked)} />
+              also {GIT_LABEL}
+            </label>
+            <label class="flex items-center gap-1.5 text-[12px] text-fg-muted" title={autonomous() ? undefined : "Goes with autonomous sessions"}>
+              <input type="checkbox" checked={autonomous() && unsandboxed()} disabled={!autonomous()} onChange={(e) => setUnsandboxed(e.currentTarget.checked)} />
+              also {UNSANDBOXED_LABEL}
+            </label>
             <button type="submit" class={primary} disabled={busy() || !code().trim()}>
               Approve
             </button>
@@ -123,6 +163,12 @@ export const McpConnectionsPanel: Component = () => {
               Decline
             </button>
           </form>
+          <Show when={git()}>
+            <p class="mt-1 text-[12px] text-fg-muted">{GIT_MEANS}</p>
+          </Show>
+          <Show when={autonomous() && unsandboxed()}>
+            <p class="mt-1 text-[12px] text-danger">{UNSANDBOXED_MEANS}</p>
+          </Show>
           <p class="mt-1 text-[11px] text-fg-faint">Type the code shown on a sign-in page you opened yourself, just now. Never one someone sent you.</p>
           <Show when={mcpConnectionsState().pending.length > 0}>
             <ul class="mt-2 space-y-0.5 text-[12px] text-fg-muted" aria-label="Sign-ins waiting">
@@ -143,19 +189,20 @@ export const McpConnectionsPanel: Component = () => {
         <h4 class={label}>Connected</h4>
         <Show when={mcpConnectionsState().connections.length > 0} fallback={<p class="mt-1 text-[12px] text-fg-faint">No connections.</p>}>
           <ul class="mt-2 flex flex-col divide-y divide-border/60 rounded border border-border">
-            <For each={mcpConnectionsState().connections}>
+            {/* Index: a row stays as it is (its focus too) when the list is read again. */}
+            <Index each={mcpConnectionsState().connections}>
               {(c) => (
-                <li class="flex flex-wrap items-center gap-3 p-3" aria-label={`Connection ${c.clientName}`}>
+                <li class="flex flex-wrap items-center gap-3 p-3" aria-label={`Connection ${c().clientName}`}>
                   <span class="min-w-0 flex-1 text-[12px] text-fg-muted">
-                    <span class="text-fg">{c.clientName}</span> · {c.autonomous ? "operate + autonomous" : "operate"} · since {when(c.createdAt)} · last
-                    used {when(c.lastUsedAt)}
+                    <span class="text-fg">{c().clientName}</span> · {["operate", c().autonomous && "autonomous", c().git && "git", c().unsandboxed && "unsandboxed"].filter(Boolean).join(" + ")} · since {when(c().createdAt)} · last
+                    used {when(c().lastUsedAt)}
                   </span>
                   <button
                     type="button"
                     class={button}
                     disabled={busy()}
                     onClick={() => {
-                      const id = c.id;
+                      const id = c().id;
                       void run(async () => {
                         await revokeMcpConnection(id);
                         return "Revoked.";
@@ -164,9 +211,69 @@ export const McpConnectionsPanel: Component = () => {
                   >
                     Revoke
                   </button>
+                  <div class="flex w-full flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px] text-fg-muted">
+                    <label class="flex items-center gap-1.5" title={GIT_MEANS}>
+                      <input
+                        type="checkbox"
+                        checked={c().git === true}
+                        aria-disabled={busy()}
+                        onChange={(e) => {
+                          const on = e.currentTarget.checked;
+                          // Shown as the daemon has it, never as clicked. Not `disabled` while busy: that would drop its focus.
+                          e.currentTarget.checked = c().git === true;
+                          if (busy()) return;
+                          permit(c().id, { git: on });
+                        }}
+                      />
+                      {GIT_LABEL}
+                    </label>
+                    <label class="flex items-center gap-1.5" title={c().autonomous ? undefined : "Only for a connection approved with autonomous sessions"}>
+                      <input
+                        type="checkbox"
+                        checked={c().unsandboxed === true}
+                        disabled={!c().autonomous && !c().unsandboxed}
+                        aria-disabled={busy()}
+                        onChange={(e) => {
+                          const on = e.currentTarget.checked;
+                          e.currentTarget.checked = c().unsandboxed === true;
+                          if (busy()) return;
+                          askedFrom = e.currentTarget;
+                          if (on) setAsking(c().id);
+                          else permit(c().id, { unsandboxed: false });
+                        }}
+                      />
+                      {UNSANDBOXED_LABEL}
+                    </label>
+                  </div>
+                  <Show when={asking() === c().id}>
+                    <div
+                      class="w-full rounded border border-danger/40 p-2 text-[12px]"
+                      role="alertdialog"
+                      aria-label="Allow without a sandbox"
+                      // Native, so the drawer's own Escape (on the window) doesn't close it too.
+                      on:keydown={(e: KeyboardEvent) => {
+                        if (e.key !== "Escape") return;
+                        e.stopPropagation();
+                        dontAllow();
+                      }}
+                    >
+                      <p class="text-danger">{UNSANDBOXED_MEANS}</p>
+                      <div class="mt-2 flex gap-2">
+                        <button type="button" class={button} disabled={busy()} onClick={() => {
+                          permit(c().id, { unsandboxed: true });
+                          askedFrom?.focus();
+                        }}>
+                          Allow
+                        </button>
+                        <button type="button" class={button} ref={(el) => queueMicrotask(() => el.focus())} onClick={dontAllow}>
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
                 </li>
               )}
-            </For>
+            </Index>
           </ul>
         </Show>
       </section>

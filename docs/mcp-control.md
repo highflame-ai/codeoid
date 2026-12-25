@@ -95,6 +95,8 @@ codeoid serves that sign-in itself; nothing is stored at Anthropic but the token
    codeoid mcp connections ls
    codeoid mcp connections approve K7QM-3XPD               # list, read, create, prompt, stop
    codeoid mcp connections approve K7QM-3XPD --autonomous  # also start autonomous (sandboxed) sessions
+   codeoid mcp connections approve K7QM-3XPD --autonomous --git          # and let sessions it makes use your git remotes
+   codeoid mcp connections approve K7QM-3XPD --autonomous --unsandboxed  # and prompt your autonomous sessions without a sandbox
    ```
 
    The code appears only on that page, never in codeoid's list of waiting sign-ins, so typing it proves you are looking at the sign-in you opened. Never type a code someone sent you: that would connect their Claude to your sessions. The page returns to Claude by itself.
@@ -104,7 +106,32 @@ A tool call the session's mode doesn't run unasked still waits for you in codeoi
 
 **What a connection is.** It acts as you, delegated (`delegatedBy` is you): operate scopes, plus `session:approve` only when approved with autonomy, and never a scope the approving token lacks.
 Delegated means everything owner-only stays refused to it: settings, sandbox changes, approving a tool call, accounts.
-Without autonomy it can't prompt a session you made autonomous either. With autonomy it can, but only while that session's sandbox is on and enforced, without container-runtime access, and not working in your home directory; and it never makes such a session autonomous itself. The same holds for every delegated caller of `/mcp/control` (an agent's token); your own token, however narrow, isn't delegated and prompts your sessions as before.
+Without autonomy it can't prompt a session you made autonomous either. With autonomy it can, but only while that session's sandbox is on and enforced, without container-runtime access, and not working in your home directory (unless you allow it more, below); and it never makes such a session autonomous itself. The same holds for every delegated caller of `/mcp/control` (an agent's token); your own token, however narrow, isn't delegated and prompts your sessions as before.
+
+**What else you can allow it.** Two permissions, each off unless you turn it on; a connection from before they existed has neither.
+Turn them on or off when you approve, or later on a live connection, with no new sign-in: Settings → Connections, or
+
+```bash
+codeoid mcp connections ls                               # each connection's id and what it may do
+codeoid mcp connections permit <id> --git                # --no-git takes it back
+codeoid mcp connections permit <id> --unsandboxed        # asks you to confirm; --no-unsandboxed takes it back
+```
+
+- **git:** sessions *it makes* may use the git remotes *you connected* ([the git gateway](sandbox.md#git-fetch-and-push-the-git-gateway)): fetch, push branches of their own, and, on a remote you connected with `--pull-requests`, open pull requests as you and read their checks.
+  The gateway's rules are the same as for your own sessions: never a protected or default branch, a force push, a delete or a tag, and no credential in the sandbox.
+  In autonomous mode these sessions push and open pull requests without asking you; in guarded mode you're asked for each.
+  It covers sessions the connection made before you turned it on, back to the first release that records which connection made a session; older ones say nothing of it and stay without git.
+  Its sessions keep git only as long as the connection lives: once it ends (revoked, or `grantDays` up) they lose it, and adding the connector again makes a new connection that doesn't take them over. Start new ones, or push yourself.
+  Off is not a wall for a connection you gave autonomy: it may prompt *your own* sandboxed autonomous sessions, and those use your remotes as they do for you.
+- **unsandboxed:** it may also prompt *your own* autonomous sessions that no enforced sandbox holds: sandbox off or not running, Docker access, or your home as the workspace.
+  **Whatever it asks there runs as you on that machine**, with your files and your logins, and without asking you. That includes everything the sandbox and the git gateway keep from it, and codeoid's own settings.
+  It goes with autonomy (`--autonomous`), and it only prompts: the connection still can't turn a sandbox off or make a session without one autonomous. Someone else's session is never covered.
+  A session comes back guarded after a daemon restart: make it autonomous again yourself, or its tool calls wait for you.
+
+Both are checked on every call and every git request, so taking one back, or revoking the connection, stops it at once (a turn already running goes on: interrupt it).
+Only your own undelegated token with `settings:write` can turn them on: a connection's token is refused.
+Changes are audited (`mcp.oauth.approve`, `mcp.oauth.permissions`); each call's `mcp.control.call` row names the connection, with `unsandboxed=1` when it prompted a session that way.
+
 Its access token lasts `mcpControl.oauth.accessTokenMinutes` (60) and is accepted at `/mcp/control` only, never at the WebSocket or anywhere else. Its refresh token lasts `refreshTokenDays` (30) and rotates on each use. A refresh token used again more than 10 seconds after its first use revokes the connection; sooner, it is taken for the client retrying and only refused. The connection itself ends `grantDays` (90) after its approval, however often it refreshed: add the connector again then.
 `codeoid mcp connections revoke <id>` (or Revoke in the panel) stops it at once.
 Tokens are stored as hashes. Registrations, sign-ins, approvals, declines, token issues from a code, revocations and refresh-token reuse are audited (`mcp.oauth.*`); routine refreshes aren't.
