@@ -4,6 +4,7 @@
  * Uses Bun's native WebSocket (no ws dependency).
  */
 
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { approvalSandboxLine, formatToolRisk, mcpRefreshSummary, modeSummary, sandboxSummary } from "@highflame/codeoid-core";
@@ -35,6 +36,7 @@ import { formatEvidence } from "./evidence-format.js";
 import { type PendingDialog, parseDialogAnswer } from "./dialog.js";
 import { formatRewind, parseUndoArgs } from "./rewind.js";
 import { awaitingApproval, compareSettled, formatCompare } from "./compare.js";
+import { OPEN_MAX_BYTES, openerCommand, planOpen, resultBytes, saveBytes, writeTempImage } from "./open-file.js";
 
 // ── Stream rendering (pure, exported for tests) ───────────────────────────────
 
@@ -481,7 +483,7 @@ export class TerminalClient {
   }
 
   /** The git gateway's connections (docs/git-gateway-design.md): connect, disconnect or list the caller's. */
-  async sandboxGitConnect(action: "connect" | "disconnect" | "list", o: { url?: string; path?: string; remote?: string; token?: string }): Promise<void> {
+  async sandboxGitConnect(action: "connect" | "disconnect" | "list", o: { url?: string; path?: string; remote?: string; token?: string; pullRequests?: boolean; apiToken?: string }): Promise<void> {
     const resp = await this.#request({ type: "sandbox.git_connect", id: randomUUID(), action, ...o });
     if (resp.type !== "response.ok") {
       this.#printError(resp);
@@ -489,11 +491,11 @@ export class TerminalClient {
       process.exitCode = 1;
       return;
     }
-    const data = resp.data as { connections?: Array<{ url: string; kind: string; auth: string; connectedAt: number }>; url?: string; kind?: string; auth?: string; via?: string; removed?: boolean };
+    const data = resp.data as { connections?: Array<{ url: string; kind: string; auth: string; connectedAt: number; pullRequestsAs?: string }>; pullRequestsAs?: string; url?: string; kind?: string; auth?: string; via?: string; removed?: boolean };
     if (action === "list") {
       const list = data.connections ?? [];
       if (list.length === 0) console.log("No remote is connected for agents. Connect one: codeoid sandbox git connect [dir]");
-      for (const c of list) console.log(`  ${sanitizeTerminalOutput(c.url)}  ${c.kind}, ${c.auth === "ssh" ? "your ssh key" : c.auth === "token" ? "a token" : "your git credential"}  (since ${new Date(c.connectedAt).toISOString().slice(0, 10)})`);
+      for (const c of list) console.log(`  ${sanitizeTerminalOutput(c.url)}  ${c.kind}, ${c.auth === "ssh" ? "your ssh key" : c.auth === "token" ? "a token" : "your git credential"}${c.pullRequestsAs ? `, pull requests as ${sanitizeTerminalOutput(c.pullRequestsAs)}` : ""}  (since ${new Date(c.connectedAt).toISOString().slice(0, 10)})`);
       return;
     }
     if (action === "disconnect") {
@@ -504,6 +506,11 @@ export class TerminalClient {
     console.log(`Connected: agents in your sandboxed sessions may fetch from ${sanitizeTerminalOutput(data.url ?? "")} and push branches of their own, with ${how}.`);
     if (data.via) console.log(`  As your ssh config says now: ${sanitizeTerminalOutput(data.via)} (taken once, as data; later changes to your ssh config don't apply until you connect again).`);
     console.log("  Never a protected branch (sandbox.push.protectedBranches: main and master unless you set it) or the remote's default branch; no force push, no deletes, no tags. In guarded mode you're asked for each push.");
+    if (data.pullRequestsAs) console.log(`  They may also open pull requests there from the branches they push, as ${sanitizeTerminalOutput(data.pullRequestsAs)}, and read their checks. Nothing merges, closes or comments.`);
+    else if (o.pullRequests) {
+      console.error("  They may NOT open pull requests there: the daemon is older than this command. Update and restart it, then connect again.");
+      process.exitCode = 1;
+    }
     console.log("  A pushed branch runs the repository's CI as that branch defines it, with the CI's secrets.");
     if (process.platform === "linux") console.log("  On Linux, Claude's own sandbox can't let in one unix socket alone: with a remote connected, its commands can reach the other unix sockets they can see (local database sockets stay hidden).");
   }
@@ -952,6 +959,73 @@ export class TerminalClient {
       const snap = t.checkpoint ? "" : list.checkpointsSupported ? "  [no snapshot]" : "";
       console.log(`${String(t.index).padStart(3)}. ${S(t.preview)}${tag}${snap}`);
     }
+  }
+
+  /**
+   * `codeoid open` — fetch a file from the session's workdir through the
+   * daemon and show it: a raster image in the system's viewer (open-file.ts
+   * says why nothing else goes there), or any file saved / written to stdout.
+   */
+  async openSessionFile(
+    sessionIdOrName: string,
+    file: string,
+    opts: { output?: string; stdout?: boolean; force?: boolean } = {},
+  ): Promise<void> {
+    const sessionId = await this.#resolveSession(sessionIdOrName);
+    if (!sessionId) {
+      process.exitCode = 1;
+      return;
+    }
+    // A 10 MiB read is ~14 MB of base64 on the wire: give it longer than the default.
+    const resp = await this.#request({ type: "fs.read", id: randomUUID(), sessionId, path: file, maxBytes: OPEN_MAX_BYTES }, 120_000);
+    if (resp.type !== "fs.read.result") {
+      this.#printError(resp);
+      process.exitCode = 1;
+      return;
+    }
+    if ((opts.output || opts.stdout) && resp.truncated) {
+      console.error(`${S(resp.path)} is ${resp.size} bytes, more than the ${OPEN_MAX_BYTES / (1024 * 1024)} MiB the daemon reads.`);
+      process.exitCode = 1;
+      return;
+    }
+    // The daemon sends a file without NUL bytes as text: one that isn't valid
+    // UTF-8 then arrives with replacement characters, not its own bytes.
+    if ((opts.output || opts.stdout) && resp.encoding === "utf-8" && resp.content.includes("\uFFFD")) {
+      console.error(`Note: ${S(resp.path)} isn't valid UTF-8 text; the copy has U+FFFD where its other bytes were.`);
+    }
+    if (opts.stdout) {
+      // The agent wrote these bytes: on a terminal they could be escape
+      // sequences (a clipboard write, a title). Pipe them, or say --force.
+      if (process.stdout.isTTY && opts.force !== true) {
+        console.error("Not writing a file's raw bytes to a terminal: pipe it somewhere, or add --force.");
+        process.exitCode = 1;
+        return;
+      }
+      process.stdout.write(resultBytes(resp));
+      return;
+    }
+    if (opts.output) {
+      try {
+        await saveBytes(opts.output, resultBytes(resp), opts.force === true);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        console.error(code === "EEXIST" ? `${opts.output} already exists (--force replaces it).` : `Couldn't write ${opts.output}: ${(err as Error).message}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`Saved ${S(resp.path)} to ${opts.output} (${resp.size} bytes).`);
+      return;
+    }
+    const plan = planOpen(resp);
+    if (plan.kind === "refuse") {
+      console.error(S(plan.reason));
+      process.exitCode = 1;
+      return;
+    }
+    const tmp = await writeTempImage(plan);
+    const argv = openerCommand(process.platform, tmp);
+    const opened = argv ? await launchDetached(argv) : false;
+    console.log(opened ? `Opened ${S(resp.path)} (${tmp}).` : `No viewer to open it with here; the image is at ${tmp}.`);
   }
 
   /** `codeoid mcp refresh` — apply Claude's current MCP config to a session (#395). */
@@ -1699,4 +1773,20 @@ export function workstreamSummary(ws: SessionInfo["workstream"]): string | undef
     : ws.source === "migrated" ? `from its folder${ws.matchedBy ? ` (${ws.matchedBy})` : ""}`
     : ws.source;
   return `workstream: ${label} — ${how}${ws.orphaned ? " — no longer configured: move it to another workstream" : ""}`;
+}
+
+/** Start a viewer and leave it running; false when it couldn't be started. */
+function launchDetached(argv: string[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: "ignore" });
+      child.once("error", () => resolve(false));
+      child.once("spawn", () => {
+        child.unref();
+        resolve(true);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
 }

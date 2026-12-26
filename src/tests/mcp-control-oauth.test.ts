@@ -263,6 +263,46 @@ describe("tokens", () => {
     expect(auto.scopes).toContain(SCOPES.SESSION_APPROVE);
   });
 
+  it("git and unsandboxed are each off unless approved or changed by the owner; read live; unsandboxed goes with autonomy", async () => {
+    const env = setup({ t: 1_000 });
+    const plain = await env.signIn({ autonomous: true });
+    expect(env.server.grants(OWNER)[0]).toMatchObject({ autonomous: true, git: false, unsandboxed: false });
+    expect(env.server.verifyAccessToken(plain.tokens.access_token).connection).toEqual({ id: env.server.grants(OWNER)[0]?.id as string, unsandboxed: false });
+    const id = env.server.grants(OWNER)[0]?.id as string;
+    // The same token, its owner's change in effect at its next use; what isn't named stays.
+    expect(env.server.setPermissions(id, OWNER, { unsandboxed: true })).toMatchObject({ ok: true, grant: { git: false, unsandboxed: true } });
+    expect(env.server.setPermissions(id, OWNER, { git: true })).toMatchObject({ ok: true, grant: { git: true, unsandboxed: true } });
+    expect(env.server.verifyAccessToken(plain.tokens.access_token).connection?.unsandboxed).toBe(true);
+    expect(env.server.verifyAccessToken(plain.tokens.access_token).scopes).not.toContain(SCOPES.SETTINGS_WRITE);
+    env.server.setPermissions(id, OWNER, { unsandboxed: false });
+    expect(env.server.verifyAccessToken(plain.tokens.access_token).connection?.unsandboxed).toBe(false);
+    expect(env.audit.filter((a) => a === "mcp.oauth.permissions")).toHaveLength(3);
+    // Another owner's, an ended one's and one without autonomy: refused.
+    expect(env.server.setPermissions(id, { ...OWNER, sub: "user:else" }, { git: true }).ok).toBe(false);
+    expect(env.server.setPermissions(id, { ...OWNER, scopes: [SCOPES.SETTINGS_WRITE] }, { unsandboxed: true }).ok).toBe(false);
+    env.server.revoke(id, OWNER);
+    expect(env.server.setPermissions(id, OWNER, { git: true }).ok).toBe(false);
+    expect(env.server.gitOf(id, OWNER)).toBe("ended");
+    await env.signIn();
+    const operate = env.server.grants(OWNER)[0]?.id as string;
+    expect(env.server.setPermissions(operate, OWNER, { unsandboxed: true })).toMatchObject({ ok: false, error: expect.stringContaining("goes with autonomy") });
+    const clientId = (await env.register()).body.client_id as string;
+    const s = await env.startSignIn(clientId, pkce().challenge);
+    expect(env.server.approve(s.code, OWNER, { autonomous: false, unsandboxed: true })).toMatchObject({ ok: false });
+    // The refusal didn't spend the sign-in.
+    expect(env.server.approve(s.code, OWNER, { autonomous: true, git: true, unsandboxed: true })).toMatchObject({ ok: true, grant: { git: true, unsandboxed: true } });
+  });
+
+  it("connections of a daemon from before these permissions gain neither on upgrade", () => {
+    const db = new Database(":memory:");
+    db.exec(`CREATE TABLE mcp_oauth_grants (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, project_id TEXT NOT NULL, owner_sub TEXT NOT NULL, client_id TEXT NOT NULL, client_name TEXT NOT NULL,
+      scopes TEXT NOT NULL, autonomous INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER)`);
+    db.exec("INSERT INTO mcp_oauth_grants (id, account_id, project_id, owner_sub, client_id, client_name, scopes, autonomous, created_at) VALUES ('g', 'acc', 'proj', 'user:owner', 'c', 'Claude', '[]', 1, 1000)");
+    new McpOAuthStore(db);
+    const store = new McpOAuthStore(db); // opened twice: the columns are added once
+    expect(store.grant("g")).toMatchObject({ autonomous: 1, git: 0, unsandboxed: 0 });
+  });
+
   it("expires, rotates on refresh, and a refresh token used twice revokes the connection", async () => {
     const now = { t: 1_000 };
     const env = setup(now);

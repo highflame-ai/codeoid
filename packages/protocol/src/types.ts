@@ -79,6 +79,7 @@ import type {
 } from "./approval-rules.js";
 import type {
   McpConnectionsApproveMsg,
+  McpConnectionsPermitMsg,
   McpConnectionsApproveResultMsg,
   McpConnectionsDenyMsg,
   McpConnectionsListMsg,
@@ -1207,7 +1208,32 @@ export interface ToolCompletedState {
   elapsedMs?: number;
   /** How the tool was confirmed */
   confirmedBy?: "user" | "auto" | "setting";
+  /**
+   * Images the tool returned (a screenshot, an image file it read), checked by
+   * the daemon: the type is sniffed from the bytes, each is at most
+   * {@link TOOL_IMAGE_MAX_BYTES}, and at most {@link TOOL_IMAGE_MAX_COUNT}
+   * per call. Absent when there were none, or when the output was withheld.
+   */
+  images?: ToolImage[];
+  /** How many more images the tool returned than `images` holds (over the caps). */
+  imagesOmitted?: number;
 }
+
+/** One image a tool returned, as recorded on its completed state. */
+export interface ToolImage {
+  mediaType: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+  /** Base64 of the image's bytes. */
+  data: string;
+  width?: number;
+  height?: number;
+}
+
+/** Most bytes (decoded) one recorded tool image may have. */
+export const TOOL_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+/** Most images recorded for one tool call. */
+export const TOOL_IMAGE_MAX_COUNT = 4;
+/** Most bytes (decoded) of images recorded for one tool call. */
+export const TOOL_IMAGE_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 
 export interface ToolCancelledState {
   phase: "cancelled";
@@ -1419,6 +1445,7 @@ export type ClientMessage =
   | ApprovalRulesRemoveMsg
   | McpConnectionsListMsg
   | McpConnectionsApproveMsg
+  | McpConnectionsPermitMsg
   | McpConnectionsDenyMsg
   | McpConnectionsRevokeMsg
   | SecretRevealMsg
@@ -2070,6 +2097,13 @@ export interface SandboxGitConnectMsg extends BaseClientMsg {
   remote?: string;
   /** A dedicated token for an https remote (`user:token` or a token), instead of the caller's own credential. */
   token?: string;
+  /**
+   * Connect it for pull requests too (a repository on github.com): agents may open one from a branch they pushed, as
+   * the caller, and read its checks. With `apiToken` (a GitHub token; needed for an ssh remote), or an https
+   * remote's own credential.
+   */
+  pullRequests?: boolean;
+  apiToken?: string;
 }
 
 /** One entry of the `sandbox.providers` reply's `data.providers`. */
@@ -2688,6 +2722,16 @@ export interface FsReadResultMsg {
   language?: string;
   /** True when content was clipped at maxBytes. */
   truncated: boolean;
+  /**
+   * Set when the file is an image the viewer can show, judged from its bytes
+   * (PNG, JPEG, GIF, WebP: `encoding` is then always "base64") or, for SVG, a
+   * `.svg` name over an `<svg>` document (`encoding` stays "utf-8"). An SVG is
+   * shown only as an image (`<img>`), never as live markup.
+   */
+  mimeType?: "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml";
+  /** A raster image's pixel size from its header, when it could be read. */
+  width?: number;
+  height?: number;
 }
 
 export interface FsBrowseDirResultMsg {
@@ -3679,6 +3723,12 @@ export interface AuthContext {
   delegationDepth: number;
   /** Who delegated (if delegated) */
   delegatedBy?: string;
+  /**
+   * Set by the daemon on a caller that signed in through `/mcp/control`'s OAuth front door: which connection it is,
+   * and whether its owner allowed it to prompt their autonomous sessions that no enforced sandbox holds. Never read
+   * from a token.
+   */
+  connection?: { id: string; unsandboxed: boolean };
   /** Account ID (multi-tenant) */
   accountId: string;
   /** Project ID */

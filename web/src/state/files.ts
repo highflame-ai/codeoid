@@ -17,6 +17,8 @@
 import { batch, createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 
+import { hasImageExtension } from "@highflame/codeoid-core";
+
 import { getClient, newRequestId } from "./connection";
 import type {
   FsEntry,
@@ -144,8 +146,19 @@ interface OpenFile {
   size: number;
   language?: string;
   truncated: boolean;
+  /** An image the viewer can show (the daemon judged it from its bytes). */
+  mimeType?: FsReadResultMsg["mimeType"];
+  width?: number;
+  height?: number;
   error: string | null;
 }
+
+/**
+ * Read cap for a file whose name says image: the daemon's ceiling, so a
+ * screenshot past the 1 MiB default still arrives whole. Other files keep the
+ * default; an image cut at the cap is shown as too large, never half-drawn.
+ */
+export const IMAGE_READ_MAX_BYTES = 10 * 1024 * 1024;
 
 const [openFile, setOpenFile] = createSignal<OpenFile | null>(null);
 
@@ -163,15 +176,24 @@ export async function openFilePath(sessionId: string, path: string): Promise<voi
     error: null,
   });
   try {
-    const id = newRequestId();
-    const result = await getClient().request<FsReadResultMsg>(
-      { type: "fs.read", id, sessionId, path },
-      {
-        waitForResult: (m) =>
-          m.type === "fs.read.result" && m.requestId === id ? m : undefined,
-        timeoutMs: 15_000,
-      },
-    );
+    const read = async (maxBytes?: number) => {
+      const id = newRequestId();
+      return getClient().request<FsReadResultMsg>(
+        { type: "fs.read", id, sessionId, path, ...(maxBytes ? { maxBytes } : {}) },
+        {
+          waitForResult: (m) =>
+            m.type === "fs.read.result" && m.requestId === id ? m : undefined,
+          timeoutMs: 15_000,
+        },
+      );
+    };
+    let result = await read(hasImageExtension(path) ? IMAGE_READ_MAX_BYTES : undefined);
+    // An image under another name, cut at the default cap: read it again whole.
+    if (result.truncated && result.mimeType && !hasImageExtension(path) && result.size <= IMAGE_READ_MAX_BYTES) {
+      const cur = openFile();
+      if (!cur || cur.sessionId !== sessionId || cur.path !== path) return;
+      result = await read(IMAGE_READ_MAX_BYTES);
+    }
     // Race protection: if the user opened another file mid-flight, drop
     // this stale response.
     const cur = openFile();
@@ -185,6 +207,9 @@ export async function openFilePath(sessionId: string, path: string): Promise<voi
       size: result.size,
       ...(result.language ? { language: result.language } : {}),
       truncated: result.truncated,
+      ...(result.mimeType ? { mimeType: result.mimeType } : {}),
+      ...(result.width ? { width: result.width } : {}),
+      ...(result.height ? { height: result.height } : {}),
       error: null,
     });
   } catch (err) {

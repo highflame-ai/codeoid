@@ -21,11 +21,12 @@ import { addDaemonKnownSources, type SecretService } from "./secrets/service.js"
 import { credentialsSchema } from "./credentials/schema.js";
 import { workstreamsSchema } from "./workstreams/schema.js";
 import { registerSecretPaths } from "./secret-paths.js";
+import type { PullRequestCall } from "./sandbox/pull-request-tools.js";
 import { type RequestDirectoryInput, type SandboxMcpMount, SandboxMcpHttp } from "./sandbox/request-directory.js";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { type FleetCardTarget, type ForkPoint, RewindError, type SendHold, SendStoppedError, SHUTDOWN_AUTH, Session, type AttachedClient, type WindowScope } from "./session.js";
+import { type FleetCardTarget, type ForkPoint, RewindError, type SendHold, SendStoppedError, SHUTDOWN_AUTH, Session, type AttachedClient, type SessionGitHost, type WindowScope } from "./session.js";
 import type { CanonicalTurn } from "./providers/canonical.js";
 import { sweepCheckpoints } from "./checkpoints.js";
 import type { CompareRunRow } from "./store.js";
@@ -207,7 +208,7 @@ import { RoutineError, RoutineService, type RoutineHost } from "./routines/servi
 import { RoutineStore } from "./routines/store.js";
 import type { RoutineRow } from "./routines/types.js";
 import { toRoutineWire, toRunWire } from "./routines/wire.js";
-import { routineFirePath } from "../protocol/types.js";
+import { routineFirePath, SYSTEM_IDENTITY } from "../protocol/types.js";
 import type { SandboxProviderWire, SessionSandboxSetting } from "../protocol/types.js";
 import {
   applyCarriedState,
@@ -219,12 +220,14 @@ import {
   removeForkWorktree,
 } from "./git-worktree.js";
 import { GIT_BIN, hardenedGit } from "./git-env.js";
-import { connectionId, GitCredentials, ownerConfigProblem, ownerPushRewrite, ownerRewrite, probeConnection, repoConfigGet, sshHome, warmOwnerConfig, warmRewrites } from "./git-gateway/connect.js";
+import { apiCredentialId, connectionId, GitCredentials, ownerConfigProblem, ownerPushRewrite, ownerRewrite, probeConnection, repoConfigGet, sshHome, warmOwnerConfig, warmRewrites } from "./git-gateway/connect.js";
 import { type GatewayHost, GitGateway } from "./git-gateway/gateway.js";
 import { hostPathProblem } from "./git-gateway/hostpath.js";
-import { redactCredentials, remoteUrlProblem, shownGitUrl } from "./git-gateway/text.js";
+import { branchTip, checksOf, createPullRequest, defaultBranchOf, githubRepoOf, pullRequestByNumber, pullRequestCredential, pullRequestsFrom } from "./git-gateway/github.js";
+import { plainBranchName, validBranchRef } from "./git-gateway/policy.js";
+import { redactCredentials, remoteUrlProblem, shownGitUrl, shownName } from "./git-gateway/text.js";
 import { resolveSshSnapshot, type SshSnapshot, snapshotProblem, sshConfigText, sshSnapshotLine } from "./git-gateway/ssh-snapshot.js";
-import { systemSsh, upstreamKind } from "./git-gateway/upstream.js";
+import { type HttpsCredential, systemSsh, upstreamKind } from "./git-gateway/upstream.js";
 import type { GitGatewaySpec } from "./sandbox/policy.js";
 import {
   loadSetupRecipe,
@@ -534,6 +537,24 @@ const LOGIN_OUTCOME_TTL_MS = 10 * 60_000;
 /** Backends that can carry a loop worker's `loop_report` tool today. */
 const LOOP_WORKER_PROVIDERS: ReadonlySet<string> = new Set(["claude"]);
 
+/** A connected remote that is a GitHub repository, and the credential the owner gave for pull requests there, if they did. */
+interface GithubRemote {
+  url: string;
+  repo: string;
+  cred?: HttpsCredential;
+}
+
+/** A repository pull requests can be opened on: with whose credential (`username`: whose it is), and the branches agents pushed there with the tips they left. */
+interface PullRequestRepo {
+  repo: string;
+  cred: HttpsCredential;
+  tips: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+/** How many pull requests one owner's agents open on a repository in an hour: they are the owner's word in public. */
+const PULL_REQUESTS_PER_HOUR = 20;
+const pullRequestKey = (owner: string, repo: string): string => `${owner}\0${repo.toLowerCase()}`;
+
 export class SessionManager {
   #sessions = new Map<string, Session>();
   /** Per session, the newest message waiting on its history's load (`#historyGate`): the next one waits behind it. */
@@ -552,7 +573,10 @@ export class SessionManager {
    *  Always constructed: with no minted tokens every request fails closed. */
   readonly #blackboardMcp = new BlackboardMcpHttp();
   /** The sandbox's `request_directory` for the URL-mounting backends (sandbox/request-directory.ts): one token per session. */
-  readonly #sandboxMcp = new SandboxMcpHttp((sessionId, input) => this.#requestDirectoryFor(sessionId, input));
+  readonly #sandboxMcp = new SandboxMcpHttp(
+    (sessionId, input) => this.#requestDirectoryFor(sessionId, input),
+    (sessionId) => this.#sessions.get(sessionId)?.pullRequests(),
+  );
   #sandboxMcpUrl?: string;
   readonly #sandboxMcpTokens = new Map<string, string>();
   #blackboardUrl?: string;
@@ -1213,6 +1237,7 @@ export class SessionManager {
       sandboxMcp: this.#sandboxMcpFor,
       sandboxCheckouts: this.#sandboxCheckoutsFor,
       gitGateway: this.#gitGatewayFor,
+      gitHost: this.#sessionGitHost,
           claudeAccounts: this.#claudeAccounts,
           accounts: this.#accounts,
           claudeAccount: meta.claudeAccount ?? null,
@@ -1220,6 +1245,8 @@ export class SessionManager {
           ...(meta.sandbox ? { sandbox: meta.sandbox } : {}),
           // A meta from before codeoid recorded it: who made the session isn't known, so none of the owner's git access.
           createdByDelegate: meta.createdByDelegate !== false,
+          // The connection that made it, when it was one: a meta that says nothing of it leaves the session without git.
+          ...(typeof meta.createdByConnection === "string" ? { createdByConnection: meta.createdByConnection } : {}),
           ...(meta.fleetAutonomy ? { autonomousByOwner: false } : {}),
           hooks: this.#hooks,
           identityManager: this.#identityManager,
@@ -1771,6 +1798,7 @@ mcpHub: this.#mcpHub,
       case "mcp.connections.approve":
       case "mcp.connections.deny":
       case "mcp.connections.revoke":
+      case "mcp.connections.permit":
         return this.#mcpConnectionsHandle(msg, auth);
       case "mcp.oauth.begin":
         return this.#mcpOAuthBegin(msg, auth);
@@ -2106,6 +2134,7 @@ mcpHub: this.#mcpHub,
       sandboxMcp: this.#sandboxMcpFor,
       sandboxCheckouts: this.#sandboxCheckoutsFor,
       gitGateway: this.#gitGatewayFor,
+      gitHost: this.#sessionGitHost,
               claudeAccounts: this.#claudeAccounts,
               hooks: this.#hooks,
               ...(this.#identityManager
@@ -2596,7 +2625,30 @@ mcpHub: this.#mcpHub,
     opts?: { configuredOnly?: boolean },
   ): Promise<{ models: ModelInfo[]; live: boolean; source?: ModelsSource; notListed?: string[] }> {
     const endpoint = endpointNameOf(providerId);
-    if (endpoint === null) return this.#currentModels(providerId);
+    if (endpoint === null) {
+      const local = this.#config?.providers?.llamacpp;
+      if (providerId === "llamacpp" && local?.enabled) {
+        if (!opts?.configuredOnly) {
+          try {
+            const listed = await fetchListedModels(
+              { baseURL: local.baseUrl, apiKey: local.apiKey, headers: {} },
+              this.#endpointFetch,
+            );
+            return {
+              models: listed.filter((model) => model.chat).map(({ id }) => ({
+                value: id,
+                displayName: id.split("/").pop() || id,
+              })),
+              live: true,
+            };
+          } catch {
+            // The server may be offline while a configured model is still useful.
+          }
+        }
+        if (local.model) return { models: [{ value: local.model, displayName: local.model.split("/").pop() || local.model }], live: false };
+      }
+      return this.#currentModels(providerId);
+    }
     const { models, live, source, notListed } = opts?.configuredOnly
       ? this.#endpointCatalog.configured(endpoint)
       : await this.#endpointCatalog.models(endpoint);
@@ -2623,7 +2675,7 @@ mcpHub: this.#mcpHub,
     // configure it. Anyone else sees its configured models, and nothing is asked of the server.
     const scopes = auth.scopes as string[];
     const configuredOnly =
-      endpointNameOf(provider) !== null &&
+      (provider === "llamacpp" || endpointNameOf(provider) !== null) &&
       ![SCOPES.SESSION_CREATE, SCOPES.SESSION_SEND, SCOPES.SETTINGS_READ].some((sc) => hasScope(scopes, sc));
     const { models, live } = await this.#pickableModels(provider, { configuredOnly });
     return { type: "models.list.result", requestId: msg.id, models, live, provider };
@@ -3814,10 +3866,11 @@ mcpHub: this.#mcpHub,
   /**
    * Connections through `/mcp/control`'s OAuth front door. Every one acts as
    * whoever approves it, so only an owner's own token (settings:write,
-   * undelegated) lists, approves, declines or revokes them.
+   * undelegated) lists, approves, declines or revokes them, or changes what
+   * one may do: a connection never widens itself.
    */
   #mcpConnectionsHandle(
-    msg: Extract<ClientMessage, { type: "mcp.connections.list" | "mcp.connections.approve" | "mcp.connections.deny" | "mcp.connections.revoke" }>,
+    msg: Extract<ClientMessage, { type: "mcp.connections.list" | "mcp.connections.approve" | "mcp.connections.deny" | "mcp.connections.revoke" | "mcp.connections.permit" }>,
     auth: AuthContext,
   ): DaemonMessage {
     if (!hasScope(auth.scopes as string[], SCOPES.SETTINGS_WRITE)) {
@@ -3834,7 +3887,7 @@ mcpHub: this.#mcpHub,
       return { type: "response.error", requestId: msg.id, error: "This daemon doesn't serve OAuth sign-in for /mcp/control (mcpControl.oauth)", code: "invalid_request" };
     }
     if (msg.type === "mcp.connections.approve") {
-      const r = oauth.approve(msg.code, auth, { autonomous: msg.autonomous === true });
+      const r = oauth.approve(msg.code, auth, { autonomous: msg.autonomous === true, git: msg.git === true, unsandboxed: msg.unsandboxed === true });
       if (!r.ok) return { type: "response.error", requestId: msg.id, error: r.error, code: "not_found" };
       return { type: "mcp.connections.approve.result", requestId: msg.id, connection: r.grant };
     }
@@ -3843,9 +3896,21 @@ mcpHub: this.#mcpHub,
         ? { type: "response.ok", requestId: msg.id }
         : { type: "response.error", requestId: msg.id, error: "No sign-in is waiting with that code", code: "not_found" };
     }
-    return oauth.revoke(msg.connectionId, auth)
-      ? { type: "response.ok", requestId: msg.id }
-      : { type: "response.error", requestId: msg.id, error: "No such connection of yours", code: "not_found" };
+    const hadGit = oauth.gitOf(msg.connectionId, auth) === "allowed";
+    if (msg.type === "mcp.connections.permit") {
+      const r = oauth.setPermissions(msg.connectionId, auth, { ...(msg.git !== undefined ? { git: msg.git } : {}), ...(msg.unsandboxed !== undefined ? { unsandboxed: msg.unsandboxed } : {}) });
+      if (!r.ok) return { type: "response.error", requestId: msg.id, error: r.error, code: "invalid_request" };
+      if (hadGit !== r.grant.git) this.#connectionGitChanged(msg.connectionId);
+      return { type: "mcp.connections.approve.result", requestId: msg.id, connection: r.grant };
+    }
+    const revoked = oauth.revoke(msg.connectionId, auth);
+    if (revoked && hadGit) this.#connectionGitChanged(msg.connectionId);
+    return revoked ? { type: "response.ok", requestId: msg.id } : { type: "response.error", requestId: msg.id, error: "No such connection of yours", code: "not_found" };
+  }
+
+  /** Whether a connection may use git changed: the sessions it made get the gateway, or lose it, between turns (each request is judged live anyway). */
+  #connectionGitChanged(connectionId: string): void {
+    for (const s of this.#sessions.values()) if (s.createdByConnection === connectionId) s.gitConnectionsChanged();
   }
 
   /** The key and label of a rule's scope, from what the caller names; an error when it names nothing of theirs. */
@@ -4768,7 +4833,7 @@ mcpHub: this.#mcpHub,
       token = this.#sandboxMcp.mint(sessionId);
       this.#sandboxMcpTokens.set(sessionId, token);
     }
-    return { url: this.#sandboxMcpUrl, token };
+    return { url: this.#sandboxMcpUrl, token, pullRequests: this.#sessions.get(sessionId)?.pullRequests() !== undefined };
   };
 
   /**
@@ -4801,8 +4866,8 @@ mcpHub: this.#mcpHub,
     if (!g) return undefined;
     if (sandboxConfigOf(this.#config).git?.enabled === false) return undefined;
     const live = this.#sessions.get(sessionId);
-    // A session a delegated token made: none (its git isn't routed into a refusal).
-    if (live?.createdByDelegate) return undefined;
+    // A session a delegated token made: none (its git isn't routed into a refusal), but one made by a connection its owner allows git.
+    if (live?.gitWithheld()) return undefined;
     const owner = live?.createdBy ?? this.#store.getSession(sessionId)?.createdBy;
     const all = owner ? this.#store.listGitConnections(owner).map((c) => c.url) : [];
     // Only for an owner who connected a remote: nothing changes for anyone else's sessions.
@@ -4812,6 +4877,194 @@ mcpHub: this.#mcpHub,
     if (urls.length === 0) return undefined;
     return { ...g.forSession(sessionId), urls, root: g.root };
   };
+
+  /** What a session asks about its owner's git besides the gateway: a connection's permission, and pull requests. */
+  readonly #sessionGitHost: SessionGitHost = {
+    connectionGit: (connection, owner) => this.#connectorAuth?.gitOf(connection, owner) ?? "ended",
+    canOpenPullRequests: (sessionId) => {
+      const session = this.#sessions.get(sessionId);
+      return session !== undefined && this.#pullRequestRepos(session).length > 0;
+    },
+    pullRequest: (sessionId, call) => {
+      const session = this.#sessions.get(sessionId);
+      return session ? this.#pullRequest(session, call) : Promise.resolve("Refused: this session is gone.");
+    },
+  };
+
+  /** The session's owner's connected remotes that are GitHub repositories, less another workstream's; `cred` where the owner gave one for pull requests. */
+  #githubRemotes(session: Session): GithubRemote[] {
+    if (!this.#gitGatewayInstance() || !this.#gitCredentials || sandboxConfigOf(this.#config).git?.enabled === false) return [];
+    const out: GithubRemote[] = [];
+    for (const { url } of this.#store.listGitConnections(session.createdBy)) {
+      const conn = this.#store.gitConnection(session.createdBy, url);
+      const repo = conn ? githubRepoOf(conn) : null;
+      if (!conn || !repo || this.#foreignRemote(session, "git-receive-pack", [url, ...sameRepoSpellings(url)])) continue;
+      const cred = this.#gitCredentials.get(apiCredentialId(connectionId(session.createdBy, url)));
+      out.push({ url, repo, ...(cred ? { cred } : {}) });
+    }
+    return out;
+  }
+
+  /**
+   * The repositories the session may open pull requests on. One repository may be connected by more than one URL (its
+   * fetches by one, its pushes by another): agents' branches are any of them's, the credential is whichever has one.
+   */
+  #pullRequestRepos(session: Session): PullRequestRepo[] {
+    const byRepo = new Map<string, GithubRemote[]>();
+    for (const r of this.#githubRemotes(session)) byRepo.set(r.repo.toLowerCase(), [...(byRepo.get(r.repo.toLowerCase()) ?? []), r]);
+    return [...byRepo.values()].flatMap((remotes) => {
+      const cred = remotes.find((r) => r.cred)?.cred;
+      if (!cred) return [];
+      const tips = new Map<string, Set<string>>();
+      for (const r of remotes) for (const [branch, tip] of this.#store.gitAgentBranches(session.createdBy, r.url)) tips.set(branch, (tips.get(branch) ?? new Set()).add(tip));
+      return [{ repo: (remotes[0] as GithubRemote).repo, cred, tips }];
+    });
+  }
+
+  /** Sessions opening a pull request now: one at a time each. */
+  readonly #openingPullRequest = new Set<string>();
+  /** Requests to open one sent to GitHub and not recorded yet, by owner and repository: they count towards the hour's limit. */
+  readonly #pullRequestsSent = new Map<string, number>();
+
+  /** Why no more are opened on `repo` for `owner` now, or null. */
+  #pullRequestLimit(owner: string, repo: string): string | null {
+    const hourAgo = Date.now() - 3_600_000;
+    const opened = this.#store.gitPullRequests(owner, repo).filter((p) => p.createdAt > hourAgo).length;
+    if (opened + (this.#pullRequestsSent.get(pullRequestKey(owner, repo)) ?? 0) < PULL_REQUESTS_PER_HOUR) return null;
+    return `agents opened ${PULL_REQUESTS_PER_HOUR} pull requests on ${repo} in the last hour: ask the owner`;
+  }
+
+  /**
+   * `open_pull_request` and `pull_request_status` for a session (docs/git-gateway-design.md §11): what the agent
+   * reads. Only from a branch an agent of the same owner pushed through the gateway, still where it left it; on a
+   * remote the owner connected for pull requests; the session's word (its rules, its role, its mode, the owner's card)
+   * asked before one is opened, and everything it rests on looked at again right before it is.
+   */
+  async #pullRequest(session: Session, call: PullRequestCall): Promise<string> {
+    const open = call.kind === "open";
+    const refuse = (why: string): string => {
+      if (open) session.notePullRequest({ ok: false, detail: `${call.branch}: ${why}` });
+      return `Refused: ${why}.`;
+    };
+    const access = session.gitAccessProblem(open ? "git-receive-pack" : "git-upload-pack");
+    if (access) return refuse(access);
+    const all = this.#pullRequestRepos(session);
+    if (all.length === 0) return refuse("no remote is connected for pull requests: the owner can connect one (`codeoid sandbox git connect --pull-requests`)");
+    const named = call.repository ? all.filter((r) => r.repo.toLowerCase() === call.repository?.toLowerCase()) : all;
+    if (named.length === 0) return refuse(`${call.repository} isn't connected for pull requests (connected: ${all.map((r) => r.repo).join(", ")})`);
+    if (call.kind === "status") return this.#pullRequestStatus(session, named, call);
+
+    const { branch } = call;
+    if (!validBranchRef(branch) || !plainBranchName(branch)) return refuse("that isn't a plain branch name");
+    if (call.base !== undefined && (!validBranchRef(call.base) || !plainBranchName(call.base))) return refuse("`base` isn't a plain branch name");
+    const having = named.filter((r) => r.tips.has(branch));
+    if (having.length === 0) return refuse(`${branch} isn't a branch an agent pushed through codeoid: push it with git push first`);
+    if (having.length > 1) return refuse(`more than one connected repository has ${branch} (${having.map((r) => r.repo).join(", ")}): name it with \`repository\``);
+    if (this.#openingPullRequest.has(session.id)) return refuse("this session is opening a pull request already: wait for its answer");
+    this.#openingPullRequest.add(session.id);
+    try {
+      return await this.#openPullRequest(session, having[0] as PullRequestRepo, call, refuse);
+    } finally {
+      this.#openingPullRequest.delete(session.id);
+    }
+  }
+
+  async #openPullRequest(session: Session, on: PullRequestRepo, call: Extract<PullRequestCall, { kind: "open" }>, refuse: (why: string) => string): Promise<string> {
+    const { branch } = call;
+    const { repo, cred } = on;
+    // An interrupt from here on (the owner's stop) means none is opened.
+    const stopped = session.stopWatch();
+    const limit = this.#pullRequestLimit(session.createdBy, repo);
+    if (limit) return refuse(limit);
+    const tip = await branchTip(cred, repo, branch);
+    if ("error" in tip) return refuse(tip.error);
+    if (!on.tips.get(branch)?.has(tip.sha)) return refuse(`${branch} isn't where an agent left it on ${repo} (someone else pushed to it): push your work to a new branch`);
+    const already = await pullRequestsFrom(cred, repo, branch, "open");
+    if ("error" in already) return refuse(already.error);
+    const same = already.list.find((p) => call.base === undefined || p.base === call.base);
+    if (same) {
+      this.#store.audit(SYSTEM_IDENTITY.sub, "session.pull_request_read", session.id, `${repo} #${same.number}`);
+      return `Already open: #${same.number} ${same.url} (into ${shownName(same.base)}). What you push to ${branch} goes into it.`;
+    }
+    const base = call.base !== undefined ? { branch: call.base } : await defaultBranchOf(cred, repo);
+    if ("error" in base) return refuse(base.error);
+    if (base.branch === branch) return refuse("a pull request goes into another branch than its own");
+    const text = { title: session.scrubForOthers(call.title).replace(/\s+/g, " ").slice(0, 256), body: session.scrubForOthers(call.body) };
+    const said = await session.decidePullRequest({ repo, branch, sha: tip.sha, base: base.branch, draft: call.draft, as: cred.username, ...text });
+    if ("refused" in said) return refuse(said.refused);
+    const again = await branchTip(cred, repo, branch);
+    if ("error" in again) return refuse(again.error);
+    if (again.sha !== tip.sha) return refuse(`${branch} moved while the pull request was being decided: try again`);
+    // The owner's answer may have taken minutes. Last, with nothing awaited between this and the request: the session
+    // still there and not stopped, what was decided still so, the remote still connected with that credential, the limit.
+    if (stopped()) return refuse("the session was stopped");
+    const lapsed = said.still();
+    if (lapsed) return refuse(lapsed);
+    if (!this.#pullRequestRepos(session).some((r) => r.repo === repo && r.cred.password === cred.password)) return refuse(`${repo} was disconnected or connected again meanwhile: try again`);
+    const full = this.#pullRequestLimit(session.createdBy, repo);
+    if (full) return refuse(full);
+    const key = pullRequestKey(session.createdBy, repo);
+    this.#pullRequestsSent.set(key, (this.#pullRequestsSent.get(key) ?? 0) + 1);
+    const made = await createPullRequest(cred, repo, { branch, base: base.branch, draft: call.draft, ...text });
+    const sent = (this.#pullRequestsSent.get(key) ?? 1) - 1;
+    if (sent > 0) this.#pullRequestsSent.set(key, sent);
+    else this.#pullRequestsSent.delete(key);
+    if ("error" in made) {
+      if (made.status !== 0) return refuse(made.error);
+      this.#store.noteGitPullRequest(session.createdBy, repo, null, branch);
+      return refuse(`${made.error}: it may have been opened all the same (look with pull_request_status before trying again)`);
+    }
+    this.#store.noteGitPullRequest(session.createdBy, repo, made.pr.number, branch);
+    session.notePullRequest({ ok: true, detail: `pull request #${made.pr.number} on ${repo} as ${cred.username}: ${made.pr.url} (${branch} into ${base.branch})` });
+    return `Opened #${made.pr.number}: ${made.pr.url} (${branch} into ${base.branch}, as ${cred.username}). Its checks: pull_request_status.`;
+  }
+
+  /** One opened from a branch agents pushed, or that codeoid opened (its branch may be gone since, merged and deleted). */
+  async #pullRequestStatus(session: Session, repos: readonly PullRequestRepo[], call: Extract<PullRequestCall, { kind: "status" }>): Promise<string> {
+    const opened = new Map(repos.map((r) => [r, this.#store.gitPullRequests(session.createdBy, r.repo)]));
+    const fits = repos.filter((r) => {
+      const ours = opened.get(r) ?? [];
+      if (call.branch !== undefined) return r.tips.has(call.branch) || ours.some((p) => p.branch === call.branch);
+      return repos.length === 1 || ours.some((p) => p.number === call.number);
+    });
+    if (fits.length === 0) return `Refused: ${call.branch !== undefined ? `no agent pushed ${shownName(call.branch)} through codeoid` : `codeoid opened no #${call.number} (name the \`repository\` it is on)`}.`;
+    if (fits.length > 1) return `Refused: more than one connected repository fits (${fits.map((r) => r.repo).join(", ")}): name it with \`repository\`.`;
+    const { repo, cred, tips } = fits[0] as PullRequestRepo;
+    const ours = opened.get(fits[0] as PullRequestRepo) ?? [];
+    let number = call.number;
+    if (number === undefined) {
+      const found = await pullRequestsFrom(cred, repo, call.branch as string, "all");
+      if ("error" in found) return `Couldn't read it: ${found.error}.`;
+      // The open one, else the newest.
+      const one = found.list.find((p) => p.state === "open") ?? found.list[0];
+      if (!one) return `No pull request on ${repo} is from ${shownName(call.branch as string)}.`;
+      number = one.number;
+    }
+    const got = await pullRequestByNumber(cred, repo, number);
+    if ("error" in got) return `Couldn't read it: ${got.error}.`;
+    const { pr } = got;
+    if (!(tips.has(pr.branch) || ours.some((p) => p.number === pr.number)) || (call.branch !== undefined && pr.branch !== call.branch)) return `Refused: #${number} isn't from a branch an agent pushed through codeoid.`;
+    this.#store.audit(SYSTEM_IDENTITY.sub, "session.pull_request_read", session.id, `${repo} #${pr.number}`);
+    const checks = pr.headSha ? await checksOf(cred, repo, pr.headSha) : { checks: [], more: false, unread: ["the latest commit isn't known"] };
+    return JSON.stringify(
+      {
+        repository: repo,
+        number: pr.number,
+        url: pr.url,
+        state: pr.state,
+        draft: pr.draft,
+        branch: shownName(pr.branch),
+        base: shownName(pr.base),
+        commit: pr.headSha,
+        ...(pr.mergeable ? { mergeable: pr.mergeable } : {}),
+        checks: checks.checks,
+        ...(checks.more ? { note: "there are more checks than listed" } : {}),
+        ...(checks.unread.length > 0 ? { notRead: checks.unread } : {}),
+      },
+      null,
+      1,
+    );
+  }
 
   /** Whose each session's gateway requests were (kept past its end: a push it started is still recorded as theirs). */
   readonly #gitGatewayOwners = new Map<string, string>();
@@ -4842,19 +5095,38 @@ mcpHub: this.#mcpHub,
   readonly #allSandboxWritable = (): string[] => [...this.#sessions.values()].flatMap((s) => s.sandboxAgentWritable);
 
   /** Connect `url` for `owner`: their credential proved to reach it, then recorded (an https one kept, 0600). */
-  async #connectGit(owner: string, url: string, by: string, token?: string, sshSnapshot?: SshSnapshot): Promise<{ kind: string; auth: string; via?: string } | { error: string }> {
+  async #connectGit(
+    owner: string,
+    url: string,
+    by: string,
+    token?: string,
+    sshSnapshot?: SshSnapshot,
+    pulls?: { apiToken?: string },
+  ): Promise<{ kind: string; auth: string; via?: string; pullRequestsAs?: string } | { error: string }> {
     if (!this.#gitGatewayInstance() || !this.#gitCredentials) return { error: "the git gateway isn't available on this daemon" };
     const ownConfig = ownerConfigProblem(this.#allSandboxWritable());
     if (ownConfig) return { error: ownConfig };
     const probe = await probeConnection(url, { ...(token ? { token } : {}), ...(sshSnapshot ? { sshSnapshot } : {}), writable: this.#allSandboxWritable(), runDir: join(getConfigDir(), "git-gateway", "run"), ...(testFileRemote(url) ? { testFile: true } : {}) });
     if ("error" in probe) return { error: probe.error };
     const id = connectionId(owner, url);
+    // Pull requests too: their credential proved before anything is recorded (none kept for them otherwise).
+    const chosen = await pullRequestCredential({
+      repo: githubRepoOf({ url, kind: probe.kind, ssh: probe.sshSnapshot ? JSON.stringify(probe.sshSnapshot) : null }),
+      where: shownGitUrl(url),
+      asked: pulls,
+      git: probe.credential,
+      gitBefore: this.#gitCredentials.get(id),
+      kept: this.#gitCredentials.get(apiCredentialId(id)),
+    });
+    if ("error" in chosen) return { error: chosen.error };
+    const { api } = chosen;
+    if (api) this.#gitCredentials.set(apiCredentialId(id), api);
     if (probe.credential) this.#gitCredentials.set(id, probe.credential);
     else this.#gitCredentials.remove(id);
     this.#store.setGitConnection({ owner, url, kind: probe.kind, auth: probe.auth, connectedBy: by, ...(probe.sshSnapshot ? { ssh: JSON.stringify(probe.sshSnapshot) } : {}) });
-    this.#store.audit(by, "sandbox.git_connected", undefined, `${shownGitUrl(url)} ${probe.kind} ${probe.auth} owner=${owner}`);
+    this.#store.audit(by, "sandbox.git_connected", undefined, `${shownGitUrl(url)} ${probe.kind} ${probe.auth} owner=${owner}${api ? ` pull_requests_as=${api.username}` : ""}`);
     this.#gitConnectionsChanged(owner);
-    return { kind: probe.kind, auth: probe.auth, ...(probe.sshSnapshot ? { via: sshSnapshotLine(probe.sshSnapshot) } : {}) };
+    return { kind: probe.kind, auth: probe.auth, ...(probe.sshSnapshot ? { via: sshSnapshotLine(probe.sshSnapshot) } : {}), ...(api ? { pullRequestsAs: api.username } : {}) };
   }
 
   /** An owner's connections changed: their sandboxed sessions get the gateway as it is now, between turns. */
@@ -4913,6 +5185,9 @@ mcpHub: this.#mcpHub,
         if (!yes) return { refused: `${shownGitUrl(url)} isn't connected for agents: the owner can connect it with ${how}` };
         const done = await this.#connectGit(owner, url, yes, undefined, shown);
         if ("error" in done) return { refused: done.error };
+        // Answered minutes later, perhaps: the session's own use of it looked at again.
+        const since = this.#sessions.has(sessionId) ? session.gitAccessProblem(service) : "this session is gone";
+        if (since) return { refused: since };
         conn = this.#store.gitConnection(owner, url);
         if (!conn) return { refused: "the connection wasn't recorded" };
       }
@@ -4975,7 +5250,10 @@ mcpHub: this.#mcpHub,
     if (!hasScope(auth.scopes as string[], SCOPES.SETTINGS_WRITE)) return fail("Missing scope: settings:write", "forbidden");
     if (auth.delegationDepth > 0) return fail("A delegated token can't connect remotes for agents: the owner does.", "forbidden");
     if (msg.action === "list") {
-      return { type: "response.ok", requestId: msg.id, data: { connections: this.#store.listGitConnections(auth.sub).map((c) => ({ ...c, url: shownGitUrl(c.url) })) } };
+      return { type: "response.ok", requestId: msg.id, data: { connections: this.#store.listGitConnections(auth.sub).map((c) => {
+            const as = this.#gitGatewayInstance() ? this.#gitCredentials?.get(apiCredentialId(connectionId(auth.sub, c.url)))?.username : undefined;
+            return { ...c, url: shownGitUrl(c.url), ...(as ? { pullRequestsAs: as } : {}) };
+          }) } };
     }
     let url = msg.url;
     // The remote's own push URL (`remote.<name>.pushurl`), if it has one: where its pushes go.
@@ -5021,6 +5299,7 @@ mcpHub: this.#mcpHub,
       for (const u of forms) {
         removed = this.#store.removeGitConnection(auth.sub, u) || removed;
         this.#gitCredentials?.remove(connectionId(auth.sub, u));
+        this.#gitCredentials?.remove(apiCredentialId(connectionId(auth.sub, u)));
         // Its cache too: nothing of the remote kept, nor reused by a later connect (removed in the background).
         void this.#gitGatewayInstance()?.forget(connectionId(auth.sub, u)).catch(() => {});
       }
@@ -5028,7 +5307,7 @@ mcpHub: this.#mcpHub,
       this.#store.audit(auth.sub, "sandbox.git_disconnected", undefined, `${shownGitUrl(url)} removed=${removed}`);
       return { type: "response.ok", requestId: msg.id, data: { removed, url: shownGitUrl(url) } };
     }
-    const done = await this.#connectGit(auth.sub, url, auth.sub, msg.token);
+    const done = await this.#connectGit(auth.sub, url, auth.sub, msg.token, undefined, msg.pullRequests === true ? { ...(msg.apiToken ? { apiToken: msg.apiToken } : {}) } : undefined);
     if ("error" in done) return fail(`Not connected: ${done.error}`);
     return { type: "response.ok", requestId: msg.id, data: { url: shownGitUrl(url), ...done } };
   }
@@ -5767,6 +6046,7 @@ mcpHub: this.#mcpHub,
       sandboxMcp: this.#sandboxMcpFor,
       sandboxCheckouts: this.#sandboxCheckoutsFor,
       gitGateway: this.#gitGatewayFor,
+      gitHost: this.#sessionGitHost,
       ...(sandboxSetting && Object.keys(sandboxSetting).length > 0 ? { sandbox: sandboxSetting } : {}),
       claudeAccounts: this.#claudeAccounts,
       // The Claude choice also when the session lands elsewhere: it applies if it is switched to Claude.
@@ -6176,6 +6456,7 @@ mcpHub: this.#mcpHub,
       sandboxMcp: this.#sandboxMcpFor,
       sandboxCheckouts: this.#sandboxCheckoutsFor,
       gitGateway: this.#gitGatewayFor,
+      gitHost: this.#sessionGitHost,
           claudeAccounts: this.#claudeAccounts,
           // The collaboration runs on the accounts its lead was created on.
           claudeAccount: parent.claudeAccount,
@@ -6639,6 +6920,7 @@ mcpHub: this.#mcpHub,
       sandboxMcp: this.#sandboxMcpFor,
       sandboxCheckouts: this.#sandboxCheckoutsFor,
       gitGateway: this.#gitGatewayFor,
+      gitHost: this.#sessionGitHost,
         claudeAccounts: this.#claudeAccounts,
         // A fork continues the same conversation — on the same accounts,
         // thinking as hard (#417).
@@ -6903,6 +7185,7 @@ mcpHub: this.#mcpHub,
       sandboxMcp: this.#sandboxMcpFor,
       sandboxCheckouts: this.#sandboxCheckoutsFor,
       gitGateway: this.#gitGatewayFor,
+      gitHost: this.#sessionGitHost,
       claudeAccounts: this.#claudeAccounts,
       hooks: this.#hooks,
       identityManager: this.#identityManager,
@@ -7197,6 +7480,7 @@ mcpHub: this.#mcpHub,
       sandboxMcp: this.#sandboxMcpFor,
       sandboxCheckouts: this.#sandboxCheckoutsFor,
       gitGateway: this.#gitGatewayFor,
+      gitHost: this.#sessionGitHost,
       claudeAccounts: this.#claudeAccounts,
       hooks: this.#hooks,
       identityManager: this.#identityManager,
@@ -8239,6 +8523,7 @@ mcpHub: this.#mcpHub,
       sandboxMcp: this.#sandboxMcpFor,
       sandboxCheckouts: this.#sandboxCheckoutsFor,
       gitGateway: this.#gitGatewayFor,
+      gitHost: this.#sessionGitHost,
           claudeAccounts: this.#claudeAccounts,
           hooks: this.#hooks,
           identityManager: this.#identityManager,
@@ -8346,6 +8631,7 @@ mcpHub: this.#mcpHub,
       sandboxMcp: this.#sandboxMcpFor,
       sandboxCheckouts: this.#sandboxCheckoutsFor,
       gitGateway: this.#gitGatewayFor,
+      gitHost: this.#sessionGitHost,
           claudeAccounts: this.#claudeAccounts,
           hooks: this.#hooks,
           identityManager: this.#identityManager,
@@ -8662,6 +8948,7 @@ mcpHub: this.#mcpHub,
       sandboxMcp: this.#sandboxMcpFor,
       sandboxCheckouts: this.#sandboxCheckoutsFor,
       gitGateway: this.#gitGatewayFor,
+      gitHost: this.#sessionGitHost,
           claudeAccounts: this.#claudeAccounts,
           hooks: this.#hooks,
           identityManager: this.#identityManager,

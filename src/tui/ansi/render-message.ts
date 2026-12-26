@@ -25,11 +25,12 @@ import type {
 	MessageIdentity,
 	SessionInfo,
 	SessionMessage,
+	ToolCompletedState,
 	ToolInfo,
 	ToolRisk,
 	ToolState,
 } from "../../protocol/types.js";
-import { formatCollaborationCost, formatToolRisk, isBackgroundWake, parseBackgroundWake } from "@highflame/codeoid-core";
+import { describeToolImages, formatCollaborationCost, formatToolRisk, isBackgroundWake, parseBackgroundWake } from "@highflame/codeoid-core";
 import { renderMarkdown, type Segment } from "../markdown.js";
 import { computeDiff, truncateToolOutput } from "../diff.js";
 import { fileUri, maybeLink } from "../osc8.js";
@@ -301,6 +302,11 @@ function renderToolRow(
 				.map((ln) => `${BODY_INDENT}${dim(ln)}`)
 				.join("\n"),
 		);
+	}
+	if (phase === "completed") {
+		const done = tool.state as ToolCompletedState;
+		const images = describeToolImages(done.images, done.imagesOmitted);
+		if (images) lines.push(`${BODY_INDENT}${dim(`🖼  ${images}`)}`);
 	}
 
 	return join(lines);

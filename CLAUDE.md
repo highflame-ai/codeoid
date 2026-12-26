@@ -230,6 +230,7 @@ codeoid new <n> [d]  # create session (workdir required unless --worktree); --mo
 codeoid attach <n>   # interactive attach (with scrollback replay)
 codeoid ui [--no-open]  # the web UI; local mode: a one-time link that signs a browser in (the page never carries the token)
 codeoid send <n> <m> # one-shot message
+codeoid open <n> <file> [--output <path> | --stdout] [--force]  # an image from its workdir in the system viewer (raster only, by bytes); any file saved (docs/images.md)
 codeoid interrupt <n>
 codeoid approve <n> [--deny] [--pick N | --id <approvalId>] [--yes]
 codeoid account ls|login <name>|add-key <name>|add-gateway|add-token|add-bedrock|default <name>|use <session> <name>|--follow-default|rm <name> [--backend <id>]  # accounts for every backend (docs/backend-accounts-design.md)
@@ -240,7 +241,7 @@ codeoid sandbox add|remove <session> <dir>   # another dir its commands write, a
 codeoid settings ls [filter] | get <key> | set <key> [value] | unset <key>  # the settings drawer from a terminal (docs/CONFIGURATION.md)
 codeoid mcp config [--scopes observe|operate|full]  # MCP client entry for /mcp/control
 codeoid mcp headers [--scopes …]                    # fresh bearer header (an MCP headersHelper)
-codeoid mcp connections ls | approve <code> [--autonomous] | deny <code> | revoke <id>  # OAuth sign-ins to /mcp/control (a Claude connector, Duet; docs/mcp-control.md)
+codeoid mcp connections ls | approve <code> [--autonomous] [--git] [--unsandboxed] | permit <id> [--[no-]git] [--[no-]unsandboxed] | deny <code> | revoke <id>  # OAuth sign-ins to /mcp/control (a Claude connector, Duet; docs/mcp-control.md)
 codeoid mcp reconnect <session> <server>            # redial a backend MCP server that's down (#389)
 codeoid mcp refresh <session>                       # apply MCP servers changed in Claude's config (#395)
 codeoid mcp approve <session> <server> [--path <f>] [--yes <fingerprint>]  # review, then approve a project's MCP server for every backend (#395)
@@ -255,7 +256,7 @@ codeoid routine add <name> --prompt … [--cron|--every|--at] [--check <cmd>]  #
 codeoid routine add <name> --loop --prompt … --verify "id: cmd" [--test] [--attempts N] [--attempt-minutes N] [--run-minutes N] [--budget N]  # start a loop (--check = gate, --verify = its acceptance checks)
 codeoid routine ls | show | runs | run [--wait] | edit | pause | resume | rm | cancel <runId> | token | preview
 codeoid worktree trust [dir] [--off] [--yes]  # trust the setup command of a repo's .codeoid/setup.yaml, pinned to its blob (docs/CONFIGURATION.md)
-codeoid sandbox git connect [dir] [--remote r | --url u] [--token]  # agents' own git fetch/push reach this remote with your credentials (docs/git-gateway-design.md)
+codeoid sandbox git connect [dir] [--remote r | --url u] [--token] [--pull-requests [--api-token]]  # agents' own git fetch/push reach this remote with your credentials (docs/git-gateway-design.md)
 codeoid sandbox git ls | disconnect [dir] [--remote r | --url u]
 codeoid workstream ls | show <id> | match [dir] [--workstream <id>] | import [--root <dir>]  # named lines of work, what a folder resolves to, a proposal from disk (docs/workstreams-design.md)
 codeoid new <n> <d> --workstream <id> [--override]  # a session's home workstream; default: the folder's, else workstreams.default
@@ -272,6 +273,19 @@ sessions over MCP. Every tool call is an ordinary `ClientMessage` run through
 `SessionManager.handle`, so it shares the WebSocket path's verifier, scopes,
 tenancy, and audit. Keep authorization in `handle`; the endpoint may only
 narrow what is reachable, never grant. See docs/mcp-control.md.
+A connection's own permissions (`git`, `unsandboxed`; `mcp_oauth_grants`, off by
+default, `mcp.connections.permit` with the owner's undelegated token) are read
+live: `unsandboxed` rides on `AuthContext.connection` (set only by
+`McpOAuthServer.verifyAccessToken`) and lets `actionTarget` prompt that owner's
+own autonomous sessions no enforced sandbox holds; `git` is asked by
+`Session.gitWithheld` for a session's `createdByConnection` (docs/git-gateway-design.md §12).
+
+Sandboxed agents open pull requests through the daemon (docs/git-gateway-design.md
+§11): `open_pull_request` / `pull_request_status` (sandbox/pull-request-tools.ts, on
+the `request_directory` server) → `SessionManager.#pullRequest` →
+`Session.decidePullRequest` → git-gateway/github.ts, with a credential the owner
+gave per remote (`--pull-requests`), only from a branch agents pushed. No other
+GitHub call is made for an agent; add one only by name, with its own checks.
 
 Loops (`src/daemon/loops/`, docs/loops.md) pursue an objective in their own
 worktree until the daemon's own checks pass. `LoopService` is the controller:
@@ -612,6 +626,17 @@ deny rules match words in order past options and are a best effort. The card's `
 (`#ruleOffer`), and `session.approve` `save` → `Session.saveApprovalRules`
 (owner's own token, rules worked out again from the gated input) before the
 approval settles; `approval_rules.*` in `SessionManager.#approvalRulesHandle`.
+
+Images (docs/images.md): `fs.read` judges an image from its bytes (`sniffImageType` in packages/core images.ts:
+PNG/JPEG/GIF/WebP always base64, with `mimeType` and the header's pixel size) and marks a `.svg` name over an `<svg>`
+document `image/svg+xml` (sent as text). The web shows every image only through `<img>` with a `data:` URL built
+from re-checked bytes (`rasterDataUrl`, `svgDataUrl`), never SVG as markup. Image blocks in a tool result (every
+backend's shape: `toolResultImages`, src/daemon/tool-images.ts) ride `tool_complete.images` unjudged; Session admits
+them (`admitToolImages`: sniffed type, `TOOL_IMAGE_MAX_*` caps, a header size within `drawableSize`) onto
+`ToolCompletedState.images` only when the output's verdict is keep, the secret scrub left its text unchanged and no
+tool_result hook rewrote it (the hub drops a result's images when its scrub changed the text). They are never in the
+canonical history, memory or a share pack (`withoutToolImages`, also on import).
+`codeoid open` (src/terminal/open-file.ts) hands only a sniffed raster image to the OS opener, under a name it makes.
 
 Routines (`src/daemon/routines/`, docs/routines.md) run sessions on a schedule
 or an API call. `RoutineService` owns the scheduler and runs; it reaches

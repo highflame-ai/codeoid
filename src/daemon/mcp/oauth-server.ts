@@ -53,6 +53,8 @@ export const OPERATE_SCOPES: readonly Scope[] = [
 /** Added for a connection approved with autonomy: it may put a session it starts in autonomous mode (sandboxed). */
 export const AUTONOMOUS_SCOPES: readonly Scope[] = [SCOPES.SESSION_APPROVE];
 
+const UNSANDBOXED_NEEDS_AUTONOMY = "allowing sessions without a sandbox goes with autonomy: approve the connection with autonomous sessions too";
+
 const PAIRING_TTL_MS = 10 * 60_000;
 const CODE_TTL_MS = 60_000;
 const MAX_PENDING = 50;
@@ -98,8 +100,19 @@ export interface McpGrant {
   clientName: string;
   scopes: Scope[];
   autonomous: boolean;
+  /** Sessions it makes may use the git remotes the owner connected (docs/git-gateway-design.md). */
+  git: boolean;
+  /** It may prompt the owner's autonomous sessions that no enforced sandbox holds. */
+  unsandboxed: boolean;
   createdAt: number;
   lastUsedAt: number | null;
+}
+
+/** What an owner allows a connection besides operating their sessions: each off unless they said so. */
+export interface GrantPermissions {
+  autonomous: boolean;
+  git?: boolean;
+  unsandboxed?: boolean;
 }
 
 interface Pairing extends PendingPairing {
@@ -131,6 +144,8 @@ interface GrantRow {
   client_name: string;
   scopes: string;
   autonomous: number;
+  git: number;
+  unsandboxed: number;
   created_at: number;
   last_used_at: number | null;
   revoked_at: number | null;
@@ -193,6 +208,9 @@ export class McpOAuthStore {
       );
       CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_grant ON mcp_oauth_tokens(grant_id);
     `);
+    // Permissions added since a database was made: off for every connection it holds.
+    const have = new Set((this.#db.query("PRAGMA table_info(mcp_oauth_grants)").all() as Array<{ name: string }>).map((c) => c.name));
+    for (const c of ["git", "unsandboxed"]) if (!have.has(c)) this.#db.exec(`ALTER TABLE mcp_oauth_grants ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`);
   }
 
   clientCount(): number {
@@ -205,10 +223,13 @@ export class McpOAuthStore {
     const r = this.#db.query("SELECT client_name, redirect_uris FROM mcp_oauth_clients WHERE client_id = ?").get(clientId) as { client_name: string; redirect_uris: string } | null;
     return r ? { name: r.client_name, redirectUris: JSON.parse(r.redirect_uris) as string[] } : null;
   }
-  addGrant(row: Omit<GrantRow, "last_used_at" | "revoked_at">): void {
+  addGrant(row: Omit<GrantRow, "last_used_at" | "revoked_at" | "git" | "unsandboxed"> & { git?: number; unsandboxed?: number }): void {
     this.#db
-      .query("INSERT INTO mcp_oauth_grants (id, account_id, project_id, owner_sub, client_id, client_name, scopes, autonomous, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(row.id, row.account_id, row.project_id, row.owner_sub, row.client_id, row.client_name, row.scopes, row.autonomous, row.created_at);
+      .query("INSERT INTO mcp_oauth_grants (id, account_id, project_id, owner_sub, client_id, client_name, scopes, autonomous, git, unsandboxed, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.id, row.account_id, row.project_id, row.owner_sub, row.client_id, row.client_name, row.scopes, row.autonomous, row.git ?? 0, row.unsandboxed ?? 0, row.created_at);
+  }
+  setPermissions(grantId: string, p: { git: number; unsandboxed: number }): void {
+    this.#db.query("UPDATE mcp_oauth_grants SET git = ?, unsandboxed = ? WHERE id = ? AND revoked_at IS NULL").run(p.git, p.unsandboxed, grantId);
   }
   grant(id: string): GrantRow | null {
     return this.#db.query("SELECT * FROM mcp_oauth_grants WHERE id = ?").get(id) as GrantRow | null;
@@ -456,7 +477,7 @@ export class McpOAuthServer {
       `<p><b>${escapeHtml(pairing.clientName)}</b> (returning to <code>${escapeHtml(pairing.redirectHost)}</code>) asks to drive your codeoid sessions.</p>
 <p class="code">${escapeHtml(pairing.code)}</p>
 <p>Type this code into a codeoid you're signed in to:</p>
-<ul><li>the web UI: Settings → Connections</li><li>a terminal: <code>codeoid mcp connections approve ${escapeHtml(pairing.code)}</code> (add <code>--autonomous</code> to let it start sandboxed autonomous sessions)</li></ul>
+<ul><li>the web UI: Settings → Connections</li><li>a terminal: <code>codeoid mcp connections approve ${escapeHtml(pairing.code)}</code> (add <code>--autonomous</code> to let it start sandboxed autonomous sessions; <code>--help</code> lists what else it can be allowed)</li></ul>
 <p class="muted">Only if you opened this sign-in yourself, just now. Never type a code someone else sent you. This page checks again every few seconds; the code expires in ${minutes} min.</p>`,
       3,
     );
@@ -474,8 +495,9 @@ export class McpOAuthServer {
    * The owner approves a pairing by the code they typed: a grant for them,
    * delegated, with the scopes chosen — never more than the approver holds.
    */
-  approve(code: string, owner: AuthContext, opts: { autonomous: boolean }): { ok: true; grant: McpGrant } | { ok: false; error: string } {
+  approve(code: string, owner: AuthContext, opts: GrantPermissions): { ok: true; grant: McpGrant } | { ok: false; error: string } {
     const held = new Set(owner.scopes as string[]);
+    if (opts.unsandboxed && !opts.autonomous) return { ok: false, error: UNSANDBOXED_NEEDS_AUTONOMY };
     if (opts.autonomous && !held.has(SCOPES.SESSION_APPROVE)) return { ok: false, error: "allowing autonomous sessions needs session:approve, which your token lacks" };
     const pairing = this.#codeLookup(code, owner);
     if ("error" in pairing) return { ok: false, error: pairing.error };
@@ -491,12 +513,46 @@ export class McpOAuthServer {
       client_name: pairing.clientName,
       scopes: JSON.stringify(scopes),
       autonomous: opts.autonomous ? 1 : 0,
+      git: opts.git ? 1 : 0,
+      unsandboxed: opts.unsandboxed ? 1 : 0,
       created_at: at,
     });
     pairing.status = "approved";
     pairing.grantId = id;
-    this.#audit(owner.sub, "mcp.oauth.approve", `grant=${id} client=${pairing.clientId} autonomous=${opts.autonomous}`);
-    return { ok: true, grant: { id, clientId: pairing.clientId, clientName: pairing.clientName, scopes, autonomous: opts.autonomous, createdAt: at, lastUsedAt: null } };
+    this.#audit(owner.sub, "mcp.oauth.approve", `grant=${id} client=${pairing.clientId} autonomous=${opts.autonomous} git=${opts.git === true} unsandboxed=${opts.unsandboxed === true}`);
+    return {
+      ok: true,
+      grant: { id, clientId: pairing.clientId, clientName: pairing.clientName, scopes, autonomous: opts.autonomous, git: opts.git === true, unsandboxed: opts.unsandboxed === true, createdAt: at, lastUsedAt: null },
+    };
+  }
+
+  /**
+   * The owner changes what one of their live connections may do (`git`, `unsandboxed`; what isn't named stays).
+   * Read on every use, so a permission taken back stops at once. The caller has checked it is the owner's own
+   * undelegated token: a connection never reaches this.
+   */
+  setPermissions(id: string, owner: AuthContext, p: { git?: boolean; unsandboxed?: boolean }): { ok: true; grant: McpGrant } | { ok: false; error: string } {
+    const g = this.#ownGrant(id, owner);
+    if (!g) return { ok: false, error: "No such connection of yours" };
+    if (p.unsandboxed && g.autonomous !== 1) return { ok: false, error: UNSANDBOXED_NEEDS_AUTONOMY };
+    if (p.unsandboxed && !(owner.scopes as string[]).includes(SCOPES.SESSION_APPROVE)) return { ok: false, error: "allowing sessions without a sandbox needs session:approve, which your token lacks" };
+    const next = { git: p.git === undefined ? g.git : p.git ? 1 : 0, unsandboxed: p.unsandboxed === undefined ? g.unsandboxed : p.unsandboxed ? 1 : 0 };
+    this.#store.setPermissions(id, next);
+    this.#audit(owner.sub, "mcp.oauth.permissions", `grant=${id} git=${next.git === 1} unsandboxed=${next.unsandboxed === 1}`);
+    return { ok: true, grant: toGrant({ ...g, ...next }) };
+  }
+
+  /** Whether connection `id` may use its owner's git remotes: `allowed`, `off`, or `ended` (it is no live connection of `owner`'s). Asked on every use. */
+  gitOf(id: string, owner: Pick<AuthContext, "sub" | "accountId" | "projectId">): "allowed" | "off" | "ended" {
+    const g = this.#ownGrant(id, owner);
+    return !g ? "ended" : g.git === 1 ? "allowed" : "off";
+  }
+
+  /** One of the owner's connections that hasn't ended, or null. */
+  #ownGrant(id: string, owner: Pick<AuthContext, "sub" | "accountId" | "projectId">): GrantRow | null {
+    const g = this.#store.grant(id);
+    if (!g || g.revoked_at || this.#expired(g) || g.account_id !== owner.accountId || g.project_id !== owner.projectId || g.owner_sub !== owner.sub) return null;
+    return g;
   }
 
   deny(code: string, owner: AuthContext): boolean {
@@ -603,6 +659,7 @@ export class McpOAuthServer {
       scopes: JSON.parse(g.scopes) as Scope[],
       delegationDepth: 1,
       delegatedBy: g.owner_sub,
+      connection: { id: g.id, unsandboxed: g.unsandboxed === 1 && g.autonomous === 1 },
       accountId: g.account_id,
       projectId: g.project_id,
       exp: Math.floor(row.expires_at / 1000),
@@ -746,6 +803,8 @@ function toGrant(g: GrantRow): McpGrant {
     clientName: g.client_name,
     scopes: JSON.parse(g.scopes) as Scope[],
     autonomous: g.autonomous === 1,
+    git: g.git === 1,
+    unsandboxed: g.unsandboxed === 1,
     createdAt: g.created_at,
     lastUsedAt: g.last_used_at,
   };

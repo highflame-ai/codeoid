@@ -1434,8 +1434,14 @@ sandboxGitCmd
   .option("--remote <name>", "the remote (default: origin)")
   .option("--url <url>", "the remote's URL, instead of a repository and remote")
   .option("--token", "use a dedicated token for an https remote (user:token, or the token), read from the terminal or stdin")
+  .option("--pull-requests", "also let agents open pull requests from the branches they push, as you, and read their checks (github.com only): with your git credential for an https remote, or a GitHub token asked for (an ssh remote needs one)")
+  .option("--api-token", "with --pull-requests: ask for a GitHub token for them, though the https remote has a credential")
   .option("--yes", "connect a repository's remote without asking to confirm its URL (needed without a terminal)")
-  .action(async (dir: string | undefined, o: { remote?: string; url?: string; token?: boolean; yes?: boolean }) => {
+  .action(async (dir: string | undefined, o: { remote?: string; url?: string; token?: boolean; pullRequests?: boolean; apiToken?: boolean; yes?: boolean }) => {
+    if (o.apiToken && !o.pullRequests) {
+      console.error("--api-token goes with --pull-requests.");
+      process.exit(1);
+    }
     const client = new TerminalClient(loadConfig());
     await client.connect();
     // Asked first: a push URL connected below uses it too.
@@ -1460,7 +1466,21 @@ sandboxGitCmd
         else if (await confirmOnTerminal("Connect that too? [y/N] ", o.yes, "")) await client.sandboxGitConnect("connect", { url: found.rawPushUrl });
       }
     }
-    await client.sandboxGitConnect("connect", { url, ...(token ? { token } : {}) });
+    const needsApiToken = o.pullRequests && (o.apiToken || !/^https:/i.test(url));
+    if (token && needsApiToken && !process.stdin.isTTY) {
+      console.error("Two tokens can't be read from one pipe: connect with --token first, then again with --pull-requests --api-token.");
+      process.exit(1);
+    }
+    let apiToken: string | undefined;
+    if (needsApiToken) {
+      console.log("Pull requests need a GitHub token: a fine-grained one for that repository alone, with Pull requests (read and write), Contents, Commit statuses and Actions (read). They are opened as the account it belongs to.");
+      apiToken = (await readSecret("GitHub token for pull requests: ")).trim();
+      if (!apiToken) {
+        console.error("No token given: nothing connected.");
+        process.exit(1);
+      }
+    }
+    await client.sandboxGitConnect("connect", { url, ...(token ? { token } : {}), ...(o.pullRequests ? { pullRequests: true } : {}), ...(apiToken ? { apiToken } : {}) });
     client.disconnect();
   });
 
@@ -1533,6 +1553,20 @@ program
     await client.connect();
     await client.sendMessage(session, messageParts.join(" "));
     client.disconnect();
+  });
+
+program
+  .command("open <session> <file>")
+  .description("Show a file from a session's workdir: an image (PNG, JPEG, GIF, WebP) in your system's viewer; any file with --output or --stdout")
+  .option("-o, --output <path>", "save a copy here instead of opening it")
+  .option("--stdout", "write the file's bytes to stdout")
+  .option("-f, --force", "with --output, replace a file already there; with --stdout, write to a terminal too")
+  .action(async (session: string, file: string, o: { output?: string; stdout?: boolean; force?: boolean }) => {
+    if (o.output && o.stdout) {
+      console.error("--output and --stdout don't go together");
+      process.exit(1);
+    }
+    await withClient((c) => c.openSessionFile(session, file, o));
   });
 
 program
@@ -2274,6 +2308,16 @@ const mcp = program
 
 const connections = mcp.command("connections").description("Connections that signed in to /mcp/control with OAuth (a claude.ai connector, Claude Duet): approve, list, revoke");
 
+/** What a connection may do, in a few words. */
+const mayDo = (g: { autonomous: boolean; git?: boolean; unsandboxed?: boolean }): string => ["operate", ...(g.autonomous ? ["autonomous"] : []), ...(g.git ? ["git"] : []), ...(g.unsandboxed ? ["unsandboxed"] : [])].join(" + ");
+const GIT_PERMISSION = "sessions it makes may use the git remotes you connected (codeoid sandbox git connect): fetch, push branches of their own and, where you connected one for pull requests, open them as you. In autonomous mode without asking you";
+const UNSANDBOXED_PERMISSION = "it may also prompt your autonomous sessions that have no enforced sandbox (or have Docker access, or your home as their workspace): whatever it asks there runs as you on this machine, with your files and logins";
+/** The owner's yes to letting a connection past the sandbox, said in full. */
+const confirmUnsandboxed = async (yes: boolean | undefined): Promise<boolean> => {
+  console.log(`Without a sandbox: ${UNSANDBOXED_PERMISSION}.`);
+  return confirmOnTerminal("Allow it? [y/N] ", yes, "Not changed: pass --yes to allow it without a terminal to confirm in.");
+};
+
 /** "2026-12-13 10:42" from epoch ms. */
 const whenMs = (ms: number | null): string => (ms ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") : "never");
 
@@ -2291,11 +2335,11 @@ connections
       if (resp.pending.length > 0) {
         console.log("Waiting for approval:");
         for (const p of resp.pending) console.log(`  ${sanitizeTerminalOutput(p.clientName)} (returns to ${sanitizeTerminalOutput(p.redirectHost)})  expires ${whenMs(p.expiresAt)}`);
-        console.log("  approve: codeoid mcp connections approve <code shown on the sign-in page> [--autonomous]");
+        console.log("  approve: codeoid mcp connections approve <code shown on the sign-in page> [--autonomous] [--git] [--unsandboxed]");
       }
       if (resp.connections.length === 0 && resp.enabled) console.log("No connections.");
       for (const g of resp.connections) {
-        console.log(`  ${g.id}  ${sanitizeTerminalOutput(g.clientName)}  ${g.autonomous ? "operate + autonomous" : "operate"}  since ${whenMs(g.createdAt)}  last used ${whenMs(g.lastUsedAt)}`);
+        console.log(`  ${g.id}  ${sanitizeTerminalOutput(g.clientName)}  ${mayDo(g)}  since ${whenMs(g.createdAt)}  last used ${whenMs(g.lastUsedAt)}`);
       }
     }),
   );
@@ -2304,15 +2348,61 @@ connections
   .command("approve <code>")
   .description("Approve the sign-in whose page shows <code> (only one you opened yourself): it acts as you (delegated) and can create, prompt and stop sessions")
   .option("--autonomous", "also let it start autonomous sessions, and prompt yours, only where the OS sandbox is on and enforced, without Docker access, and not in your home directory")
-  .action((code: string, opts: { autonomous?: boolean }) =>
+  .option("--git", GIT_PERMISSION)
+  .option("--unsandboxed", `${UNSANDBOXED_PERMISSION}. Needs --autonomous; asks you to confirm`)
+  .option("--yes", "with --unsandboxed: don't ask to confirm (needed without a terminal)")
+  .action((code: string, opts: { autonomous?: boolean; git?: boolean; unsandboxed?: boolean; yes?: boolean }) =>
     withClient(async (c) => {
-      const resp = await c.request({ type: "mcp.connections.approve", id: randomUUID(), code: code.trim(), ...(opts.autonomous ? { autonomous: true } : {}) });
+      if (opts.unsandboxed && !(await confirmUnsandboxed(opts.yes))) {
+        process.exitCode = 1;
+        return;
+      }
+      const resp = await c.request({
+        type: "mcp.connections.approve",
+        id: randomUUID(),
+        code: code.trim(),
+        ...(opts.autonomous ? { autonomous: true } : {}),
+        ...(opts.git ? { git: true } : {}),
+        ...(opts.unsandboxed ? { unsandboxed: true } : {}),
+      });
       if (resp.type !== "mcp.connections.approve.result") {
         process.exitCode = 1;
         return c.printError(resp);
       }
-      console.log(`Approved ${sanitizeTerminalOutput(resp.connection.clientName)} (${resp.connection.id})${resp.connection.autonomous ? ", with autonomous sessions" : ""}. The sign-in page finishes on its own.`);
+      console.log(`Approved ${sanitizeTerminalOutput(resp.connection.clientName)} (${resp.connection.id}): ${mayDo(resp.connection)}. The sign-in page finishes on its own.`);
+      if ((opts.git && !resp.connection.git) || (opts.unsandboxed && !resp.connection.unsandboxed)) {
+        console.error("The daemon didn't take every permission you gave: it's older than this command. Update and restart it, then `codeoid mcp connections permit`.");
+        process.exitCode = 1;
+      }
       console.log(`Revoke with: codeoid mcp connections revoke ${resp.connection.id}`);
+    }),
+  );
+
+connections
+  .command("permit <id>")
+  .description("Change what one of your connections may do, from its next call (no new sign-in): each permission is off unless you turn it on")
+  .option("--git", GIT_PERMISSION)
+  .option("--no-git", "take git back: sessions it made stop reaching your remotes at once")
+  .option("--unsandboxed", `${UNSANDBOXED_PERMISSION}. Only for a connection approved with autonomy; asks you to confirm`)
+  .option("--no-unsandboxed", "take that back")
+  .option("--yes", "with --unsandboxed: don't ask to confirm (needed without a terminal)")
+  .action((id: string, opts: { git?: boolean; unsandboxed?: boolean; yes?: boolean }) =>
+    withClient(async (c) => {
+      if (opts.git === undefined && opts.unsandboxed === undefined) {
+        console.error("Say what to change: --git, --no-git, --unsandboxed or --no-unsandboxed.");
+        process.exitCode = 1;
+        return;
+      }
+      if (opts.unsandboxed && !(await confirmUnsandboxed(opts.yes))) {
+        process.exitCode = 1;
+        return;
+      }
+      const resp = await c.request({ type: "mcp.connections.permit", id: randomUUID(), connectionId: id, ...(opts.git !== undefined ? { git: opts.git } : {}), ...(opts.unsandboxed !== undefined ? { unsandboxed: opts.unsandboxed } : {}) });
+      if (resp.type !== "mcp.connections.approve.result") {
+        process.exitCode = 1;
+        return c.printError(resp);
+      }
+      console.log(`${sanitizeTerminalOutput(resp.connection.clientName)} (${resp.connection.id}): ${mayDo(resp.connection)}.`);
     }),
   );
 

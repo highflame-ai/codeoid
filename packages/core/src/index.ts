@@ -10,3 +10,4 @@ export * from "./slash.js";
 export * from "./models.js";
 export * from "./background-wake.js";
 export * from "./sandbox.js";
+export * from "./images.js";

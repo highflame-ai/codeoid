@@ -53,7 +53,8 @@ export interface GatewayHost {
   /** `signal`: the agent's git went (a card raised for it is withdrawn). */
   grant(sessionId: string, service: GitService, url: string, signal?: AbortSignal): Promise<GatewayGrant | { refused: string }>;
   /** The session's word on a checked push (its role, its mode, the owner's answer); `signal`: the agent's git is gone. */
-  approve(sessionId: string, push: GatewayPush, signal: AbortSignal): Promise<{ ok: true } | { refused: string }>;
+  /** `still`: why it no longer holds, or null: asked right before the push goes (what allowed it may be taken back meanwhile). */
+  approve(sessionId: string, push: GatewayPush, signal: AbortSignal): Promise<{ ok: true; still?: () => string | null } | { refused: string }>;
   /** The remote's branches as a refresh found them (a branch agents made, gone from it, is no longer theirs). */
   /** The remote's branches as of a refresh that started at `since` (records made after it aren't judged by it). */
   remoteHeads?(sessionId: string, url: string, heads: ReadonlySet<string>, since: number): void;
@@ -783,6 +784,9 @@ export class GitGateway {
       this.#host.report(t.sessionId, { kind: "push", url: t.url, ok: false, detail: "the agent's git was gone before the push started, so nothing was pushed", updates });
       return verdict(false);
     }
+    // What allowed it, taken back since (a connection's git, its autonomy, the session's sandbox): nothing awaited from here to the push.
+    const lapsed = word.still?.();
+    if (lapsed) return refuse(lapsed);
     const pushed = await pushUpstream(t.cache, t.grant.upstream, t.grant.ssh, updates, objects, this.#upstreamTimeoutMs, this.#closing.signal);
     if (!pushed.ok && this.#closing.signal.aborted) {
       const why = "the daemon stopped while the push ran: the remote may or may not have taken it (fetch to see)";

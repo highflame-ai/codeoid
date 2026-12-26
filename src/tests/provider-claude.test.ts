@@ -1488,6 +1488,25 @@ describe("translateSDKMessage – user (tool_result)", () => {
     const events = collectEmits({ type: "user", message: { content: [{ type: "text", text: "hi" }] } });
     expect(events).toHaveLength(0);
   });
+
+  it("hands a result's image blocks over for the transcript (a Read of a PNG, a screenshot)", () => {
+    const data = "iVBORw0KGgo=";
+    const events = collectEmits({
+      type: "user",
+      message: {
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "sdk-t1",
+            content: [{ type: "image", source: { type: "base64", media_type: "image/png", data } }],
+          },
+          { type: "tool_result", tool_use_id: "sdk-t2", content: "plain" },
+        ],
+      },
+    });
+    expect(events[0]).toMatchObject({ type: "tool_complete", output: "[image]", images: [{ data, mediaType: "image/png" }] });
+    expect(events[1]).not.toHaveProperty("images");
+  });
 });
 
 describe("translateSDKMessage – tool_progress", () => {
@@ -1964,6 +1983,31 @@ describe("ClaudeProvider – OAuth registry servers (#390)", () => {
     expect(servers.github).toMatchObject({ type: "http", url: "https://api.githubcopilot.com/mcp" }); // theirs stays
     expect(servers.my_tracker).toBeUndefined(); // nor beside a look-alike of theirs
     expect(servers.notes).toMatchObject({ type: "sdk" }); // codeoid's, the CLI's copy (same URL) dropped
+    openGate();
+    await provider.teardown();
+  });
+
+  it("the pull request tools are on the sandbox's server only while the session has them (docs/git-gateway-design.md §11)", async () => {
+    let has = false;
+    const provider = new ClaudeProvider({
+      sessionId: "test-session",
+      initialBackingId: "test-backing",
+      workspaceId: "ws_test",
+      tenant: { accountId: "acc", projectId: "proj" },
+      requestDirectory: async () => "ok",
+      pullRequests: () => (has ? async () => "opened" : undefined),
+      store: { audit: () => {}, getClaudeCodeSessionId: () => null, setClaudeCodeSessionId: () => {}, getSkillCommandGrants: () => new Map(), setSkillCommandGrant: () => {} } as never,
+    });
+    const tools = (append: string) => {
+      provider.runTurn({ history: [], userMessage: "t", workdir: "/tmp", systemPromptAppend: append, canUseTool: async () => ({ behavior: "allow" as const }) });
+      const o = capturedQueryOpts?.options as { allowedTools?: string[]; mcpServers?: Record<string, { instance?: { tools?: Array<{ name: string }> } }> };
+      // Opening one is never pre-approved to the CLI: it goes to the session's gate.
+      expect(o.allowedTools ?? []).not.toContain("mcp__codeoid_sandbox__open_pull_request");
+      return (o.mcpServers?.codeoid_sandbox?.instance?.tools ?? []).map((t) => t.name);
+    };
+    expect(tools("a")).toEqual(["request_directory"]);
+    has = true;
+    expect(tools("b")).toEqual(["request_directory", "open_pull_request", "pull_request_status"]);
     openGate();
     await provider.teardown();
   });

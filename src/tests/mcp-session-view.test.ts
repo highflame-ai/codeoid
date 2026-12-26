@@ -581,6 +581,7 @@ describe("approve and refresh, through the session manager", () => {
   let store: Store;
   let prevHome: string | undefined;
   let prevXdg: string | undefined;
+  let managers: SessionManager[] = [];
 
   beforeEach(() => {
     prevHome = process.env.HOME;
@@ -590,7 +591,10 @@ describe("approve and refresh, through the session manager", () => {
     store = new Store(join(tmp, "codeoid.db"));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // A turn left running keeps its stall timer: minutes later it would write to the closed store, into another test.
+    await Promise.all(managers.map((m) => m.drain(500)));
+    managers = [];
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
     if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
@@ -633,6 +637,7 @@ describe("approve and refresh, through the session manager", () => {
       conductor: { enabled: false, name: "conductor", provider: "claude" },
     } as CodeoidConfig;
     const m = new SessionManager(store, new TranscriptStore(join(tmp, "t")), undefined, undefined, undefined, { config, providers });
+    managers.push(m);
     const oauth = new McpOAuth({ store, redirectBaseUrl: () => "http://127.0.0.1:7999", env: {} });
     m.setMcp(registry, new McpHub({ credentials: oauth }), oauth);
     return m;

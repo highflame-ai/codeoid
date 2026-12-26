@@ -20,6 +20,7 @@
  * and recreated on the next call (simple reconnect — richer health/backoff is S6).
  */
 
+import { toolCompleteImages, type RawToolImage } from "../tool-images.js";
 import { StdioJsonRpcProcess } from "../providers/jsonrpc-stdio.js";
 import { memoryToolDefs, type MemoryToolContext } from "../memory/tools.js";
 import type { MemoryEngine } from "../memory/engine.js";
@@ -62,6 +63,9 @@ function deepStrings(v: unknown, fn: (s: string) => string, depth = 0): unknown 
 export interface McpCallResult {
   text: string;
   isError: boolean;
+  /** Image blocks the result held, for the transcript (tool-images.ts); never fed back as text. */
+  images?: RawToolImage[];
+  imagesSeen?: number;
 }
 
 interface McpClient {
@@ -148,9 +152,23 @@ export class McpHub {
     const texts = (list: unknown) =>
       Array.isArray(list) ? list.map((c) => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? { ...c, text: scrub((c as { text: string }).text) } : c)) : list;
     if (method === "tools/call") {
-      const out: Record<string, unknown> = { ...(r as Record<string, unknown>), content: texts(r.content) };
+      let changed = false;
+      const tracked = (t: string) => {
+        const s = scrub(t);
+        if (s !== t) changed = true;
+        return s;
+      };
+      const content = Array.isArray(r.content)
+        ? r.content.map((c) => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? { ...c, text: tracked((c as { text: string }).text) } : c))
+        : r.content;
+      const out: Record<string, unknown> = { ...(r as Record<string, unknown>), content };
       // Structured output: every string in it, as text (a line rule sees inside it as it would the text part).
-      if (r.structuredContent !== undefined) out.structuredContent = deepStrings(r.structuredContent, scrub);
+      if (r.structuredContent !== undefined) out.structuredContent = deepStrings(r.structuredContent, tracked);
+      // A secret in the text: its images may show it, and nothing can scrub an
+      // image — each becomes a text placeholder before the backend sees it.
+      if (changed && Array.isArray(content)) {
+        out.content = content.map((c) => ((c as { type?: unknown } | null)?.type === "image" ? { type: "text", text: "[image withheld: the result held a secret]" } : c));
+      }
       return out as T;
     }
     if (method === "resources/read") return { ...(r as Record<string, unknown>), contents: texts(r.contents) } as T;
@@ -225,7 +243,12 @@ export class McpHub {
     }
     try {
       const result = await withTimeout(client.callTool(tool, args, scope), this.#timeoutMs, `${spec.name}/${tool}`);
-      return this.#scrubResult && !spec.builtin ? { ...result, text: this.#scrubResult(result.text) } : result;
+      if (!this.#scrubResult || spec.builtin) return result;
+      const text = this.#scrubResult(result.text);
+      if (text === result.text || !result.images) return { ...result, text };
+      // A secret in the text: the result's images may show it, and nothing can
+      // scrub an image. Dropped, still counted (the card says how many).
+      return { text, isError: result.isError, images: [], imagesSeen: result.imagesSeen ?? result.images.length };
     } catch (e) {
       if (e instanceof McpServerWantsSignIn && spec.transport.kind === "http") {
         this.markNeedsSignIn(spec.transport.url, scope.tenant);
@@ -661,7 +684,7 @@ interface RawTool {
   inputSchema?: unknown;
 }
 interface RawCallResult {
-  content?: Array<{ type?: string; text?: unknown }>;
+  content?: Array<{ type?: string; text?: unknown; data?: unknown; mimeType?: unknown }>;
   isError?: boolean;
 }
 
@@ -682,7 +705,7 @@ function normalizeCallResult(res: RawCallResult): McpCallResult {
     .filter((c) => typeof c === "object" && c !== null && (c.type === "text" || c.type === undefined))
     .map((c) => (typeof c.text === "string" ? c.text : ""))
     .join("");
-  return { text, isError: res?.isError === true };
+  return { text, isError: res?.isError === true, ...toolCompleteImages(content) };
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
