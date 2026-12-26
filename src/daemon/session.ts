@@ -5216,6 +5216,13 @@ export class Session {
     priority: "now" | "next" | "later" | undefined,
     stopGen: number,
   ): Promise<void> {
+    // ACP runs one prompt at a time. Starting another run replaces the
+    // provider's event queue while the previous prompt can still emit events.
+    // Serialize these sends before changing any state owned by the active turn.
+    if (this.#provider.id === "antigravity" && this.#turnActive()) {
+      await this.#eventConsumerTask;
+      this.#throwIfStoppedBeforeStart(stopGen);
+    }
     // Tool calls are judged as they're decided (#431); the daemon loads the
     // shell parser at start, and a turn never begins without it.
     if (!shellParserReady()) await loadShellParser().catch(() => {});
