@@ -21,6 +21,7 @@
  *   { "thinking": "..." }
  *   { "tool": "Write", "input": { "file_path": "a.txt", "content": "..." } }
  *   { "tool": "<any>", "input": { ... }, "output": "..." }   gated, never executed
+ *     (+ "content": [ MCP blocks ] — its image blocks come back as the tool's images)
  *   { "sleep": 500 }                        milliseconds; an interrupt cuts it short
  *   { "waitFor": "/abs/path" }              hold the turn until the file exists (a test releases it)
  *   { "error": "...", "detail": { ... } }   the turn fails with this message (and the backend's structured detail)
@@ -29,6 +30,7 @@
  *                                           no costUsd: the session prices the tokens (at `model`'s price, if given)
  */
 
+import { toolCompleteImages } from "../../tool-images.js";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -43,7 +45,7 @@ export const SCRIPTED_ENV = "CODEOID_E2E_SCRIPT";
 export type ScriptStep =
   | { text: string }
   | { thinking: string }
-  | { tool: string; input?: Record<string, unknown>; output?: string }
+  | { tool: string; input?: Record<string, unknown>; output?: string; content?: unknown[] }
   | { sleep: number }
   | { waitFor: string }
   | { error: string; detail?: Record<string, unknown> }
@@ -196,7 +198,7 @@ export class ScriptedProvider implements AgentProvider {
 
   /** One tool call: announced, put to the session's gate, run only if allowed. */
   async #tool(
-    step: { tool: string; input?: Record<string, unknown>; output?: string },
+    step: { tool: string; input?: Record<string, unknown>; output?: string; content?: unknown[] },
     opts: TurnOpts,
     emit: (e: ProviderEvent) => boolean,
     signal: AbortSignal,
@@ -224,7 +226,7 @@ export class ScriptedProvider implements AgentProvider {
     const ran = verdict.updatedInput ?? input;
     try {
       const output = step.tool === "Write" ? writeInWorkdir(opts.workdir, ran) : (step.output ?? "ok");
-      emit({ type: "tool_complete", sdkToolUseId: toolId, output, success: true });
+      emit({ type: "tool_complete", sdkToolUseId: toolId, output, success: true, ...toolCompleteImages(step.content) });
     } catch (err) {
       emit({ type: "tool_complete", sdkToolUseId: toolId, output: err instanceof Error ? err.message : String(err), success: false });
     }

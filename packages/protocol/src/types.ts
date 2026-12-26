@@ -1208,7 +1208,32 @@ export interface ToolCompletedState {
   elapsedMs?: number;
   /** How the tool was confirmed */
   confirmedBy?: "user" | "auto" | "setting";
+  /**
+   * Images the tool returned (a screenshot, an image file it read), checked by
+   * the daemon: the type is sniffed from the bytes, each is at most
+   * {@link TOOL_IMAGE_MAX_BYTES}, and at most {@link TOOL_IMAGE_MAX_COUNT}
+   * per call. Absent when there were none, or when the output was withheld.
+   */
+  images?: ToolImage[];
+  /** How many more images the tool returned than `images` holds (over the caps). */
+  imagesOmitted?: number;
 }
+
+/** One image a tool returned, as recorded on its completed state. */
+export interface ToolImage {
+  mediaType: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+  /** Base64 of the image's bytes. */
+  data: string;
+  width?: number;
+  height?: number;
+}
+
+/** Most bytes (decoded) one recorded tool image may have. */
+export const TOOL_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+/** Most images recorded for one tool call. */
+export const TOOL_IMAGE_MAX_COUNT = 4;
+/** Most bytes (decoded) of images recorded for one tool call. */
+export const TOOL_IMAGE_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 
 export interface ToolCancelledState {
   phase: "cancelled";
@@ -2697,6 +2722,16 @@ export interface FsReadResultMsg {
   language?: string;
   /** True when content was clipped at maxBytes. */
   truncated: boolean;
+  /**
+   * Set when the file is an image the viewer can show, judged from its bytes
+   * (PNG, JPEG, GIF, WebP: `encoding` is then always "base64") or, for SVG, a
+   * `.svg` name over an `<svg>` document (`encoding` stays "utf-8"). An SVG is
+   * shown only as an image (`<img>`), never as live markup.
+   */
+  mimeType?: "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml";
+  /** A raster image's pixel size from its header, when it could be read. */
+  width?: number;
+  height?: number;
 }
 
 export interface FsBrowseDirResultMsg {

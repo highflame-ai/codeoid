@@ -13,11 +13,11 @@
 import React from "react";
 import { useEffect, useState } from "react";
 import { Box, Text } from "ink";
-import type { SessionMessage, ToolInfo, ToolRisk } from "../../protocol/types.js";
+import type { SessionMessage, ToolCompletedState, ToolInfo, ToolRisk } from "../../protocol/types.js";
 import { renderMarkdown, type Segment } from "../markdown.js";
 import { computeDiff, truncateToolOutput } from "../diff.js";
 import { fileUri, maybeLink } from "../osc8.js";
-import { formatToolRisk, isBackgroundWake, parseBackgroundWake } from "@highflame/codeoid-core";
+import { describeToolImages, formatToolRisk, isBackgroundWake, parseBackgroundWake } from "@highflame/codeoid-core";
 
 export interface MessageRowProps {
   msg: SessionMessage;
@@ -195,6 +195,10 @@ function ToolRow({
   const isWrite = tool.name === "Write" && input;
   const output =
     "output" in tool.state ? (tool.state as { output?: string }).output : undefined;
+  const imagesLine =
+    phase === "completed"
+      ? describeToolImages((tool.state as ToolCompletedState).images, (tool.state as ToolCompletedState).imagesOmitted)
+      : null;
 
   return (
     <Box flexDirection="column" marginTop={1}>
@@ -258,6 +262,11 @@ function ToolRow({
       {phase === "completed" && output && !isEdit && !isWrite && (
         <Box paddingLeft={2}>
           <Text dimColor>{truncateToolOutput(output)}</Text>
+        </Box>
+      )}
+      {phase === "completed" && imagesLine && (
+        <Box paddingLeft={2}>
+          <Text dimColor>🖼  {imagesLine}</Text>
         </Box>
       )}
     </Box>

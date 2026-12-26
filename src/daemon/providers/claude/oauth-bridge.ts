@@ -35,7 +35,12 @@ export function oauthBridgeServer(spec: McpServerSpec, hub: McpHub, scope: McpCa
   }));
   server.server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const r = await hub.callTool(spec, req.params.name, (req.params.arguments ?? {}) as Record<string, unknown>, scope);
-    return { content: [{ type: "text" as const, text: r.text }], isError: r.isError };
+    // Its images too, as the server sent them (the hub dropped them if its secret scrub changed the text).
+    const images = (r.images ?? []).map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mediaType ?? "image/png" }));
+    // Withheld ones are said, as the relay says them (scrubRelayed).
+    const withheld = r.images?.length === 0 && (r.imagesSeen ?? 0) > 0 ? r.imagesSeen! : 0;
+    const note = withheld > 0 ? [{ type: "text" as const, text: `[${withheld} ${withheld === 1 ? "image" : "images"} withheld: the result held a secret]` }] : [];
+    return { content: [{ type: "text" as const, text: r.text }, ...images, ...note], isError: r.isError };
   });
   return { type: "sdk", name: spec.name, instance: server };
 }
