@@ -30,10 +30,10 @@ jobs:
         id: validate_tag
         shell: bash
         run: |-
-          if [[ "${{ env.RELEASE_VERSION }}" =~ ${{ env.REGEX_PATTERN }} ]] ; then
-            echo "Valid version format: ${{ env.RELEASE_VERSION }}"
+          if [[ "${RELEASE_VERSION}" =~ ${REGEX_PATTERN} ]] ; then
+            echo "Valid version format: ${RELEASE_VERSION}"
           else
-            echo "Invalid version format: ${{ env.RELEASE_VERSION }}"
+            echo "Invalid version format: ${RELEASE_VERSION}"
             exit 1
           fi
 
@@ -147,7 +147,7 @@ jobs:
       # passes, all three publishes below are known-correct and known-new.
       - name: Verify workspace versions are in lockstep with the tag
         shell: bash
-        run: bun run check:versions "${{ env.RELEASE_VERSION }}"
+        run: bun run check:versions "${RELEASE_VERSION}"
 
       - name: Build web UI
         shell: bash
