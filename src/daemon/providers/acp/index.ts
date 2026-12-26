@@ -28,6 +28,7 @@
  * (providers/antigravity).
  */
 
+import { toolCompleteImages } from "../../tool-images.js";
 import { SANDBOX_MCP_SERVER_NAME, type SandboxMcpMount } from "../../sandbox/request-directory.js";
 import type { McpTenant } from "../../mcp/oauth.js";
 import { AsyncQueue } from "../../async-queue.js";
@@ -768,6 +769,7 @@ export class AcpProvider implements SessionProvider {
           sdkToolUseId: id,
           output: toolCallOutput(update),
           success: status === "completed",
+          ...toolCompleteImages(update.content),
         });
         this.#announcedTools.delete(id);
         break;

@@ -1488,6 +1488,25 @@ describe("translateSDKMessage – user (tool_result)", () => {
     const events = collectEmits({ type: "user", message: { content: [{ type: "text", text: "hi" }] } });
     expect(events).toHaveLength(0);
   });
+
+  it("hands a result's image blocks over for the transcript (a Read of a PNG, a screenshot)", () => {
+    const data = "iVBORw0KGgo=";
+    const events = collectEmits({
+      type: "user",
+      message: {
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "sdk-t1",
+            content: [{ type: "image", source: { type: "base64", media_type: "image/png", data } }],
+          },
+          { type: "tool_result", tool_use_id: "sdk-t2", content: "plain" },
+        ],
+      },
+    });
+    expect(events[0]).toMatchObject({ type: "tool_complete", output: "[image]", images: [{ data, mediaType: "image/png" }] });
+    expect(events[1]).not.toHaveProperty("images");
+  });
 });
 
 describe("translateSDKMessage – tool_progress", () => {

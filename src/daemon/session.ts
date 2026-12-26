@@ -135,6 +135,7 @@ import {
 import type { Store } from "./store.js";
 import type { AgentIdentityManager } from "./agent-identity.js";
 import { ScrollbackBuffer } from "./scrollback.js";
+import { admitToolImages } from "./tool-images.js";
 import { reconcileResumedMessage } from "./resume-reconcile.js";
 import type { TranscriptEntry, TranscriptFileMark, TranscriptStore } from "./transcript.js";
 import { canonicalFromTranscript, turnIndexFromHistory } from "./canonical-restore.js";
@@ -11483,10 +11484,25 @@ export class Session {
             const settled = cancelled
               ? { ...cancelled, ...(cancelled.message === undefined && typeof output === "string" && output !== "" ? { message: output } : {}) }
               : null;
+            // Images the tool returned, shown on its card: only with an output
+            // kept as it came. A withheld one (a credential), one the secret
+            // scrubber changed (a secret in it: a screenshot of the same page
+            // may show it) or one a tool_result hook rewrote (a redaction)
+            // shows none, since nothing can scrub an image — they are counted.
+            const imageCount = event.imagesSeen ?? event.images?.length ?? 0;
+            const scrubbed = typeof event.output === "string" && stored !== event.output;
+            const keepImages = !settled && verdict === "keep" && !scrubbed && !hooked;
+            const shown = imageCount > 0 && !settled
+              ? keepImages
+                ? admitToolImages(event.images ?? [], imageCount)
+                : { images: [], omitted: imageCount }
+              : null;
             const completedState = (settled ?? {
               phase: "completed",
               success: event.success,
               output,
+              ...(shown && shown.images.length > 0 ? { images: shown.images } : {}),
+              ...(shown && shown.omitted > 0 ? { imagesOmitted: shown.omitted } : {}),
             }) as unknown as ToolState;
             this.#scrollback.updateMessage(msgId, (m) => {
               const sm = m as SessionMessage;

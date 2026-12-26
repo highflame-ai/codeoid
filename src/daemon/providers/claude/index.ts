@@ -10,6 +10,7 @@
  * SessionMessage state.  ProviderEvents are the interface between the two.
  */
 
+import { toolCompleteImages } from "../../tool-images.js";
 import type { ResolvedClaudeAccount } from "../../claude-accounts.js";
 import type { McpTenant } from "../../mcp/oauth.js";
 import {
@@ -2438,7 +2439,7 @@ export function translateSDKMessage(
           if (!useId) continue;
           const output = extractToolResultText(block.content);
           const success = block.is_error !== true;
-          emit({ type: "tool_complete", sdkToolUseId: useId, output, success });
+          emit({ type: "tool_complete", sdkToolUseId: useId, output, success, ...toolCompleteImages(block.content) });
         }
         break;
       }

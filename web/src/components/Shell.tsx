@@ -32,6 +32,7 @@ import SearchModal from "./SearchModal";
 import SessionExportModal from "./SessionExportModal";
 import RewindModal from "./RewindModal";
 import ForkFromHereModal from "./ForkFromHereModal";
+import ImageLightbox from "./images/ImageLightbox";
 import CompareModal from "./CompareModal";
 import SessionImportModal from "./SessionImportModal";
 import SessionListPane from "./SessionListPane";
@@ -69,6 +70,7 @@ const Shell: Component = () => {
       <SessionExportModal />
       <RewindModal />
       <ForkFromHereModal />
+      <ImageLightbox />
       <CompareModal />
       <SessionImportModal />
       <SettingsDrawer />
