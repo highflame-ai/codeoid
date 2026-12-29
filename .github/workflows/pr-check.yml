@@ -129,7 +129,7 @@ jobs:
       - name: Setup Node (npm pack / install)
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -162,7 +162,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
