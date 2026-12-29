@@ -126,6 +126,27 @@ export function decideRotation(input: RotationDecisionInput): RotationDecision {
 }
 
 /**
+ * The context a turn ends with, from the best evidence the turn has:
+ *
+ *   1. `perCallMax`: the largest primary call, when per-call usage was streamed;
+ *   2. `measured`: the backend's own measurement (pi's `contextUsage.tokens`),
+ *      when it sent no per-call usage;
+ *   3. `summedTotal`, capped at the window: the last resort. It counts the
+ *      context once per model call, so a multi-call turn reads as a full window.
+ */
+export function turnEndContext(
+  perCallMax: number,
+  measured: number | undefined,
+  summedTotal: number,
+  contextWindow = CONTEXT_WINDOW_DEFAULT,
+): number {
+  if (perCallMax > 0) return perCallMax;
+  if (measured !== undefined && measured > 0) return measured;
+  if (summedTotal > 0) return Math.min(summedTotal, contextWindow);
+  return 0;
+}
+
+/**
  * When the SDK reports a turn's total usage as a SUM across multiple API
  * calls (primary + subagents + retries), the raw peak can exceed the
  * context window — mathematically impossible for a single call. Detect

@@ -82,7 +82,7 @@ With the default policy (workspace-write):
 | **Never reachable** | container and VM runtime sockets: `/run/docker.sock`, `/var/run/docker.sock`, dockerd's `/run/docker/`, cri-dockerd, containerd, podman, CRI-O, buildkit, k3s, k0s, microk8s, firecracker-containerd, balena, **libvirt** (`/run/libvirt/`, `$XDG_RUNTIME_DIR/libvirt/`: a VM with the host's disk), **LXD** (`/var/snap/lxd/common/lxd/`, `/var/lib/lxd/`) and **Incus** (`/var/lib/incus/`, `/run/incus/`: a privileged container), the user's rootless sockets, Docker Desktop / Colima / Lima / Rancher / OrbStack, `$DOCKER_HOST`. A runtime socket is root on the machine. The one exception is the owner's: [Docker access](#docker-access), off by default, which shows only Docker's (or Podman's) own. Hidden too, in every sandbox: the system D-Bus (`/run/dbus/`: polkit lets a desktop user mount drives, change the network, power off) and screen's sessions (`/run/screen/`), as the desktop session's runtime dir is (its bus, keyring and agents). **With the network `off` or an `allowlist`, local services' sockets** too, since a filesystem socket isn't the network and a connection to one gets in by who you are, no password asked (Postgres's peer auth, MySQL and MariaDB's `unix_socket`, a Redis without auth): `/run/postgresql/`, `/var/run/postgresql/`, `/run/mysqld/`, `/var/run/mysqld/`, `/run/mariadb/`, `/var/lib/mysql/mysql.sock`, `/run/redis/`, `/run/redis-server/`, `/run/valkey/`, `/run/memcached/`, `/run/mongodb/`, `/run/pgbouncer/` (and their `/var/run/` forms), and those found in `/tmp`, `/private/tmp` and `/var/tmp` by name (`.s.PGSQL.*`, `mysql.sock`, `mysqlx.sock`, `redis.sock`, `mongodb-*.sock`, … : Homebrew's and source builds' defaults). It follows the network the session asked for, so a backend that keeps the network on to reach its model (pi, the Gemini CLI, Qwen) still hides them. With the network `on` they are reachable as before (a command can reach the host's loopback then anyway); hide one more with `sandbox.hiddenPaths`. |
 | **Toolchain caches** | the home is read-only, so the caches are pointed at the sandbox's own cache dir, `${XDG_CACHE_HOME:-~/.cache}/codeoid-sandbox` (one per user, writable inside, read by none of your own tools): `XDG_CACHE_HOME` (pip, uv, Go's build cache and what else follows XDG), `GOCACHE`, `GOMODCACHE`, `BUN_INSTALL_CACHE_DIR`, `npm_config_cache`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `CARGO_HOME` (cargo's registry cache; your `~/.cargo/config.toml` is still read from above a workspace in your home, not from `CARGO_HOME`). Go modules you already downloaded are read from your own module cache first, as a file proxy (`GOPROXY=file://~/go/pkg/mod/cache/download,<yours>`), so `go build` works with the network off. `go build`/`go test`, `bun install`, `npm install`, `uv` and `pip` work inside. The sandboxed sessions share this dir: what one downloads or builds, another reuses (and could have tampered with: a build cache is trust among your sandboxed sessions). A cache is code to the toolchain that reads it (`CARGO_HOME`'s `config.toml` and `bin/`, a module in `GOMODCACHE`, an install in npx's cache), so **these variables are set only for what runs inside a sandbox**, never for anything outside one: on Claude's own sandbox they aren't in the CLI's environment (nor, so, its MCP servers', its hooks', or a command you let run outside the sandbox); the CLI sources a file of codeoid's (`CLAUDE_ENV_FILE`, in the CLI's own temp dir) into each command, which sets them only where the CLI marks the command as sandboxed (`SANDBOX_RUNTIME=1`). |
 | **Environment** | `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `DBUS_SESSION_BUS_ADDRESS`, `DOCKER_HOST`, `CONTAINER_HOST`, `KUBECONFIG` are unset inside. On Claude, every credential-named variable the CLI runs with is denied to its commands. |
-| **Network** | `on` (default), `off`, or `allowlist` (hosts in `sandbox.allowedHosts`), per session and in config. |
+| **Network** | `on` (default), `off`, or `allowlist` (hosts in `sandbox.allowedHosts`), per session and in config. On Claude's own Linux sandbox, `on` also lets a command connect to the unix sockets it can see (a dev server's in the workspace), as every other sandbox does; with that, the host's `/tmp` and `/var/tmp` are denied and local services' sockets stay hidden, as with [Docker access](#docker-access). `off` and `allowlist` keep its block on unix sockets, unless the session has [Docker access](#docker-access) or a connected git remote, which lift it whatever the network. |
 | **Processes** | no new privileges; under bubblewrap a pid namespace (the sandbox sees only its own processes, so not the daemon's or the CLI's environment) and processes die with the sandbox they run in (see Limits for opencode). |
 | **Hidden stays hidden** | every directory between the workspace and a hidden path inside it (a workspace of `/home` holding your home, a `sandbox.hiddenPaths` entry inside the project) is pinned: it can't be renamed or removed, so the hidden path can't be moved out from under its rule; what is in it stays writable (on Claude's own sandbox the whole dir is read-only: see Limits). The daemon's own sandbox dir (each session's temp dir, the launchers, sign-in homes) and its private homes (in the transcripts dir) are hidden from every session, a session whose workspace is `/tmp` included. |
 | **Loop checks** | a loop's acceptance checks judge agent-written code, so they run in the loop's sandbox too (the check's checkout writable, credentials hidden), recorded `isolation: "sandbox"`; one whose sandbox can't run is an `error`, not a pass. |
@@ -1261,6 +1261,7 @@ codeoid sandbox git connect            # the current repository's origin
 codeoid sandbox git connect ~/code/app --remote upstream
 codeoid sandbox git connect --url git@bitbucket.org:team/repo.git
 codeoid sandbox git connect --url https://github.com/o/r.git --token   # a dedicated token instead
+codeoid sandbox git connect --pull-requests   # pull requests too (github.com), as you
 codeoid sandbox git ls
 codeoid sandbox git disconnect [dir] [--remote r | --url u]
 ```
@@ -1297,7 +1298,7 @@ codeoid sandbox git disconnect [dir] [--remote r | --url u]
   token. Use it for a shared daemon or a sensitive organisation.
 - **Permissions:** you need `settings:write`, and a delegated token can't connect, on the command line or by
   answering a card an agent's git raised. A connection is yours: it decides only your sessions, and never one a
-  delegated token made. A session from before this release is treated as one whose maker isn't known: it gets no
+  delegated token made, unless that was a `/mcp/control` connection you allow git ([mcp-control.md](mcp-control.md)). A session from before this release is treated as one whose maker isn't known: it gets no
   gateway; start a new one.
 - **No credential in the URL:** a URL with any user info for https (a token as a user name included), a password,
   a query, a fragment, `=`, a `%`-escape, a `.` or `..` path segment, anything but printable ASCII (a lookalike
@@ -1337,7 +1338,8 @@ codeoid sandbox git disconnect [dir] [--remote r | --url u]
   its own access.
 - **Who asks before a push:** a session you set autonomous with your own token pushes without a card, as do loops
   you started and routines you made autonomous. Anything else autonomous (set by a delegated token, a worker the
-  fleet started, a collaboration's children) asks you for each push.
+  fleet started, a collaboration's children) asks you for each push. A session a `/mcp/control` connection made and
+  set autonomous pushes without a card only while you allow that connection git.
 - **Workstreams:** under workstream isolation, a remote that another workstream's rules claim is never pushed from
   a session homed elsewhere. It is fetched only as a reference whose share allows reads without asking.
 - **In guarded mode,** an agent that reaches a remote you haven't connected raises a card offering to connect it. In
@@ -1371,6 +1373,38 @@ codeoid sandbox git disconnect [dir] [--remote r | --url u]
   Connect only remotes whose CI you'd let the agent's code use, or protect the secrets there: environments that need
   an approval, secrets for protected branches only.
 - **Server-side branch protection** stays the backstop.
+
+**Pull requests** (GitHub, opt-in per remote)
+
+A branch pushed isn't a pull request opened, and the `gh` login is hidden from the sandbox. Connect the remote with
+`--pull-requests`, and agents in your sandboxed sessions get two tools there:
+
+- `open_pull_request` opens one, in the same repository, from a branch an agent pushed through the gateway, as long as
+  the branch is still where the agent left it. If one is open for that branch already, the agent is given that one.
+- `pull_request_status` reads one opened from such a branch (also after a merge deleted the branch, if codeoid opened
+  it): open, merged or closed, whether it can merge, and each check on its latest commit with its result (not the
+  checks' logs).
+
+Nothing merges, closes, comments, reviews or edits.
+
+- **As whom:** the account the credential belongs to, named when you connect, in `codeoid sandbox git ls` and on the
+  card. With more than one GitHub account, check that name.
+- **The credential:** an https remote's own git credential, or a GitHub token you're asked for (`--api-token`; an ssh
+  remote always needs one). Best is a fine-grained token for that repository alone: Pull requests (read and write),
+  Contents, Commit statuses and Actions (read). It is kept with the connection's own (a 0600 file of the daemon's),
+  sent only to `api.github.com`, never through a redirect, and never enters the sandbox. GitHub doesn't show
+  check runs to a fine-grained token on a private repository; Actions' workflow runs are listed instead, and said so.
+- **Who decides:** as for a push. Guarded and interactive mode ask you, on an owner-only card with the repository,
+  the account, the branches, the title and the description; autonomous mode opens it when the autonomy is your own (or a
+  connection's you allow git), spending one of the mode's tool calls (not on Codex, whose
+  calls the budget doesn't see). A saved deny rule for the tool holds in every mode
+  and on every backend. A card waits 8 minutes (45 seconds on opencode, whose MCP client gives a call about a minute);
+  no answer opens nothing. The Gemini CLI may ask about the call itself first.
+- **At most 20 an hour** per repository, over all your sessions.
+- **Secrets** codeoid knows or recognises are taken out of the title and description.
+- **Audit:** `session.pull_request_ask`, `_approved`, `_denied`, `_opened`, `_refused`, `_read`; said in the transcript.
+- A remote connected before, or without `--pull-requests`, has neither tool: connect it again with it. Connecting it
+  again without it keeps what it had (a copy of the remote's own credential follows the new one); disconnecting deletes the credential.
 
 **How it runs**
 
@@ -1483,7 +1517,8 @@ Per provider:
   denied home and runtime dir; on macOS it is allowed by path
   (`allowUnixSockets`). On Linux its sandbox refuses to create any unix socket
   (checked on the real CLI: `socket(AF_UNIX)` fails with "Operation not
-  permitted") unless all are allowed, so Docker access turns on its
+  permitted") unless all are allowed, so Docker access (and the network
+  `on`, or a connected git remote's gateway) turns on its
   `allowAllUnixSockets`, and then **any unix socket a command can see is
   connectable**. So, with Docker access on, the host's `/tmp` and `/var/tmp`
   are denied as well (the CLI's sandbox otherwise keeps them: tmux's
@@ -1498,8 +1533,8 @@ Per provider:
   limits line and in the confirm: a socket in the workspace or the session's
   worktree folders, in what your home shows (`sandbox.homeReadable`), or in a
   system dir open to every user outside the home and `/tmp` (systemd's
-  journal, printing, snapd's; a local database's only with the network `on`,
-  [above](#what-is-protected)). A runtime socket you can't connect to (not in
+  journal, printing, snapd's). Local databases' sockets are hidden there
+  whatever the network. A runtime socket you can't connect to (not in
   its group) isn't counted: Docker access then says it found one you can't
   use, and nothing is opened up.
 - **Seatbelt**: the socket's file (read, and written as data: never removed or

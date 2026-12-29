@@ -214,6 +214,9 @@ describe("PiProvider", () => {
       // turn (`contextUsage.contextWindow`); it was being dropped, leaving pi
       // on a model-id guess of 200k for a 1M Gemini.
       expect(done.result.contextWindow).toBe(1_048_576);
+      // ...and what is in it (`contextUsage.tokens`): the occupancy pi measured,
+      // which the session uses when pi sends no per-call usage (#495).
+      expect(done.result.contextTokens).toBe(150);
     }
 
     // The pi session file became the persisted backing id.
@@ -435,6 +438,28 @@ describe("PiProvider – memory tools (#178 Phase 4)", () => {
     expect(text).toContain("RECALL:");
     expect(text).toContain("alpha unicorn deployment");
     await engine.close();
+  });
+
+  it("the pull request tools run through the bridge while the session has them, and refuse once it hasn't", async () => {
+    let has = true;
+    const asked: unknown[] = [];
+    const open = async (call: unknown) => {
+      asked.push(call);
+      return "Opened #7";
+    };
+    const p = new PiProvider({
+      sessionId: "sess-pi", initialBackingId: "sess-pi", command: fakePi, store, workspaceId: "ws_pi",
+      requestDirectory: async () => "ok",
+      pullRequests: () => (has ? open : undefined),
+    });
+    provider = p;
+    const said = async () => (await collect(p.runTurn(turnOpts("pr-tool please")).events)).flatMap((e) => (e.type === "text_done" ? [e.content] : [])).join("");
+    expect(await said()).toContain("PR:Opened #7");
+    expect(asked).toEqual([expect.objectContaining({ kind: "open", branch: "b", title: "t" })]);
+    has = false;
+    expect(await said()).toContain("PR:Refused: this session has no remote");
+    expect(asked.length).toBe(1);
+    await p.teardown();
   });
 
   it("routes a bridge external-MCP call to the daemon hub and returns the tool result", async () => {

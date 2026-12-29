@@ -46,6 +46,7 @@
  * history without pretending codeoid gated them.
  */
 
+import { toolCompleteImages } from "../../tool-images.js";
 import type { McpTenant } from "../../mcp/oauth.js";
 import { codexIsolationArgs, codexMountedNames } from "./isolation.js";
 import { randomUUID } from "node:crypto";
@@ -1303,6 +1304,8 @@ export class CodexProvider implements SessionProvider {
             sdkToolUseId: itemId,
             output: output || (status === "declined" ? "Declined — not run." : output),
             success: status === "completed",
+            // An MCP call's result: `{ content: [...] }`.
+            ...((item.type as string) === "mcpToolCall" ? toolCompleteImages(item.result) : {}),
             ...(exitCode !== undefined ? { exitCode } : {}),
             ...(durationMs !== undefined ? { durationMs } : {}),
           });
@@ -1711,7 +1714,19 @@ function codexItemToTool(
   return { name: `codex_${itemType}`, input: {} };
 }
 
-function extractItemOutput(item: Record<string, unknown>): string {
+export function extractItemOutput(item: Record<string, unknown>): string {
+  // An MCP result holding images: its text, each image as "[image]" (its
+  // bytes go to the card as images, never into the output as base64 text).
+  const content = (item.result as { content?: unknown } | undefined)?.content;
+  if ((item.type as string) === "mcpToolCall" && Array.isArray(content) && content.some((b) => (b as { type?: unknown })?.type === "image")) {
+    return content
+      .map((b) => {
+        const block = b as { type?: unknown; text?: unknown };
+        return block.type === "image" ? "[image]" : typeof block.text === "string" ? block.text : "";
+      })
+      .filter((t) => t !== "")
+      .join("\n");
+  }
   const out = item.aggregatedOutput ?? item.output ?? item.result ?? item.text ?? "";
   return typeof out === "string" ? out : JSON.stringify(out);
 }

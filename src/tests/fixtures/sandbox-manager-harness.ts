@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { CodeoidConfig } from "../../config.js";
-import type { ProviderEvent } from "../../daemon/providers/interface.js";
+import type { ProviderEvent, SessionScopedEvent } from "../../daemon/providers/interface.js";
 import { MockSessionProvider } from "../../daemon/providers/mock/session-provider.js";
 import { ProviderRegistry } from "../../daemon/providers/registry.js";
 import { LocalSandboxHandle } from "../../daemon/sandbox/local-handle.js";
@@ -54,6 +54,7 @@ export interface SandboxManagerHarness {
   /** `projects/sibling`: another repository under the root, with a `.env`. */
   readonly sibling: string;
   readonly transcript: TranscriptStore;
+  readonly store: Store;
   /** Every audit entry so far. */
   readonly audits: Array<{ action: string; detail: string }>;
   /** The turns the next backend made runs (else a Bash call per turn). */
@@ -68,6 +69,10 @@ export interface SandboxManagerHarness {
   infoLines(m: SessionManager, name: string): string[];
   /** Every gate decision the backends made so far saw (a directory change restarts the backend: a new one). */
   decisions(): Array<{ behavior: string; message?: string }>;
+  /** What codeoid added to the system prompt of the newest turn. */
+  lastPromptAppend(): string | undefined;
+  /** An event of the newest backend's outside a turn. */
+  sessionEvent(event: SessionScopedEvent): void;
   /** The spec the last backend made would run its commands under now (throws when it can't be built). */
   runtimeSpec(): SandboxSpec | null;
   /** Send once the backend's restart for a sandbox change is done (a send right after it is refused until then). */
@@ -129,6 +134,9 @@ export function sandboxManagerHarness(): SandboxManagerHarness {
     get transcript() {
       return transcript as TranscriptStore;
     },
+    get store() {
+      return store as Store;
+    },
     get audits() {
       return audits;
     },
@@ -180,6 +188,12 @@ export function sandboxManagerHarness(): SandboxManagerHarness {
       const lines: string[] = [];
       m.findByName(name, AUTH)?.attach({ id: `info-${Math.random()}`, auth: AUTH, send: (msg: { type: string; role?: string; content?: string }) => void (msg.type === "session.message" && msg.role === "info" && lines.push(String(msg.content))) } as never);
       return lines;
+    },
+    sessionEvent(event) {
+      providers.at(-1)?.onSessionEvent?.(event);
+    },
+    lastPromptAppend() {
+      return providers.flatMap((p) => p.capturedOpts).at(-1)?.systemPromptAppend;
     },
     decisions() {
       return providers.flatMap((p) => p.canUseToolResults as Array<{ behavior: string; message?: string }>);

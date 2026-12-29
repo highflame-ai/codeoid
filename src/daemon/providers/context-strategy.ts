@@ -130,7 +130,7 @@ export function renderSessionMap(input: SessionMapInput): string {
   parts.push(
     "The full prior history is preserved verbatim in codeoid memory — page any of it in on demand (nothing is summarized):",
   );
-  parts.push("  - recall(query)              — semantic search across all prior episodes");
+  parts.push("  - recall(query)              — search prior sessions; set include_current_session to true for earlier turns of this session");
   parts.push("  - timeline(offset?, limit?)  — walk the full history in order; each line has an episode_id");
   parts.push("  - get_episode(episode_id)    — fetch one past turn or tool result verbatim");
   parts.push("  - recall_file(path)          — the most recent prior read of a file");
@@ -167,7 +167,7 @@ export interface RotationSeedInput {
   workdir: string;
   sessionName: string;
   rotationCount: number;
-  /** The last user turn before the rotation, or null when memory is off. */
+  /** The last user turn before the rotation, or null if none was found. */
   lastUserTurn: string | null;
 }
 
@@ -191,7 +191,7 @@ export function renderRotationSeed(input: RotationSeedInput): string {
   );
   parts.push("");
   parts.push("Prior turns are preserved verbatim in codeoid memory. Retrieve on demand:");
-  parts.push("  - `recall(query)`               — semantic search across all prior episodes");
+  parts.push("  - `recall(query)`               — search prior sessions; set include_current_session to true for earlier turns of this session");
   parts.push("  - `recall_file(path)`           — most recent prior Read of a specific file");
   parts.push("  - `timeline(offset?, limit?)`   — walk activity in order; each line has an episode_id");
   parts.push("  - `get_episode(episode_id)`     — fetch one past turn or tool result verbatim");
@@ -205,7 +205,7 @@ export function renderRotationSeed(input: RotationSeedInput): string {
     parts.push(input.lastUserTurn.length > 2000 ? `${input.lastUserTurn.slice(0, 2000)}\n…` : input.lastUserTurn);
     parts.push("---");
   } else {
-    parts.push("No prior user turn recorded (memory disabled). Rely on the user's next message.");
+    parts.push("No prior user turn was included in this rotation seed.");
   }
   parts.push("</rotation_context>");
   parts.push("");

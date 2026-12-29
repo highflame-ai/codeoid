@@ -1,5 +1,6 @@
 import { describe, it, expect } from "bun:test";
 import {
+  formatBytes,
   formatCollaborationCost,
   formatSessionCost,
   formatTokens,
@@ -225,5 +226,16 @@ describe("formatToolRisk (#431)", () => {
     expect(formatToolRisk({ level: "medium", reasons: [] })).toBe("medium risk");
     expect(formatToolRisk({ level: "low", reasons: [] })).toBe("");
     expect(formatToolRisk(undefined)).toBe("");
+  });
+});
+
+describe("formatBytes", () => {
+  it("uses binary units", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(1023)).toBe("1023 B");
+    expect(formatBytes(1536)).toBe("1.5 KiB");
+    expect(formatBytes(10 * 1024 * 1024)).toBe("10 MiB");
+    expect(formatBytes(3.25 * 1024 ** 3)).toBe("3.3 GiB");
+    expect(formatBytes(Number.NaN)).toBe("0 B");
   });
 });

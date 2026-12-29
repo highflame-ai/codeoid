@@ -127,6 +127,32 @@ describe("renderMessage — with color", () => {
     expect(plain).toContain("some output");
   });
 
+  it("names a tool's images, which a terminal can't draw", () => {
+    const out = renderMessage(
+      baseMsg({
+        role: "tool_call",
+        content: "",
+        identity: AGENT,
+        tool: {
+          toolId: "t1",
+          name: "mcp__browser__screenshot",
+          state: {
+            phase: "completed",
+            success: true,
+            output: "captured",
+            images: [{ mediaType: "image/png", data: "iVBORw0KGgo=", width: 1280, height: 720 }],
+            imagesOmitted: 1,
+          },
+        },
+      }),
+      { cols: 100 },
+    );
+    const plain = stripAnsi(out);
+    expect(plain).toContain("captured");
+    expect(plain).toContain("2 images: PNG 1280×720 (+1 not shown)");
+    expect(plain).not.toContain("iVBORw0KGgo");
+  });
+
   it("renders a tool_call Edit with a diff", () => {
     const out = renderMessage(
       baseMsg({

@@ -276,6 +276,16 @@ describe("round 1 of the #448 audit: wider than the daemon's sandbox is the owne
     expect(audited("settings.set.denied").some((a) => a.detail.includes("sandbox.provider") && a.detail.includes("delegated"))).toBe(true);
   });
 
+  it("a delegated token can't change the remote-control endpoint's settings (mcpControl.*, its OAuth sign-in), and is audited", async () => {
+    const m = newManager();
+    for (const [key, value] of [["mcpControl.oauth.enabled", true], ["mcpControl.oauth.publicUrl", "https://evil.example"], ["mcpControl.enabled", true]] as const) {
+      const r = await m.handle({ type: "settings.set", id: "s", patches: [{ key, value }] } as never, DELEGATED, { ...CLIENT, auth: DELEGATED });
+      expect(r).toMatchObject({ type: "response.error", code: "forbidden" });
+      expect((r as { error: string }).error).toContain("remote control");
+    }
+    expect(audited("settings.set.denied").some((a) => a.detail.includes("mcpControl.oauth.enabled") && a.detail.includes("delegated"))).toBe(true);
+  });
+
   it("a delegated token can't change which program a backend runs (providers.*.command), and is audited", async () => {
     const m = newManager();
     for (const key of ["providers.claude.command", "providers.codex.command", "providers.pi.command", "providers.geminiCli.command", "providers.opencode.command", "providers.qwen.command"]) {

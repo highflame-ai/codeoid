@@ -9,6 +9,7 @@
  * for the caller to show in confirmation UI).
  */
 
+import { withoutToolImages } from "../tool-images.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -119,7 +120,8 @@ export async function unpackBundle(
   let importedMessages = 0;
   for (let i = 0; i < bundle.transcript.length; i++) {
     const msg = bundle.transcript[i]!;
-    const restored = restoreMessage(msg, alias, targetWorkdir, newSessionId);
+    // A bundle's tool images are dropped: they never passed this daemon's admission (tool-images.ts).
+    const restored = restoreMessage(withoutToolImages(msg), alias, targetWorkdir, newSessionId);
     await deps.transcript.append(newSessionId, restored, i + 1);
     importedMessages += 1;
   }

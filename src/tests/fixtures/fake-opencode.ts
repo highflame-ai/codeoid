@@ -342,6 +342,7 @@ const sessions = new Map<string, Ses>();
 const PERSIST = process.env.FAKE_OPENCODE_PERSIST === "1" && process.env.OPENCODE_DB ? `${process.env.OPENCODE_DB}.fake-sessions.json` : null;
 /** Background shells still running: id → its session, and how to end it. */
 const shells = new Map<string, { sessionID: string; directory: string; command: string; finish: (state: string) => void }>();
+let mountTries = 0;
 const mounts = new Map<string, Map<string, Json>>(); // directory → name → config
 const pendingPerms = new Map<string, { req: Json; resolve: (r: { decision: string; message?: string }) => void }>();
 const pendingForms = new Map<string, { form: Json; resolve: (r: { answer?: Json; cancelled?: string; interrupted?: boolean }) => void }>();
@@ -1955,6 +1956,9 @@ const server = Bun.serve({
       const set = mounts.get(dir) ?? new Map<string, Json>();
       mounts.set(dir, set);
       if (method === "PUT") {
+        // FAKE_OPENCODE_FAIL_MOUNT=<name>:<n>: the nth mount of a server so named fails.
+        const [failName, nth] = (process.env.FAKE_OPENCODE_FAIL_MOUNT ?? "").split(":");
+        if (failName && m[1]!.endsWith(failName) && ++mountTries === Number(nth)) return Response.json({ message: "no" }, { status: 500 });
         set.set(decodeURIComponent(m[1]!), body.config as Json);
         state.mcp.push({ directory: dir, name: decodeURIComponent(m[1]!), config: body.config });
       } else if (method === "DELETE") {

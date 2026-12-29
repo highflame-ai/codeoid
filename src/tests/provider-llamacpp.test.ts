@@ -11,6 +11,7 @@ describe("llama.cpp provider", () => {
     expect(propsUrl("http://127.0.0.1:8080/v1")).toBe("http://127.0.0.1:8080/props");
     expect(propsUrl("http://127.0.0.1:8080/v1/")).toBe("http://127.0.0.1:8080/props");
     expect(propsUrl("http://gpu-box:8080")).toBe("http://gpu-box:8080/props");
+    expect(propsUrl("http://gpu-box:8080/v1", "org/model:Q4&test")).toBe("http://gpu-box:8080/props?model=org%2Fmodel%3AQ4%26test");
   });
 
   it("reads the per-request window from /props", async () => {

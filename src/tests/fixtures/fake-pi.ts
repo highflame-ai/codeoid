@@ -123,6 +123,9 @@ async function runPrompt(message: string): Promise<void> {
       type: "message_end",
       message: { role: "assistant", content: [{ type: "text", text: `RECALL:${String(answer.value ?? "")}` }], stopReason: "stop" },
     });
+  } else if (message.includes("pr-tool")) {
+    const answer = await askUi({ method: "input", title: "codeoid:mcp-tool", placeholder: JSON.stringify({ name: "mcp__codeoid_sandbox__open_pull_request", args: { branch: "b", title: "t" } }) });
+    emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: `PR:${String(answer.value ?? "")}` }], stopReason: "stop" } });
   } else if (message.includes("mcp-tool")) {
     // Stand in for a pi-registered external-MCP tool's execute(): send a
     // codeoid:mcp-tool ui-request; PiProvider runs it through McpHub and answers.

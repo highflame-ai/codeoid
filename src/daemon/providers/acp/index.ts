@@ -28,6 +28,7 @@
  * (providers/antigravity).
  */
 
+import { toolCompleteImages } from "../../tool-images.js";
 import { SANDBOX_MCP_SERVER_NAME, type SandboxMcpMount } from "../../sandbox/request-directory.js";
 import type { McpTenant } from "../../mcp/oauth.js";
 import { AsyncQueue } from "../../async-queue.js";
@@ -168,6 +169,12 @@ export interface AcpAgentSpec {
    * nobody opens): its refusal fails the turn.
    */
   authenticate?: boolean;
+  /**
+   * Request compact MCP memory tool declarations (`tools/list` strips per-property
+   * prose and uses short descriptions) so all 4 memory tools stay within the
+   * agent's model-facing declaration budget under large MCP catalogs.
+   */
+  compactMemoryDeclarations?: boolean;
 }
 
 export class AcpProvider implements SessionProvider {
@@ -375,6 +382,10 @@ export class AcpProvider implements SessionProvider {
     this.#proc = null;
     this.#acpSessionId = null;
     this.#currentModel = null;
+    this.#revokeTokens();
+  }
+
+  #revokeTokens(): void {
     if (this.#memoryToken) {
       this.#memoryMcp?.endpoint.revoke(this.#memoryToken);
       this.#memoryToken = null;
@@ -427,11 +438,15 @@ export class AcpProvider implements SessionProvider {
       .filter((p) => p.length > 0)
       .join("\n\n");
 
+    const acpSessionId = this.#acpSessionId;
+    const processId = this.#proc!.pid;
+    const model = this.#turnModel;
+    const promptStartedAt = Date.now();
     // session/prompt resolves when the TURN ends — it IS the turn boundary.
     const result = (await this.#proc!.request(
       "session/prompt",
       {
-        sessionId: this.#acpSessionId,
+        sessionId: acpSessionId,
         prompt: [{ type: "text", text }],
       },
       // Turns run for minutes; Session's stall watchdog owns liveness.
@@ -442,6 +457,19 @@ export class AcpProvider implements SessionProvider {
     // Antigravity CLI: input/output/cached-read/thought tokens). Without it,
     // honest zeros (StatusBar shows n/a).
     const usage = this.#spec.reportsUsage ? acpUsage(result.usage) : null;
+    if (this.id === "antigravity") {
+      // Correlate with agy's own logs without recording prompts or raw RPC payloads.
+      console.info(`[antigravity] ACP prompt completed ${JSON.stringify({
+        sessionId: this.#sessionId,
+        acpSessionId,
+        processId,
+        model,
+        stopReason: typeof result.stopReason === "string" ? result.stopReason.slice(0, 80) : null,
+        durationMs: Date.now() - promptStartedAt,
+        cancelled: turn.cancelled,
+        usage,
+      })}`);
+    }
     const turnResult: NormalizedTurnResult = {
       providerId: this.id,
       model: this.#turnModel,
@@ -475,6 +503,7 @@ export class AcpProvider implements SessionProvider {
       if (!this.#acpSessionId) {
         this.#proc?.kill();
         this.#proc = null;
+        this.#revokeTokens();
       }
       throw err;
     });
@@ -488,6 +517,8 @@ export class AcpProvider implements SessionProvider {
 
   async #startSession(opts: TurnOpts): Promise<void> {
     if (!this.#proc?.alive) {
+      this.#acpSessionId = null;
+      this.#currentModel = null;
       const launch = await this.#spec.launch({
         opts,
         account: this.#resolveAccount?.() ?? null,
@@ -514,6 +545,9 @@ export class AcpProvider implements SessionProvider {
           // A process torn down (and maybe replaced) before it died says
           // nothing about the turn running now.
           if (this.#proc !== started) return;
+          this.#acpSessionId = null;
+          this.#currentModel = null;
+          this.#revokeTokens();
           const queue = this.#turnQueue;
           if (queue && !queue.closed) {
             this.#push({
@@ -614,6 +648,7 @@ export class AcpProvider implements SessionProvider {
       // resetToNewSession/re-auth-retry may create more than one backing session.
       if (this.#memoryToken) mount.endpoint.revoke(this.#memoryToken);
       this.#memoryToken = mount.endpoint.mint({
+        ...(this.#spec.compactMemoryDeclarations ? { compactDeclarations: true } : {}),
         workspaceId: this.#workspaceId,
         sessionId: this.#sessionId,
       });
@@ -751,6 +786,7 @@ export class AcpProvider implements SessionProvider {
           sdkToolUseId: id,
           output: toolCallOutput(update),
           success: status === "completed",
+          ...toolCompleteImages(update.content),
         });
         this.#announcedTools.delete(id);
         break;
@@ -888,8 +924,11 @@ export function acpUsage(raw: unknown): { inputTokens: number; outputTokens: num
  * so an edit is judged by where it writes (held-writes.ts). A call with
  * neither names no path.
  */
-function acpToolInput(toolCall: Record<string, unknown>, withTitle = true): Record<string, unknown> {
-  const raw = toolCall.rawInput && typeof toolCall.rawInput === "object" ? (toolCall.rawInput as Record<string, unknown>) : null;
+export function acpToolInput(toolCall: Record<string, unknown>, withTitle = true): Record<string, unknown> {
+  const raw =
+    toolCall.rawInput && typeof toolCall.rawInput === "object" && !Array.isArray(toolCall.rawInput)
+      ? (toolCall.rawInput as Record<string, unknown>)
+      : null;
   const paths: string[] = [];
   const pathOf = (v: unknown) => {
     const p = v && typeof v === "object" ? (v as { path?: unknown }).path : undefined;
@@ -897,7 +936,23 @@ function acpToolInput(toolCall: Record<string, unknown>, withTitle = true): Reco
   };
   if (Array.isArray(toolCall.locations)) for (const l of toolCall.locations) pathOf(l);
   if (Array.isArray(toolCall.content)) for (const c of toolCall.content) if ((c as { type?: unknown } | null)?.type === "diff") pathOf(c);
-  const base = raw ?? (withTitle ? { title: toolCall.title ?? "" } : {});
+  const cleanTitle =
+    typeof toolCall.title === "string"
+      ? toolCall.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim().slice(0, 200)
+      : "";
+  const displayTitle =
+    withTitle && (toolCall.kind === "other" || toolCall.kind === undefined) && cleanTitle.length > 0
+      ? cleanTitle
+      : undefined;
+  const rawHasTitle =
+    raw !== null &&
+    (typeof raw.title === "string" ? raw.title.trim().length > 0 : raw.title !== undefined && raw.title !== null);
+  const base =
+    raw && displayTitle
+      ? rawHasTitle
+        ? { ...raw }
+        : { ...raw, title: displayTitle }
+      : (raw ?? (withTitle ? { title: cleanTitle } : {}));
   if (paths.length === 0) return base;
   const own = Array.isArray(base.locations) ? base.locations : [];
   return { ...base, locations: [...own, ...paths] };

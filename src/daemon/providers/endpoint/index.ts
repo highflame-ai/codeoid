@@ -193,14 +193,16 @@ export async function fetchListedModels(
 export async function fetchLlamaCppContext(
   conn: Pick<EndpointConnection, "baseURL" | "apiKey" | "headers">,
   fetchImpl: typeof fetch = fetch,
+  model?: string,
 ): Promise<number | undefined> {
-  const res = await fetchImpl(propsUrl(conn.baseURL), {
+  const url = propsUrl(conn.baseURL, model);
+  const res = await fetchImpl(url, {
     headers: requestHeaders(conn),
     signal: AbortSignal.timeout(PROPS_TIMEOUT_MS),
     redirect: "error",
   });
   if (!res.ok) return undefined;
-  const props = JSON.parse(await readCapped(res, MAX_PROPS_BYTES, propsUrl(conn.baseURL))) as { default_generation_settings?: { n_ctx?: unknown } };
+  const props = JSON.parse(await readCapped(res, MAX_PROPS_BYTES, url)) as { default_generation_settings?: { n_ctx?: unknown } };
   const n = props.default_generation_settings?.n_ctx;
   return typeof n === "number" && n > 0 ? n : undefined;
 }
@@ -645,10 +647,10 @@ export function endpointFactory(
             return e?.flavor === "llamacpp" && isOwnServer(e.baseUrl) && llamaServerAt === e.baseUrl;
           },
           // Before the first request, not only at a result: a first turn that fails or is stopped is priced too.
-          proveFree: async () => {
+          proveFree: async (model) => {
             const e = store.get(name);
             if (e?.flavor !== "llamacpp" || !isOwnServer(e.baseUrl) || llamaServerAt === e.baseUrl) return;
-            if (await fetchLlamaCppContext(connectionOf(e)).catch(() => undefined)) llamaServerAt = e.baseUrl;
+            if (await fetchLlamaCppContext(withAccount(connectionOf(e), init.resolveAccount?.() ?? null), fetch, model).catch(() => undefined)) llamaServerAt = e.baseUrl;
           },
           connection: () => {
             const conn = withAccount(store.resolveConnection(name), init.resolveAccount?.() ?? null); // throws when removed
@@ -664,7 +666,7 @@ export function endpointFactory(
             // A llama.cpp server knows the window it was started with; that
             // beats anything configured, which can drift from it.
             if (e.flavor === "llamacpp") {
-              const live = await fetchLlamaCppContext(connectionOf(e)).catch(() => undefined);
+              const live = await fetchLlamaCppContext(withAccount(connectionOf(e), init.resolveAccount?.() ?? null), fetch, model).catch(() => undefined);
               if (live) {
                 llamaServerAt = e.baseUrl;
                 return live;

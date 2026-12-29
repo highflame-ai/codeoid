@@ -16,6 +16,7 @@ import {
   isAggregatedMultiCallTurn,
   cappedOccupancy,
   avgCacheReadPerTurn,
+  turnEndContext,
   type LLMCallUsage,
   type RotationDecisionInput,
 } from "../daemon/context-math.js";
@@ -269,6 +270,26 @@ describe("avgCacheReadPerTurn", () => {
 });
 
 // ── defaults + sanity ───────────────────────────────────────────────────
+
+describe("turnEndContext (#495)", () => {
+  it("per-call usage wins when the turn streamed it", () => {
+    expect(turnEndContext(42_000, 50_000, 210_000, 131_072)).toBe(42_000);
+  });
+
+  it("without per-call usage, the backend's own measurement beats the summed fallback", () => {
+    // 5 model calls at ~40k context: summed input is 200k, the real context is 41k.
+    expect(turnEndContext(0, 41_000, 200_000, 131_072)).toBe(41_000);
+  });
+
+  it("with neither, the summed usage is capped at the window", () => {
+    expect(turnEndContext(0, undefined, 200_000, 131_072)).toBe(131_072);
+    expect(turnEndContext(0, 0, 30_000, 131_072)).toBe(30_000);
+  });
+
+  it("is 0 for a turn with no usage at all", () => {
+    expect(turnEndContext(0, undefined, 0, 131_072)).toBe(0);
+  });
+});
 
 describe("CONTEXT_WINDOW_DEFAULT", () => {
   it("is 1M", () => {

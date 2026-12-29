@@ -1488,6 +1488,25 @@ describe("translateSDKMessage – user (tool_result)", () => {
     const events = collectEmits({ type: "user", message: { content: [{ type: "text", text: "hi" }] } });
     expect(events).toHaveLength(0);
   });
+
+  it("hands a result's image blocks over for the transcript (a Read of a PNG, a screenshot)", () => {
+    const data = "iVBORw0KGgo=";
+    const events = collectEmits({
+      type: "user",
+      message: {
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "sdk-t1",
+            content: [{ type: "image", source: { type: "base64", media_type: "image/png", data } }],
+          },
+          { type: "tool_result", tool_use_id: "sdk-t2", content: "plain" },
+        ],
+      },
+    });
+    expect(events[0]).toMatchObject({ type: "tool_complete", output: "[image]", images: [{ data, mediaType: "image/png" }] });
+    expect(events[1]).not.toHaveProperty("images");
+  });
 });
 
 describe("translateSDKMessage – tool_progress", () => {
@@ -1964,6 +1983,31 @@ describe("ClaudeProvider – OAuth registry servers (#390)", () => {
     expect(servers.github).toMatchObject({ type: "http", url: "https://api.githubcopilot.com/mcp" }); // theirs stays
     expect(servers.my_tracker).toBeUndefined(); // nor beside a look-alike of theirs
     expect(servers.notes).toMatchObject({ type: "sdk" }); // codeoid's, the CLI's copy (same URL) dropped
+    openGate();
+    await provider.teardown();
+  });
+
+  it("the pull request tools are on the sandbox's server only while the session has them (docs/git-gateway-design.md §11)", async () => {
+    let has = false;
+    const provider = new ClaudeProvider({
+      sessionId: "test-session",
+      initialBackingId: "test-backing",
+      workspaceId: "ws_test",
+      tenant: { accountId: "acc", projectId: "proj" },
+      requestDirectory: async () => "ok",
+      pullRequests: () => (has ? async () => "opened" : undefined),
+      store: { audit: () => {}, getClaudeCodeSessionId: () => null, setClaudeCodeSessionId: () => {}, getSkillCommandGrants: () => new Map(), setSkillCommandGrant: () => {} } as never,
+    });
+    const tools = (append: string) => {
+      provider.runTurn({ history: [], userMessage: "t", workdir: "/tmp", systemPromptAppend: append, canUseTool: async () => ({ behavior: "allow" as const }) });
+      const o = capturedQueryOpts?.options as { allowedTools?: string[]; mcpServers?: Record<string, { instance?: { tools?: Array<{ name: string }> } }> };
+      // Opening one is never pre-approved to the CLI: it goes to the session's gate.
+      expect(o.allowedTools ?? []).not.toContain("mcp__codeoid_sandbox__open_pull_request");
+      return (o.mcpServers?.codeoid_sandbox?.instance?.tools ?? []).map((t) => t.name);
+    };
+    expect(tools("a")).toEqual(["request_directory"]);
+    has = true;
+    expect(tools("b")).toEqual(["request_directory", "open_pull_request", "pull_request_status"]);
     openGate();
     await provider.teardown();
   });
@@ -3576,15 +3620,21 @@ describe("ClaudeProvider — the OS sandbox", () => {
     const sb = options().sandbox as Record<string, unknown>;
     expect(sb).toMatchObject({ enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: true });
     // Its commands' temp dir is the session's (#448 round 1), the CLI's own elsewhere.
-    expect(sb.filesystem).toMatchObject({ allowWrite: ["/work/repo", temp.commands].map(physicalOf), denyRead: ["/home/u/.ssh", "/home/u/.codeoid", "/run/docker.sock"].map(physicalOf) });
+    expect(sb.filesystem).toMatchObject({ allowWrite: ["/work/repo", temp.commands].map(physicalOf) });
+    const denyRead = (sb.filesystem as { denyRead: string[] }).denyRead;
+    expect(denyRead.slice(0, 3)).toEqual(["/home/u/.ssh", "/home/u/.codeoid", "/run/docker.sock"].map(physicalOf));
+    // Network on, on Linux, lets commands connect to the unix sockets they can see: the host's /tmp is denied with it.
+    if (process.platform === "linux") expect(denyRead).toEqual(expect.arrayContaining(["/tmp", "/var/tmp"]));
+    // The CLI's proxy bridge sockets in its TMPDIR (in the daemon's hidden dir) are its commands' way out.
+    expect((sb.filesystem as { allowRead: string[] }).allowRead).toEqual(expect.arrayContaining([join(physicalOf(temp.root), "claude-http-*.sock")]));
     expect((options().env as Record<string, string>).TMPDIR).toBe(temp.root);
     expect((options().env as Record<string, string>).CLAUDE_CODE_TMPDIR).toBe(temp.cli);
     // The CLI's own git is the session's shim (#448 round 4: its `git status` at every start runs inside the sandbox).
     expect((options().env as Record<string, string>).PATH?.split(":")[0]).toBe("/codeoid/launch-test/git-bin");
     // The CLI's settings (hooks, excluded commands) aren't its commands' to write.
     expect((sb.filesystem as { denyWrite: string[] }).denyWrite).toContain("/work/repo/.claude");
-    // Network on: every host, without the CLI asking (nobody answers in an unattended session).
-    expect(sb.network).toEqual({ allowedDomains: ["*"] });
+    // Network on: every host, without the CLI asking (nobody answers in an unattended session); on Linux every unix socket.
+    expect(sb.network).toEqual({ allowedDomains: ["*"], ...(process.platform === "linux" ? { allowAllUnixSockets: true } : {}) });
     // The CLI's credential variables aren't its commands'.
     const denied = (sb.credentials as { envVars: Array<{ name: string; mode: string }> } | undefined)?.envVars ?? [];
     expect(denied.every((v) => v.mode === "deny")).toBe(true);

@@ -16,7 +16,7 @@ import { loadConfig, validateConfigObject } from "../config.js";
 import type { CodeoidConfig } from "../config.js";
 import { MockSessionProvider } from "../daemon/providers/mock/session-provider.js";
 import type { ProviderEvent } from "../daemon/providers/interface.js";
-import { claudeSandboxSettings, HOST_SHARED_TEMP, physicalOf } from "../daemon/sandbox/claude-native.js";
+import { CLAUDE_BRIDGE_SOCKETS, claudeSandboxSettings, HOST_SHARED_TEMP, hidesLocalServices, physicalOf } from "../daemon/sandbox/claude-native.js";
 import { LocalSandboxHandle } from "../daemon/sandbox/local-handle.js";
 import { buildSandboxSpec, containerSocketPaths, dockerSocketPaths, gitLayoutOf, HOST_SOCKET_DIRS, hiddenPathsFor, LOCAL_SERVICE_SOCKET_DIRS, localServiceSocketPaths, unconnectableDockerSockets } from "../daemon/sandbox/policy.js";
 import { SandboxRegistry } from "../daemon/sandbox/registry.js";
@@ -225,6 +225,66 @@ describe("Docker access on Claude's own sandbox (#448 round 10)", () => {
     const mac = claudeSandboxSettings({ spec: spec(["/nonexistent/docker.sock"]), config }, {}, undefined, "darwin");
     expect(mac.network?.allowUnixSockets).toEqual(["/nonexistent/docker.sock"]);
     for (const t of HOST_SHARED_TEMP) expect(mac.filesystem?.denyRead).not.toContain(t);
+  });
+  test("Linux, network on with no Docker access or gateway: every unix socket allowed (a dev server's in the workspace connects), so the host's /tmp and /var/tmp are denied and local services' sockets hidden; off and allowlist keep the block, as macOS does", () => {
+    const net = (mode: "on" | "off" | "allowlist"): SandboxSpec => ({ ...spec(), network: mode === "allowlist" ? { mode, allow: ["example.com"] } : { mode } });
+    const on = claudeSandboxSettings({ spec: net("on"), config }, {}, undefined, "linux");
+    expect(on.network).toMatchObject({ allowedDomains: ["*"], allowAllUnixSockets: true });
+    expect(on.network?.allowUnixSockets).toBeUndefined();
+    for (const t of HOST_SHARED_TEMP) expect(on.filesystem?.denyRead).toContain(t);
+    for (const p of localServiceSocketPaths().filter((p) => !HOST_SHARED_TEMP.some((t) => p.startsWith(`${t}/`)))) expect(on.filesystem?.denyRead).toContain(physicalOf(p));
+    // Those in the host's shared temp dirs (`.s.PGSQL.*`, `mysql.sock` found there) are held by the dirs' own denial.
+    for (const p of localServiceSocketPaths().filter((p) => HOST_SHARED_TEMP.some((t) => p.startsWith(`${t}/`))))
+      expect(HOST_SHARED_TEMP.some((t) => on.filesystem?.denyRead?.includes(t) && p.startsWith(`${t}/`))).toBe(true);
+    for (const mode of ["off", "allowlist"] as const) {
+      const s = claudeSandboxSettings({ spec: net(mode), config }, {}, undefined, "linux");
+      expect(s.network?.allowAllUnixSockets).toBeUndefined();
+      for (const t of HOST_SHARED_TEMP) expect(s.filesystem?.denyRead).not.toContain(t);
+    }
+    const mac = claudeSandboxSettings({ spec: net("on"), config }, {}, undefined, "darwin");
+    expect(mac.network?.allowAllUnixSockets).toBeUndefined();
+    expect(mac.network?.allowUnixSockets).toBeUndefined();
+  });
+  test("which sessions hide local services' sockets once every unix socket is allowed (hidesLocalServices' table)", () => {
+    const g = ["/gw/git.sock"];
+    const d = ["/run/user/1/docker.sock"];
+    const svc = ["/run/postgresql"];
+    const rows: Array<[boolean, string[] | undefined, boolean]> = [
+      [false, undefined, false],
+      [false, [], false],
+      [true, svc, false],
+      [true, undefined, true],
+      [true, [], true],
+    ];
+    for (const [all, serviceSockets, hide] of rows) expect([all, serviceSockets, hidesLocalServices({ serviceSockets }, all)]).toEqual([all, serviceSockets, hide]);
+    // Through the settings: every kind of session that allows every socket hides them, Docker access alone included.
+    const on = { ...spec(), network: { mode: "on" as const } };
+    for (const extra of [{}, { gatewaySockets: g }, { dockerSockets: d }, { dockerSockets: d, gatewaySockets: g }]) {
+      const s = claudeSandboxSettings({ spec: { ...on, ...extra }, config }, {}, undefined, "linux");
+      expect(s.network?.allowAllUnixSockets).toBe(true);
+      expect(s.filesystem?.denyRead).toContain(physicalOf("/run/postgresql"));
+    }
+  });
+  test("the CLI's proxy bridge sockets are shown in its TMPDIR (inside the daemon's hidden dir) on Linux whenever a host can be reached, gateway or not; never with the network off", () => {
+    const temp = { cli: "/d/c-1/cli", root: "/d/c-1/cmd", commands: "/d/c-1/cmd/claude-1" };
+    const bridges = CLAUDE_BRIDGE_SOCKETS.map((n) => `/d/c-1/cmd/${n}`);
+    for (const mode of ["on", "allowlist"] as const) {
+      const net = mode === "allowlist" ? { mode, allow: ["example.com"] } : { mode };
+      const s = claudeSandboxSettings({ spec: { ...spec(), network: net }, config }, {}, temp, "linux");
+      expect(s.filesystem?.allowRead).toEqual(expect.arrayContaining(bridges));
+      // macOS: its Seatbelt reaches the proxy by port; no bridge socket to show.
+      const mac = claudeSandboxSettings({ spec: { ...spec(), network: net }, config }, {}, temp, "darwin");
+      for (const b of bridges) expect(mac.filesystem?.allowRead).not.toContain(b);
+    }
+    const off = claudeSandboxSettings({ spec: spec(), config }, {}, temp, "linux");
+    for (const b of bridges) expect(off.filesystem?.allowRead).not.toContain(b);
+    // Only the sockets: never the TMPDIR itself (a read-only mount over the commands' writable dir in it).
+    const on = claudeSandboxSettings({ spec: { ...spec(), hidden: ["/h", "/d"], network: { mode: "on" } }, config }, {}, temp, "linux");
+    expect(on.filesystem?.allowRead).not.toContain(temp.root);
+    // What they are shown through: the daemon's hidden temp dir, named the same way (physicalOf) on both lists, so the
+    // CLI lays the patterns over that denial (checked on the real CLI: sandbox-claude-real.test.ts, CODEOID_PROBE_DAEMON_TMP).
+    expect(on.filesystem?.denyRead).toContain(physicalOf("/d"));
+    for (const b of bridges) expect(b.startsWith(`${physicalOf("/d")}/`)).toBe(true);
   });
   test("a worktree location isn't readable there (the CLI would lay it over the session's writable folder); the folder is writable", () => {
     const s = claudeSandboxSettings({ spec: spec(), config }, {}, undefined, "linux");

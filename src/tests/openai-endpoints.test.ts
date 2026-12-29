@@ -1,3 +1,4 @@
+import { loadConfig } from "../config.js";
 /**
  * OpenAI-compatible endpoints (openai-endpoints.ts, providers/endpoint): the
  * store, the CLI helpers, and the daemon end to end against a real HTTP
@@ -273,7 +274,7 @@ describe("EndpointStore", () => {
         hostname: "127.0.0.1",
         fetch(req) {
           if (new URL(req.url).pathname === "/props") {
-            return llamaServer ? Response.json({ default_generation_settings: { n_ctx: 4096 } }) : new Response("not found", { status: 404 });
+            return llamaServer ? Response.json({ default_generation_settings: { n_ctx: new URL(req.url).searchParams.get("model") === "m" ? 65_538 : 4096 } }) : new Response("not found", { status: 404 });
           }
           const sse = [
             chunk({ id: "c", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] }),
@@ -291,8 +292,9 @@ describe("EndpointStore", () => {
         const provider = registry.get("oai:box")!.create({ sessionId: "s" } as never);
         expect(provider.free).toBe(false); // not asked yet
         const run = provider.runTurn({ history: [], userMessage: "x", workdir: dir, canUseTool: async () => ({ behavior: "allow" }) } as never);
-        let done: { result: { costSource?: string } } | undefined;
+        let done: { result: { costSource?: string; contextWindow?: number } } | undefined;
         for await (const e of run.events) if (e.type === "turn_done") done = e as never;
+        expect(done?.result.contextWindow).toBe(llamaServer ? 65_538 : undefined);
         expect(done?.result.costSource).toBe(llamaServer ? "free" : undefined);
       } finally {
         local.stop(true);
@@ -696,6 +698,21 @@ describe("daemon", () => {
     const r = (await handle({ type: "models.list", id: "m", provider })) as unknown as { models: Array<{ value: string; displayName: string; contextWindow?: number }>; live: boolean };
     return { ids: r.models.map((m) => m.value), models: r.models, live: r.live };
   };
+
+  test("the built-in llama.cpp picker lists server models before the first turn", async () => {
+    manager = new SessionManager(store, transcript, undefined, undefined, undefined, {
+      endpoints,
+      config: loadConfig({ env: {}, quiet: true, raw: { dbPath: join(dir, "codeoid.db"), providers: { llamacpp: { enabled: true, baseUrl: baseUrl(), apiKey: validKey } } } }),
+    });
+    expect(await pickable("llamacpp")).toMatchObject({
+      live: true,
+      ids: ["served-a", "org/served-b.gguf"],
+      models: [
+        { value: "served-a", displayName: "served-a" },
+        { value: "org/served-b.gguf", displayName: "served-b.gguf" },
+      ],
+    });
+  });
 
   test("the server's list decides what's offered: configured models are settings, the reported case (2 configured, 5 served)", async () => {
     // The shape of the report: two models configured, the gateway serves five, one of them an embedding model.

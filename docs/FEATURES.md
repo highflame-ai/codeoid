@@ -524,6 +524,7 @@ Mobile-first SolidJS SPA at `http://localhost:7400/ui/`. Also works as a Telegra
 - Session switcher
 - Approval buttons
 - File browser + drag-drop attachments
+- Image viewer: PNG, JPEG, GIF, WebP and SVG files open as images with zoom; screenshots tools return show on their cards ([images.md](images.md))
 - Markdown rendering for assistant replies
 - Real-time thinking display
 
