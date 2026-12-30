@@ -129,10 +129,10 @@ jobs:
       - name: Setup Node (npm publish + provenance)
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
           registry-url: "https://registry.npmjs.org"
 
-      # OIDC Trusted Publishing requires the npm CLI >= 11.5.1; node 22 ships
+      # OIDC Trusted Publishing requires the npm CLI >= 11.5.1; an older Node ships
       # an older 10.x. No token after this — auth is the GitHub OIDC id-token.
       - name: Upgrade npm for Trusted Publishing
         shell: bash
