@@ -177,7 +177,7 @@ export interface FleetDeps {
   federatedMachineMap?(): Promise<
     Array<{
       machine: { id: string; label: string; role: string; status: string; lastSeenAt?: number };
-      workspaces: Array<{ workspaceId: string; gitAlias?: string; branch?: string; dirty?: boolean; sessionCount: number; runningCount: number }>;
+      workspaces: Array<{ workspaceId: string; gitAlias?: string; branch?: string; dirty?: boolean; sessionCount: number; runningCount: number; workstream?: string }>;
       activeSessions: number;
       runningSessions: number;
     }>
@@ -260,15 +260,22 @@ function sessionLine(s: FleetSessionView): string {
 const WITHHELD = (ws: string | undefined) => `(workstream ${ws ?? "?"} is closed: its text isn't shared — status only)`;
 
 /** Resolve a user-supplied session reference (name or id/prefix) to a view. */
+/** The most of one remote machine's rows a conductor tool shows (the rest is counted). */
+const REMOTE_ROWS_MAX = 50;
+
 function resolveSession(
   sessions: FleetSessionView[],
   ref: string,
+  localMachine?: string,
 ): FleetSessionView | undefined {
-  return (
-    sessions.find((s) => s.id === ref) ??
-    sessions.find((s) => s.name === ref) ??
-    sessions.find((s) => s.id.startsWith(ref))
-  );
+  const find = (list: FleetSessionView[]) =>
+    list.find((s) => s.id === ref) ??
+    list.find((s) => s.name === ref) ??
+    list.find((s) => s.id.startsWith(ref));
+  // This daemon's own sessions resolve first, fully: a satellite's mirrored
+  // session can never shadow a local one by id, name or prefix.
+  const isLocal = (s: FleetSessionView) => !s.machineId || s.machineId === localMachine;
+  return find(sessions.filter(isLocal)) ?? find(sessions.filter((s) => !isLocal(s)));
 }
 
 /**
@@ -345,7 +352,7 @@ export function createFleetHandlers(deps: FleetDeps) {
 
     async fleet_summary(args: { session: string }): Promise<string> {
       const sessions = deps.listSessions();
-      const target = resolveSession(sessions, args.session);
+      const target = resolveSession(sessions, args.session, deps.localMachineId?.());
       deps.audit("fleet.summary", `session=${args.session.slice(0, 100)} resolved=${target?.id ?? "none"}`);
       if (!target) {
         return `No session matches "${args.session}". Use fleet_list to see the fleet.`;
@@ -427,12 +434,14 @@ export function createFleetHandlers(deps: FleetDeps) {
         if (deps.textWithheld?.({ sessionId: rh.sessionId, ...(rh.workstreamId ? { workstream: rh.workstreamId } : {}) })) return;
         const name = sessionNames.get(rh.sessionId) ?? rh.sessionId.slice(0, 8);
         const mLabel = rh.machineLabel ?? rh.machineId;
-        const existing = merged.get(rh.episodeId);
+        // Keyed by machine too: a satellite's episode id can't merge into (and lift) another machine's hit.
+        const key = `${rh.machineId}\u0000${rh.episodeId}`;
+        const existing = merged.get(key);
         const score = 1 / (RRF_K + idx + 1);
         if (existing) {
           existing.rrfScore += score;
         } else {
-          merged.set(rh.episodeId, {
+          merged.set(key, {
             episodeId: rh.episodeId,
             rrfScore: score,
             line: `- [${name} @${mLabel}] ${rh.kind}${rh.toolName ? `/${rh.toolName}` : ""}: ${rh.summary}`,
@@ -505,11 +514,14 @@ export function createFleetHandlers(deps: FleetDeps) {
         } else if (rep.workspaces.length === 0) {
           sections.push(`${header}\n  (no active workspaces)`);
         } else {
-          const wsLines = rep.workspaces.map(
+          // A closed workstream's branches and names are its text (§10), on a satellite as here.
+          const shown = rep.workspaces.filter((w) => !(w.workstream && deps.textWithheld?.({ workstream: w.workstream })));
+          const more = shown.length > REMOTE_ROWS_MAX ? `\n  … ${shown.length - REMOTE_ROWS_MAX} more` : "";
+          const wsLines = shown.slice(0, REMOTE_ROWS_MAX).map(
             (w) =>
               `  ${w.gitAlias ?? w.workspaceId}${w.branch ? ` [${w.branch}${w.dirty ? ", dirty" : ""}]` : ""} — ${w.sessionCount} session(s), ${w.runningCount} running`,
           );
-          sections.push(`${header}\n${wsLines.join("\n")}`);
+          sections.push(`${header}\n${wsLines.join("\n")}${more}`);
         }
       }
 
@@ -526,7 +538,7 @@ export function createFleetHandlers(deps: FleetDeps) {
     }): Promise<string> {
       if (!deps.dispatch) return "Dispatch is disabled on this daemon.";
       const sessions = deps.listSessions();
-      const target = resolveSession(sessions, args.session);
+      const target = resolveSession(sessions, args.session, deps.localMachineId?.());
       const targetMachine = target?.machineId ?? args.machine;
       deps.audit(
         "fleet.send",
@@ -537,7 +549,12 @@ export function createFleetHandlers(deps: FleetDeps) {
       }
       // A session lives on one machine: a different one named is a mistake, never a re-route.
       if (args.machine && target.machineId && args.machine !== target.machineId) {
-        return `Session ${target.name} is on machine ${target.machineId}, not ${args.machine}. Omit machine, or name a session on ${args.machine}.`;
+        return `Session ${target.name} is on machine ${target.machineId}, not ${args.machine}. Name a session on ${args.machine}.`;
+      }
+      // A send to another machine names it, so the owner's approval card shows where it goes.
+      const local = deps.localMachineId?.();
+      if (target.machineId && target.machineId !== local && args.machine !== target.machineId) {
+        return `Session ${target.name} is on machine ${target.machineId}. Call fleet_send again with machine: "${target.machineId}" so the approval shows where it goes.`;
       }
       if (targetMachine && deps.knownMachine && !deps.knownMachine(targetMachine)) {
         return `Unknown machine "${targetMachine}". Use machine_map to see the fleet's machines.`;
@@ -578,7 +595,7 @@ export function createFleetHandlers(deps: FleetDeps) {
       const resolved: FleetSessionView[] = [];
       const unknown: string[] = [];
       for (const ref of args.sessions) {
-        const t = resolveSession(sessions, ref);
+        const t = resolveSession(sessions, ref, deps.localMachineId?.());
         if (!t || t.id === self) unknown.push(ref);
         else if (!resolved.some((r) => r.id === t.id)) resolved.push(t);
       }
@@ -591,6 +608,12 @@ export function createFleetHandlers(deps: FleetDeps) {
       // saying so is exactly the silent degradation §7 warns about.
       if (unknown.length > 0) {
         return `Not dispatched — these are not in your fleet: ${unknown.join(", ")}. Use fleet_list to see your members, then call again with all targets valid.`;
+      }
+      // A panel joins on this daemon: its members are this machine's sessions only.
+      const localMachine = deps.localMachineId?.();
+      const remote = resolved.filter((r) => r.machineId && r.machineId !== localMachine);
+      if (remote.length > 0) {
+        return `Not dispatched — a panel runs on this machine only, and these are on other machines: ${remote.map((r) => `${r.name} @${r.machineId}`).join(", ")}. Use fleet_send per remote target.`;
       }
       if (resolved.length < 2) {
         return "A panel needs at least 2 distinct targets. For one target use fleet_send.";
@@ -670,7 +693,7 @@ export function createFleetHandlers(deps: FleetDeps) {
     async fleet_interrupt(args: { session: string }): Promise<string> {
       if (!deps.dispatch) return "Dispatch is disabled on this daemon.";
       const sessions = deps.listSessions();
-      const target = resolveSession(sessions, args.session);
+      const target = resolveSession(sessions, args.session, deps.localMachineId?.());
       deps.audit(
         "fleet.interrupt",
         `target=${args.session.slice(0, 100)} resolved=${target?.id ?? "none"}`,

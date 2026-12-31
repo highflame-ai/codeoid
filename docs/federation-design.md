@@ -460,9 +460,21 @@ As implemented:
 - The satellite admits an assignment (`admitDispatch`: its own workdir and
   workstream rules, an enforced sandbox, `requireSandbox: true`) before it acks,
   and an `accepted: false` fails the task terminally.
-- It runs a task id once, acks again with the worker session id once there is
-  one, and keeps completions that finish while the link is down for after the
-  next reconcile.
+- It runs a task id once (reserved before admission, so a repeated assign
+  arriving meanwhile is not run again), and acks again with the worker session
+  id once there is one.
+- It keeps each completion report until the hub acknowledges it
+  (`dispatch.complete.ack`). An unacknowledged report is listed as held in the
+  next reconcile and sent again after it, so a report lost on a closing link is
+  neither forgotten nor its task judged lost.
+- A returning satellite gets no assignment, and none of its claims is judged
+  lost, until its reconcile has been handled. That reconcile settles only
+  claims made at or before the link's hello.
+- Heartbeat and reconcile name tasks with their claim generation, so a run of
+  an earlier generation never keeps a later claim leased or adopted.
+- A satellite's claims don't count against the hub's own
+  `maxConcurrentWorkers`: they run on, and are capped by, that machine.
+- A `blocked` report is stored `blocked` with no attempt spent.
 
 ---
 
@@ -893,6 +905,23 @@ conductor needs zero new wire types, which the mobile plan already established.
    32 machines per identity, each closed 4003 and audited. Every later frame
    counts only for the socket's own machine. Remote sessions, the roster,
    recall, machine_map and interrupts are all scoped to the caller's tenant.
+   A conductor tool resolves this daemon's own sessions first (by id, name, then
+   prefix), and only then a satellite's. A mirrored session can't take a
+   hub-local session's id, is never shown as a conductor, and is listed one
+   line at a time, scrubbed, with a bounded count per machine. A send to
+   another machine must name it (`machine`), so the owner's approval card
+   shows where it goes. A panel runs on this machine's sessions only. A link
+   is closed at its token's expiry, and nothing is sent on it after. A
+   disconnected machine's mirror is dropped after `offlineGraceMs`. Each socket
+   has a frame budget (a burst of 60, then 10/s).
+
+   **Not yet** (tracked as follow-ups):
+   - The satellite runtime isn't started by `codeoid start`.
+   - Card replication isn't wired on the hub.
+   - Live revocation of a still-valid token needs a ZeroID check:
+     `revokeByIdentitySub` is the hook.
+   - Nothing yet checks that a `fleet:replicate` token belongs to a machine
+     identity rather than a delegated agent.
 4. ~~**Does the mobile app talk to the hub only?**~~ **Decided: hub by default,
    satellite by exception.** ([mobile-app-design.md](./mobile-app-design.md))
    The dependency is less new than it appears — the phone already requires *a*

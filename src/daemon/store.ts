@@ -292,6 +292,12 @@ export interface MachineRow {
 }
 
 /** A satellite's claim on a dispatch task: governed by heartbeats, parking and reconcile only. */
+/** A task a satellite says it holds: the claim's generation with it, so an earlier run's never counts for a later one. */
+export interface SatelliteTaskRef {
+  taskId: string;
+  generation: number;
+}
+
 export function satelliteClaimOwner(machineId: string): string {
   return `satellite:${machineId}`;
 }
@@ -1513,15 +1519,35 @@ export class Store {
    * Renew the lease on a live satellite's claims (§8): those it says it is
    * still running, and only its own (claim owner `satellite:<id>`).
    */
-  dispatchRenewMachine(machineId: string, activeTaskIds: readonly string[], now: number): void {
-    if (activeTaskIds.length === 0) return;
-    this.#db
+  dispatchRenewMachine(machineId: string, activeTasks: readonly SatelliteTaskRef[], now: number): void {
+    if (activeTasks.length === 0) return;
+    // Matched on the generation too: a satellite still running an earlier run
+    // never keeps a later claim leased. Un-parking is a board change (updated_at).
+    const stmt = this.#db.prepare(
+      `UPDATE dispatch_tasks
+       SET claimed_at = ?, updated_at = CASE WHEN parked = 1 THEN ? ELSE updated_at END, parked = 0
+       WHERE id = ? AND generation = ? AND machine_id = ? AND claim_owner = ? AND status IN ('claimed', 'running')`,
+    );
+    const owner = satelliteClaimOwner(machineId);
+    this.#db.transaction(() => {
+      for (const t of activeTasks) stmt.run(now, now, t.taskId, t.generation, machineId, owner);
+    })();
+  }
+
+  /**
+   * A satellite reported a task blocked (needs its owner): terminal `blocked`,
+   * no attempt spent, fenced like any result. Returns whether it applied.
+   */
+  dispatchBlockRemote(id: string, generation: number, error: string, now: number): boolean {
+    const res = this.#db
       .prepare(
-        `UPDATE dispatch_tasks SET claimed_at = ?, parked = 0
-         WHERE machine_id = ? AND claim_owner = ? AND status IN ('claimed', 'running')
-           AND id IN (SELECT value FROM json_each(?))`,
+        `UPDATE dispatch_tasks
+         SET status = 'blocked', claim_owner = NULL, claimed_at = NULL, parked = 0, error = ?, updated_at = ?
+         WHERE id = ? AND generation = ? AND status IN ('claimed', 'running')`,
       )
-      .run(now, machineId, satelliteClaimOwner(machineId), JSON.stringify(activeTaskIds));
+      .run(error, now, id, generation);
+    if (res.changes > 0) this.#scrubSettledTask(id);
+    return res.changes > 0;
   }
 
   /**
@@ -1573,18 +1599,22 @@ export class Store {
     machineId: string,
     activeWorkerIds: readonly string[],
     now: number,
-    activeTaskIds: readonly string[] = [],
-    /** Only claims last renewed before this (a live machine's that stopped reporting them). */
+    activeTasks: readonly SatelliteTaskRef[] = [],
+    /**
+     * Only claims made or last renewed at or before this: the link's hello on a
+     * reconnect (an assignment sent after it is not the satellite's to have
+     * reported), or now - leaseMs for a live machine that stopped listing one.
+     */
     claimedBefore?: number,
   ): { adopted: DispatchTaskRow[]; blocked: DispatchTaskRow[]; requeued: DispatchTaskRow[] } {
     const active = new Set(activeWorkerIds);
-    const activeTasks = new Set(activeTaskIds);
+    const activeTaskKeys = new Set(activeTasks.map((t) => `${t.taskId}\u0000${t.generation}`));
     // Only this satellite's own claims: never a hub-local or another machine's.
     const rows = this.#db
       .prepare(
         `SELECT * FROM dispatch_tasks
          WHERE machine_id = ? AND claim_owner = ? AND status IN ('claimed', 'running')
-           AND (? IS NULL OR claimed_at IS NULL OR claimed_at < ?)`,
+           AND (? IS NULL OR claimed_at IS NULL OR claimed_at <= ?)`,
       )
       .all(machineId, satelliteClaimOwner(machineId), claimedBefore ?? null, claimedBefore ?? null) as RawDispatchRow[];
 
@@ -1593,7 +1623,7 @@ export class Store {
     const requeued: DispatchTaskRow[] = [];
 
     for (const row of rows) {
-      if (activeTasks.has(row.id) || (row.worker_session_id && active.has(row.worker_session_id))) {
+      if (activeTaskKeys.has(`${row.id}\u0000${row.generation}`) || (row.worker_session_id && active.has(row.worker_session_id))) {
         const res = this.#db
           .prepare(
             `UPDATE dispatch_tasks
@@ -2228,7 +2258,9 @@ export class Store {
       .prepare(
         `SELECT COUNT(*) AS n FROM dispatch_tasks
          WHERE account_id = ? AND project_id = ?
-           AND kind IN ('spawn', 'attempt') AND status IN ('claimed', 'running', 'held')`,
+           AND kind IN ('spawn', 'attempt') AND status IN ('claimed', 'running', 'held')
+           -- This daemon's workers only: a satellite's claims run on (and are capped by) that machine.
+           AND (claim_owner IS NULL OR claim_owner NOT LIKE 'satellite:%')`,
       )
       .get(accountId, projectId) as { n: number };
     return row.n;

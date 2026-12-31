@@ -9,7 +9,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { Store, MachineRow } from "../store.js";
+import type { Store, MachineRow, SatelliteTaskRef } from "../store.js";
 import type { SessionCardStore } from "../memory/cards.js";
 import { HlcClock } from "../hlc.js";
 import type {
@@ -43,6 +43,8 @@ export interface SatelliteSocket {
 export interface FederationLinkAuth extends FederationTenant {
   sub: string;
   trustLevel?: MachineTrustLevel;
+  /** The token's expiry (seconds since the epoch): the link is closed then, and nothing is sent on it after. */
+  exp?: number;
 }
 
 /**
@@ -71,11 +73,20 @@ export interface HubDispatchCallbacks {
     workerSessionId?: string;
     error?: string;
   }): void;
-  /** Called when a satellite reconnects and reports what survived (§8.1). */
-  onReconcileReturn(machineId: string, activeWorkerIds: string[], activeTaskIds: string[]): void;
+  /**
+   * Called when a satellite reconnects and reports what survived (§8.1).
+   * `helloAt`: only claims made before the link's hello are its to report.
+   */
+  onReconcileReturn(machineId: string, activeWorkerIds: string[], activeTasks: SatelliteTaskRef[], helloAt: number): void;
   /** Called on every heartbeat: renew the leases of the tasks it still runs. */
-  onHeartbeat?(machineId: string, activeTaskIds: string[]): void;
+  onHeartbeat?(machineId: string, activeTasks: SatelliteTaskRef[]): void;
 }
+
+/** Per-socket frame budget: a burst, then a steady rate; frames past it are dropped. */
+const FRAME_BURST = 60;
+const FRAMES_PER_SEC = 10;
+/** At most one refused-hello audit row per identity per this long. */
+const REFUSAL_AUDIT_MS = 60_000;
 
 /** At most this many machine ids may be registered to one identity. */
 export const MAX_MACHINES_PER_IDENTITY = 32;
@@ -100,6 +111,16 @@ interface LiveSatellite {
   lastSeenAt: number;
   capabilities?: MachineCapabilitiesWire;
   status: MachineStatus;
+  /** When this link said hello. */
+  helloAt: number;
+  /**
+   * Its reconcile has been handled: until then nothing is assigned to it and
+   * none of its claims are judged lost (an assignment sent before its
+   * reconcile is read would be settled by that reconcile).
+   */
+  reconciled: boolean;
+  /** Token expiry, ms since the epoch. */
+  expiresAt?: number;
 }
 
 interface PendingRecall {
@@ -129,6 +150,11 @@ export class FederationHub {
   #dispatchCallbacks?: HubDispatchCallbacks;
   #nowFn: () => number;
   #scrub: (text: string) => string;
+  #isLocalSessionId: (id: string) => boolean;
+  #budgets = new Map<SatelliteSocket, { tokens: number; at: number }>();
+  #refusalAudited = new Map<string, number>();
+  /** Disconnected machines' mirrors, kept (shown stale/offline) until offlineGraceMs, then dropped. */
+  #disconnectedAt = new Map<string, number>();
 
   constructor(
     store: Store,
@@ -140,6 +166,8 @@ export class FederationHub {
       nowFn?: () => number;
       /** Secret scrub for text a satellite sends that the hub shows or keeps (default: the store's). */
       scrub?: (text: string) => string;
+      /** A hub-local session id: a mirrored session claiming one is dropped (it would shadow the local one). */
+      isLocalSessionId?: (id: string) => boolean;
     },
   ) {
     this.#store = store;
@@ -149,7 +177,10 @@ export class FederationHub {
     this.#onMachineChange = opts?.onMachineChange;
     this.#dispatchCallbacks = opts?.dispatchCallbacks;
     this.#nowFn = opts?.nowFn ?? (() => Date.now());
-    this.#scrub = opts?.scrub ?? ((t) => this.#store.scrubText?.(t) ?? t);
+    const scrub = opts?.scrub ?? ((t: string) => this.#store.scrubText?.(t) ?? t);
+    // Satellite text reaches a conductor's model: one line, no control characters, scrubbed.
+    this.#scrub = (t) => scrub(t.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " "));
+    this.#isLocalSessionId = opts?.isLocalSessionId ?? (() => false);
 
     // Register the hub itself in the machines table so single-hub and
     // multi-machine views share one uniform roster (§14.2).
@@ -169,6 +200,10 @@ export class FederationHub {
 
   get hlc(): HlcClock {
     return this.#hlc;
+  }
+
+  setIsLocalSessionId(fn: (id: string) => boolean): void {
+    this.#isLocalSessionId = fn;
   }
 
   setDispatchCallbacks(callbacks: HubDispatchCallbacks): void {
@@ -227,6 +262,12 @@ export class FederationHub {
     return "live";
   }
 
+  /** Live, and its reconcile handled: assignments may go to it and its claims be judged. */
+  isMachineReady(machineId: string): boolean {
+    const sat = this.#satellites.get(machineId);
+    return Boolean(sat?.reconciled) && this.isMachineLive(machineId);
+  }
+
   isMachineLive(machineId: string): boolean {
     if (machineId === this.#config.machineId) return true;
     const row = this.#store.getMachine(machineId);
@@ -237,6 +278,15 @@ export class FederationHub {
   /** Periodic sweep to emit stale/offline transitions on missed heartbeats. */
   sweepLiveness(): void {
     const now = this.#nowFn();
+    for (const sat of [...this.#satellites.values()]) {
+      if (sat.expiresAt !== undefined && sat.expiresAt <= now) this.#closeExpired(sat);
+    }
+    for (const [id, at] of this.#disconnectedAt) {
+      if (now - at >= this.#config.offlineGraceMs) {
+        this.#disconnectedAt.delete(id);
+        this.#remoteSessions.delete(id);
+      }
+    }
     for (const [id, sat] of this.#satellites) {
       const age = now - sat.lastSeenAt;
       const next: MachineStatus =
@@ -254,6 +304,7 @@ export class FederationHub {
 
   /** Handle an incoming raw WebSocket frame from an authenticated satellite. */
   handleMessage(socket: SatelliteSocket, raw: string, auth: FederationLinkAuth): void {
+    if (!this.#withinBudget(socket)) return;
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(raw);
@@ -283,7 +334,7 @@ export class FederationHub {
         sat.lastSeenAt = now;
         sat.status = "live";
         this.#store.touchMachine(sender, now);
-        if (msg.activeTaskIds?.length) this.#dispatchCallbacks?.onHeartbeat?.(sender, msg.activeTaskIds);
+        if (msg.activeTasks?.length) this.#dispatchCallbacks?.onHeartbeat?.(sender, msg.activeTasks);
         if (prevStatus !== "live") this.#emitMachine(sender);
         break;
       }
@@ -296,8 +347,19 @@ export class FederationHub {
 
         const sessionMap = new Map<string, FederatedSessionRecord>();
         for (const s of msg.sessions) {
+          // Never one that would shadow a hub-local session (a target is resolved by id).
+          if (this.#isLocalSessionId(s.id)) continue;
+          const { role, ...rest } = s;
           sessionMap.set(s.id, {
-            ...s,
+            ...rest,
+            name: this.#scrub(s.name),
+            workdir: this.#scrub(s.workdir),
+            workspaceId: this.#scrub(s.workspaceId),
+            status: this.#scrub(s.status),
+            providerId: this.#scrub(s.providerId),
+            ...(s.model ? { model: this.#scrub(s.model) } : {}),
+            // A satellite never runs a conductor (§9): its sessions are never "the conductor".
+            ...(role === "worker" ? { role } : {}),
             machineId: sender,
             machineLabel: sat.label,
             accountId: sat.accountId,
@@ -351,7 +413,14 @@ export class FederationHub {
         clearTimeout(pending.timer);
         this.#pendingRecalls.delete(msg.requestId);
         pending.resolve(
-          msg.hits.map((h) => ({ ...h, summary: this.#scrub(h.summary), machineId: sender, machineLabel: sat.label })),
+          msg.hits.map((h) => ({
+            ...h,
+            summary: this.#scrub(h.summary),
+            kind: this.#scrub(h.kind),
+            ...(h.toolName ? { toolName: this.#scrub(h.toolName) } : {}),
+            machineId: sender,
+            machineLabel: sat.label,
+          })),
         );
         break;
       }
@@ -369,7 +438,8 @@ export class FederationHub {
       }
 
       case "federation.dispatch.complete": {
-        this.#store.audit(sat.identitySub, "federation.dispatch_complete", msg.workerSessionId, `task=${msg.taskId} machine=${sender} status=${msg.status}`);
+        // The worker id is the satellite's word: kept in the detail, never as an audit row's session.
+        this.#store.audit(sat.identitySub, "federation.dispatch_complete", undefined, `task=${msg.taskId} machine=${sender} status=${msg.status} worker=${msg.workerSessionId ?? "-"}`);
         this.#dispatchCallbacks?.onDispatchComplete({
           taskId: msg.taskId,
           machineId: sender,
@@ -379,12 +449,15 @@ export class FederationHub {
           ...(msg.error ? { error: this.#scrub(msg.error) } : {}),
           ...(msg.workerSessionId ? { workerSessionId: msg.workerSessionId } : {}),
         });
+        // Received (applied or not): the satellite may forget it.
+        this.#sendTo(sat, { type: "federation.dispatch.complete.ack", taskId: msg.taskId, generation: msg.generation, hlc: this.#hlc.now() });
         break;
       }
 
       case "federation.dispatch.reconcile": {
-        this.#store.audit(sat.identitySub, "federation.reconcile", undefined, `machine=${sender} workers=${msg.activeWorkerIds.length} tasks=${msg.activeTaskIds?.length ?? 0}`);
-        this.#dispatchCallbacks?.onReconcileReturn(sender, msg.activeWorkerIds, msg.activeTaskIds ?? []);
+        this.#store.audit(sat.identitySub, "federation.reconcile", undefined, `machine=${sender} workers=${msg.activeWorkerIds.length} tasks=${msg.activeTasks?.length ?? 0}`);
+        this.#dispatchCallbacks?.onReconcileReturn(sender, msg.activeWorkerIds, msg.activeTasks ?? [], sat.helloAt);
+        sat.reconciled = true;
         break;
       }
 
@@ -393,7 +466,16 @@ export class FederationHub {
         if (!pending || pending.machineId !== sender) return;
         clearTimeout(pending.timer);
         this.#pendingMachineMaps.delete(msg.requestId);
-        pending.resolve(msg.workspaces, msg.activeSessions, msg.runningSessions);
+        pending.resolve(
+          msg.workspaces.map((w) => ({
+            ...w,
+            workspaceId: this.#scrub(w.workspaceId),
+            ...(w.gitAlias ? { gitAlias: this.#scrub(w.gitAlias) } : {}),
+            ...(w.branch ? { branch: this.#scrub(w.branch) } : {}),
+          })),
+          msg.activeSessions,
+          msg.runningSessions,
+        );
         break;
       }
     }
@@ -411,7 +493,11 @@ export class FederationHub {
   ): void {
     const why = this.#helloRefusal(socket, msg.machineId, auth);
     if (why) {
-      this.#store.audit(auth.sub, "federation.refused", undefined, `machine=${msg.machineId} reason=${why}`);
+      const last = this.#refusalAudited.get(auth.sub) ?? 0;
+      if (this.#nowFn() - last >= REFUSAL_AUDIT_MS) {
+        this.#refusalAudited.set(auth.sub, this.#nowFn());
+        this.#store.audit(auth.sub, "federation.refused", undefined, `machine=${msg.machineId} reason=${why}`);
+      }
       try {
         socket.close(4003, why);
       } catch {
@@ -433,9 +519,14 @@ export class FederationHub {
         // ignore
       }
     }
+    const label = this.#scrub(msg.label);
+    this.#disconnectedAt.delete(msg.machineId);
     this.#satellites.set(msg.machineId, {
       machineId: msg.machineId,
-      label: msg.label,
+      label,
+      helloAt: now,
+      reconciled: false,
+      ...(typeof auth.exp === "number" && auth.exp > 0 ? { expiresAt: auth.exp * 1000 } : {}),
       identitySub: auth.sub,
       accountId: auth.accountId,
       projectId: auth.projectId,
@@ -449,7 +540,7 @@ export class FederationHub {
 
     this.#store.upsertMachine({
       id: msg.machineId,
-      label: msg.label,
+      label,
       identitySub: auth.sub,
       trustLevel,
       role: "satellite",
@@ -511,6 +602,7 @@ export class FederationHub {
 
   /** Handle a satellite WebSocket closing. */
   handleDisconnect(socket: SatelliteSocket): void {
+    this.#budgets.delete(socket);
     const machineId = this.#socketToMachine.get(socket);
     if (!machineId) return;
     this.#socketToMachine.delete(socket);
@@ -519,6 +611,7 @@ export class FederationHub {
       // Its row and mirrored sessions stay (shown stale/offline, §14.3); the
       // tenant is kept for the broadcast below.
       this.#satellites.delete(machineId);
+      this.#disconnectedAt.set(machineId, this.#nowFn());
       this.#store.audit(sat.identitySub, "federation.disconnect", undefined, `machine=${machineId}`);
       const wire = this.getMachineWire(machineId);
       if (wire) this.#onMachineChange?.(wire, { accountId: sat.accountId, projectId: sat.projectId });
@@ -640,13 +733,13 @@ export class FederationHub {
     // A task is only ever handed to a satellite of its own tenant.
     if (!sameTenant(sat, task.tenant)) return false;
     const { tenant: _tenant, ...wire } = task;
-    this.#send(sat.socket, {
+    return this.#sendTo(sat, {
       type: "federation.dispatch.assign",
       ...wire,
+      createdBy: wire.createdBy.slice(0, 256),
       requireSandbox: true,
       hlc: this.#hlc.now(),
     });
-    return true;
   }
 
   /** Forward an interrupt to the satellite owning a remote session of this tenant. */
@@ -655,12 +748,11 @@ export class FederationHub {
     if (!session) return false;
     const sat = this.#satellites.get(session.machineId);
     if (!sat || sat.status === "offline") return false;
-    this.#send(sat.socket, {
+    return this.#sendTo(sat, {
       type: "federation.interrupt",
       sessionId,
       hlc: this.#hlc.now(),
     });
-    return true;
   }
 
   /**
@@ -688,7 +780,7 @@ export class FederationHub {
       if (opts.machineId && m.id !== opts.machineId) continue;
 
       const sat = this.#satellites.get(m.id);
-      if (!sat || m.status === "offline") {
+      if (!sat || m.status === "offline" || this.#expired(sat)) {
         unavailableMachines.push({ machineId: m.id, label: m.label, reason: "offline" });
         continue;
       }
@@ -703,7 +795,7 @@ export class FederationHub {
         this.#pendingRecalls.set(requestId, { resolve, timer, machineId: m.id });
       });
 
-      this.#send(sat.socket, {
+      this.#sendTo(sat, {
         type: "federation.recall.request",
         requestId,
         hlc: this.#hlc.now(),
@@ -729,7 +821,7 @@ export class FederationHub {
     for (const m of machines) {
       if (m.id === this.#config.machineId || m.role === "hub") continue;
       const sat = this.#satellites.get(m.id);
-      if (!sat || m.status === "offline") {
+      if (!sat || m.status === "offline" || this.#expired(sat)) {
         const cachedSessions = Array.from(this.#remoteSessions.get(m.id)?.values() ?? []);
         reports.push({
           machine: m,
@@ -762,7 +854,7 @@ export class FederationHub {
         });
       });
 
-      this.#send(sat.socket, {
+      this.#sendTo(sat, {
         type: "federation.machine_map.request",
         requestId,
         hlc: this.#hlc.now(),
@@ -772,6 +864,40 @@ export class FederationHub {
 
     await Promise.all(promises);
     return reports;
+  }
+
+  #expired(sat: LiveSatellite): boolean {
+    return sat.expiresAt !== undefined && sat.expiresAt <= this.#nowFn();
+  }
+
+  #closeExpired(sat: LiveSatellite): void {
+    try {
+      sat.socket.close(4003, "Token expired");
+    } catch {
+      // ignore
+    }
+    this.handleDisconnect(sat.socket);
+  }
+
+  /** Send to a satellite link, never one whose token has expired (that link is closed instead). */
+  #sendTo(sat: LiveSatellite, msg: HubOutboundMsg): boolean {
+    if (this.#expired(sat)) {
+      this.#closeExpired(sat);
+      return false;
+    }
+    this.#send(sat.socket, msg);
+    return true;
+  }
+
+  #withinBudget(socket: SatelliteSocket): boolean {
+    const now = this.#nowFn();
+    const b = this.#budgets.get(socket) ?? { tokens: FRAME_BURST, at: now };
+    b.tokens = Math.min(FRAME_BURST, b.tokens + ((now - b.at) / 1000) * FRAMES_PER_SEC);
+    b.at = now;
+    this.#budgets.set(socket, b);
+    if (b.tokens < 1) return false;
+    b.tokens -= 1;
+    return true;
   }
 
   #send(socket: SatelliteSocket, msg: HubOutboundMsg): void {

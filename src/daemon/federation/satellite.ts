@@ -30,9 +30,18 @@ export interface SatelliteTransport {
   close(): void;
 }
 
+/**
+ * What the satellite asks of its daemon. Every callback answers for ONE
+ * tenant: the link token's (its accountId/projectId). A session, card,
+ * workspace or worker of any other tenant on this machine must never be
+ * listed, interrupted or recalled through the link, and a closed workstream's
+ * text never leaves it.
+ */
 export interface SatelliteCallbacks {
   listLocalSessions(): FleetSessionView[];
   getActiveWorkerIds(): string[];
+  /** Whether a card or fact may go to the hub (the link's tenant, no closed workstream). Default: none may. */
+  replicable?(ref: { sessionId: string }): boolean;
   /**
    * Local recall for the hub. Must apply this daemon's own tenancy and
    * closed-workstream withholding, and `workstream` when given.
@@ -89,8 +98,12 @@ export class FederationSatellite {
   #reconnectAttempt = 0;
   /** Assignments running here, by task id (an assign repeated for one is not run twice). */
   #running = new Map<string, { generation: number; workerSessionId?: string }>();
-  /** Completions not yet delivered (the link was down when they finished), sent after the next reconcile. */
-  #outbox = new Map<string, SatelliteInboundMsg>();
+  /**
+   * Completion reports the hub hasn't acknowledged (`dispatch.complete.ack`):
+   * re-sent after each reconcile, and listed in it as still held, so a report
+   * lost on a closing link is neither forgotten nor its task judged lost.
+   */
+  #outbox = new Map<string, Extract<SatelliteInboundMsg, { type: "federation.dispatch.complete" }>>();
 
   constructor(
     config: FederationSatelliteConfig,
@@ -153,8 +166,22 @@ export class FederationSatellite {
   /** Push newly updated cards/facts upstream. */
   pushCardsSince(sinceUpdatedAt: number): void {
     if (!this.#connected || !this.#ws || !this.#cards) return;
-    const cards = this.#cards.listCardsSince(sinceUpdatedAt, 200);
-    const facts = this.#cards.listFactsSince(sinceUpdatedAt, 500);
+    const replicable = this.#callbacks.replicable ?? (() => false);
+    // Paged by (updated_at, session_id): every card past the watermark goes, ties at a page edge included.
+    let cursor: { updatedAt: number; sessionId: string } | undefined;
+    for (let page = 0; page < 1000; page++) {
+      const batch = this.#cards.listCardsSince(sinceUpdatedAt, 200, cursor);
+      if (batch.length === 0) break;
+      const last = batch[batch.length - 1]!;
+      cursor = { updatedAt: last.updatedAt, sessionId: last.sessionId };
+      this.#sendCards(batch.filter((c) => replicable({ sessionId: c.sessionId })), []);
+      if (batch.length < 200) break;
+    }
+    const facts = this.#cards.listFactsSince(sinceUpdatedAt, 1000).filter((f) => replicable({ sessionId: f.sessionId }));
+    if (facts.length > 0) this.#sendCards([], facts);
+  }
+
+  #sendCards(cards: ReturnType<SessionCardStore["listCardsSince"]>, facts: ReturnType<SessionCardStore["listFactsSince"]>): void {
     if (cards.length === 0 && facts.length === 0) return;
     this.#send({
       type: "federation.cards.sync",
@@ -266,7 +293,7 @@ export class FederationSatellite {
         machineId: this.#config.machineId,
         hlc: this.#hlc.now(),
         activeWorkerIds: this.#callbacks.getActiveWorkerIds(),
-        activeTaskIds: [...this.#running.keys()],
+        activeTasks: this.#heldTasks(false),
       });
     }, this.#config.heartbeatIntervalMs);
     this.#heartbeatTimer.unref?.();
@@ -320,13 +347,11 @@ export class FederationSatellite {
           type: "federation.dispatch.reconcile",
           machineId: this.#config.machineId,
           activeWorkerIds: this.#callbacks.getActiveWorkerIds(),
-          activeTaskIds: [...new Set([...this.#running.keys(), ...this.#outbox.keys()])],
+          activeTasks: this.#heldTasks(true),
           hlc: this.#hlc.now(),
         });
-        // 1b. Reports that finished while the link was down.
-        for (const [taskId, report] of this.#outbox) {
-          if (this.#send(report)) this.#outbox.delete(taskId);
-        }
+        // 1b. Reports the hub hasn't acknowledged: sent again (kept until it does).
+        for (const report of this.#outbox.values()) this.#send(report);
         // 2. Push current session state
         this.pushState();
         // 3. Watermarked card/fact resync (§15 Q2)
@@ -368,6 +393,12 @@ export class FederationSatellite {
         break;
       }
 
+      case "federation.dispatch.complete.ack": {
+        const held = this.#outbox.get(msg.taskId);
+        if (held && held.generation === msg.generation) this.#outbox.delete(msg.taskId);
+        break;
+      }
+
       case "federation.interrupt": {
         await this.#callbacks.interruptSession(msg.sessionId);
         break;
@@ -405,15 +436,22 @@ export class FederationSatellite {
       if (prior.generation === msg.generation) ack(true, prior.workerSessionId ? { workerSessionId: prior.workerSessionId } : {});
       return;
     }
-    const admitted = await this.#callbacks.admitDispatch(input);
+    // Reserved before the first await: a repeat arriving meanwhile finds it.
+    const entry: { generation: number; workerSessionId?: string } = { generation: msg.generation };
+    this.#running.set(msg.taskId, entry);
+    let admitted: { ok: true } | { ok: false; error: string };
+    try {
+      admitted = await this.#callbacks.admitDispatch(input);
+    } catch (err) {
+      admitted = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
     if (!admitted.ok) {
+      this.#running.delete(msg.taskId);
       ack(false, { error: admitted.error });
       return;
     }
-    const entry: { generation: number; workerSessionId?: string } = { generation: msg.generation };
-    this.#running.set(msg.taskId, entry);
     ack(true);
-    let report: SatelliteInboundMsg;
+    let report: Extract<SatelliteInboundMsg, { type: "federation.dispatch.complete" }>;
     try {
       const result = await this.#callbacks.executeDispatch(input, {
         onStarted: (workerSessionId) => {
@@ -443,8 +481,18 @@ export class FederationSatellite {
         hlc: this.#hlc.now(),
       };
     }
+    // Held until the hub acknowledges it, then sent (now, or after the next reconcile).
+    this.#outbox.set(msg.taskId, report);
     this.#running.delete(msg.taskId);
-    if (!this.#connected || !this.#send(report)) this.#outbox.set(msg.taskId, report);
+    if (this.#connected) this.#send(report);
+  }
+
+  /** Tasks this satellite holds, with their generations; `withReports`: those whose report isn't acknowledged too. */
+  #heldTasks(withReports: boolean): Array<{ taskId: string; generation: number }> {
+    const held = new Map<string, number>();
+    for (const [taskId, e] of this.#running) held.set(taskId, e.generation);
+    if (withReports) for (const [taskId, r] of this.#outbox) held.set(taskId, r.generation);
+    return [...held].map(([taskId, generation]) => ({ taskId, generation }));
   }
 
   /** Whether the frame was handed to the transport. */

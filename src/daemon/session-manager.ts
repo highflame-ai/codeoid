@@ -376,6 +376,9 @@ function advanceWatermark(mark: FleetWatermark, tasks: readonly DispatchTaskRow[
  * carry arbitrary user content into every subscribed client. `dependsOn` is
  * intentionally never set — see FleetTaskWire.
  */
+/** The most of one satellite's sessions a conductor's fleet tools list. */
+const CONDUCTOR_REMOTE_SESSIONS_MAX = 200;
+
 /** A satellite's mirrored session as the hub's clients see it. */
 function remoteSessionInfo(remote: FederatedSessionRecord): SessionInfo {
   return {
@@ -663,6 +666,7 @@ export class SessionManager {
   setFederationHub(hub: FederationHub): void {
     this.#federationHub = hub;
     this.#dispatcher.setFederationHub(hub);
+    hub.setIsLocalSessionId((id) => this.#sessions.has(id));
     // A machine's change goes only to its own tenant's board (the hub's row, tenant null, to every board).
     hub.setOnMachineChange((machine, tenant) => {
       for (const sub of this.#fleetSubscribers.values()) {
@@ -9634,6 +9638,14 @@ mcpHub: this.#mcpHub,
       const mine = [...this.#sessions.values()].filter((x) => x.accountId === accountId && x.projectId === projectId);
       const find = (ref: unknown) =>
         typeof ref === "string" ? (mine.find((x) => x.id === ref) ?? mine.find((x) => x.name === ref) ?? mine.find((x) => x.id.startsWith(ref))) : undefined;
+      // Another machine's spawn is judged there, under its own folders and workstreams: the hub's rules say nothing of it.
+      const remoteMachine = typeof i.machine === "string" && i.machine !== this.#localMachineId ? i.machine : undefined;
+      if (tool === "fleet_spawn" && remoteMachine) {
+        return {
+          ...(typeof i.workstream === "string" ? { workstream: i.workstream } : {}),
+          warning: `Runs on machine "${remoteMachine}", which checks its folder and workstream itself before accepting.`,
+        };
+      }
       if (tool === "fleet_spawn") {
         const workdir = typeof i.workdir === "string" ? normalizeWorkdir(i.workdir) : null;
         if (!workdir) return undefined;
@@ -9659,6 +9671,7 @@ mcpHub: this.#mcpHub,
         return { workstream: homes.join(", ") };
       }
       const target = find(i.session);
+      if (!target && remoteMachine) return { warning: `Sent to a session on machine "${remoteMachine}".` };
       return target?.workstream?.id ? { workstream: target.workstream.id } : undefined;
     };
   }
@@ -9689,7 +9702,12 @@ mcpHub: this.#mcpHub,
           });
         }
         if (this.#federationHub) {
+          // Bounded per machine: a satellite's list reaches the conductor's model.
+          const perMachine = new Map<string, number>();
           for (const remote of this.#federationHub.listRemoteSessions({ accountId, projectId })) {
+            const n = (perMachine.get(remote.machineId) ?? 0) + 1;
+            perMachine.set(remote.machineId, n);
+            if (n > CONDUCTOR_REMOTE_SESSIONS_MAX) continue;
             const { accountId: _a, projectId: _p, ...view } = remote;
             views.push(view);
           }

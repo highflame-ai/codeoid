@@ -319,12 +319,25 @@ export class SessionCardStore {
   }
 
   /** List cards updated after `sinceUpdatedAt` (watermarked resync, §15 Q2). */
-  listCardsSince(sinceUpdatedAt: number, limit = 200): SessionCard[] {
-    const rows = this.#db
-      .prepare(
-        "SELECT * FROM session_cards WHERE updated_at > ? ORDER BY updated_at ASC LIMIT ?",
-      )
-      .all(sinceUpdatedAt, limit) as CardRow[];
+  listCardsSince(
+    sinceUpdatedAt: number,
+    limit = 200,
+    /** Resume after this card (keyset paging): ties on updated_at are never skipped at a page edge. */
+    after?: { updatedAt: number; sessionId: string },
+  ): SessionCard[] {
+    const rows = (
+      after
+        ? this.#db
+            .prepare(
+              `SELECT * FROM session_cards
+               WHERE updated_at > ? AND (updated_at > ? OR (updated_at = ? AND session_id > ?))
+               ORDER BY updated_at ASC, session_id ASC LIMIT ?`,
+            )
+            .all(sinceUpdatedAt, after.updatedAt, after.updatedAt, after.sessionId, limit)
+        : this.#db
+            .prepare("SELECT * FROM session_cards WHERE updated_at > ? ORDER BY updated_at ASC, session_id ASC LIMIT ?")
+            .all(sinceUpdatedAt, limit)
+    ) as CardRow[];
     return rows.map(rowToCard);
   }
 

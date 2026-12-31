@@ -1031,6 +1031,7 @@ export class DaemonServer {
               accountId: auth.accountId,
               projectId: auth.projectId,
               trustLevel: "L1",
+              ...(typeof auth.exp === "number" ? { exp: auth.exp } : {}),
             });
             return;
           }

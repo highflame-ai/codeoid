@@ -34,6 +34,8 @@ const L = FEDERATION_LIMITS;
 const id = () => z.string().min(1).max(L.ID);
 const short = () => z.string().max(L.SHORT);
 const hlc = () => z.string().min(1).max(L.SHORT);
+/** A dispatch task a satellite holds, with the claim generation it was assigned under. */
+const taskRef = () => z.object({ taskId: id(), generation: z.number().int().nonnegative() });
 
 export const federationCapabilitiesSchema = z.object({
   providers: z.array(short()).max(L.LIST).optional(),
@@ -58,8 +60,8 @@ export const federationHeartbeatSchema = z.object({
   machineId: id(),
   hlc: hlc(),
   activeWorkerIds: z.array(id()).max(L.WORKERS).optional(),
-  /** Dispatch task ids the satellite is still running (lease renewal, §8). */
-  activeTaskIds: z.array(id()).max(L.WORKERS).optional(),
+  /** Dispatch tasks the satellite is still running (lease renewal, §8). */
+  activeTasks: z.array(taskRef()).max(L.WORKERS).optional(),
 });
 
 export const federationSessionViewSchema = z.object({
@@ -179,8 +181,8 @@ export const federationDispatchReconcileSchema = z.object({
   type: z.literal("federation.dispatch.reconcile"),
   machineId: id(),
   activeWorkerIds: z.array(id()).max(L.WORKERS),
-  /** Task ids still running (or finished, report pending) on the satellite. */
-  activeTaskIds: z.array(id()).max(L.WORKERS).optional(),
+  /** Tasks still running (or finished, report not yet acknowledged) on the satellite. */
+  activeTasks: z.array(taskRef()).max(L.WORKERS).optional(),
   hlc: hlc(),
 });
 
@@ -191,6 +193,8 @@ export const machineMapEntrySchema = z.object({
   dirty: z.boolean().optional(),
   sessionCount: z.number().int().nonnegative(),
   runningCount: z.number().int().nonnegative(),
+  /** The workspace's workstream there, so the hub can withhold a closed one's names. */
+  workstream: z.string().max(64).optional(),
 });
 
 export const federationMachineMapResultSchema = z.object({
@@ -258,6 +262,13 @@ export const hubOutboundSchema = z.discriminatedUnion("type", [
     requireSandbox: z.literal(true),
     /** The ZeroID subject that queued it on the hub (for the satellite's audit). */
     createdBy: short(),
+    hlc: hlc(),
+  }),
+  /** The hub has the completion report for this claim: the satellite may forget it. */
+  z.object({
+    type: z.literal("federation.dispatch.complete.ack"),
+    taskId: id(),
+    generation: z.number().int().nonnegative(),
     hlc: hlc(),
   }),
   z.object({

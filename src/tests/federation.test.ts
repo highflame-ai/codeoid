@@ -10,6 +10,7 @@ import { Dispatcher, type DispatcherHost } from "../daemon/dispatch.js";
 import { FederationHub, type FederationLinkAuth, type SatelliteSocket } from "../daemon/federation/hub.js";
 import { FederationSatellite, federationUrl, type SatelliteCallbacks } from "../daemon/federation/satellite.js";
 import { HlcClock, compareHlc } from "../daemon/hlc.js";
+import { createFleetHandlers } from "../daemon/fleet.js";
 import type { SessionStatus } from "../protocol/types.js";
 
 const dirs: string[] = [];
@@ -260,6 +261,7 @@ describe("Federation F0–F4", () => {
             createdAt: 2000,
           },
         ],
+        replicable: () => true,
       }),
       satCards,
     );
@@ -377,10 +379,49 @@ describe("Federation F0–F4", () => {
     const store = new Store(join(d, "dispatch.db"));
     store.dispatchEnqueue({ id: "t", ...TENANT, kind: "spawn", shape: "ship", workdir: "/r", prompt: "p", failureLimit: 2, createdBy: "c", machineId: "laptop", now: 1 });
     store.dispatchClaimForMachine("laptop", 2);
-    const rec = store.dispatchReconcileMachine("laptop", [], 3, ["t"]);
-    expect(rec.adopted.map((r) => r.id)).toEqual(["t"]);
-    expect(rec.blocked).toHaveLength(0);
+    const g = store.dispatchGet("t")!.generation;
+    // An earlier generation's report never adopts the current claim.
+    const stale = store.dispatchReconcileMachine("laptop", [], 3, [{ taskId: "t", generation: g - 1 }], 2);
+    expect(stale.adopted).toHaveLength(0);
     store.close();
+  });
+
+  it("F3: a reconcile settles only claims from before the link's hello", () => {
+    const d = tempDir("codeoid-fed-f3c-");
+    const store = new Store(join(d, "dispatch.db"));
+    store.dispatchEnqueue({ id: "t", ...TENANT, kind: "spawn", shape: "ship", workdir: "/r", prompt: "p", failureLimit: 2, createdBy: "c", machineId: "laptop", now: 1 });
+    store.dispatchClaimForMachine("laptop", 100);
+    // Hello at 50: the claim at 100 came after it, so this reconcile (not listing it) leaves it.
+    const rec = store.dispatchReconcileMachine("laptop", [], 200, [], 50);
+    expect(rec.blocked).toHaveLength(0);
+    expect(store.dispatchGet("t")!.status).toBe("claimed");
+    store.close();
+  });
+
+  it("F3: lease renewal matches the generation, and un-parking is a board change", () => {
+    const d = tempDir("codeoid-fed-f3d-");
+    const store = new Store(join(d, "dispatch.db"));
+    store.dispatchEnqueue({ id: "t", ...TENANT, kind: "spawn", shape: "scout", workdir: "/r", prompt: "p", failureLimit: 2, createdBy: "c", machineId: "laptop", now: 1 });
+    const c = store.dispatchClaimForMachine("laptop", 10)!;
+    store.dispatchParkOfflineTasks(() => false, 5, 100);
+    store.dispatchRenewMachine("laptop", [{ taskId: "t", generation: c.generation - 1 }], 200);
+    expect(store.dispatchGet("t")!.parked).toBe(true);
+    store.dispatchRenewMachine("laptop", [{ taskId: "t", generation: c.generation }], 300);
+    const t = store.dispatchGet("t")!;
+    expect(t.parked).toBe(false);
+    expect(t.claimedAt).toBe(300);
+    expect(t.updatedAt).toBe(300);
+    store.close();
+  });
+
+  it("F3: a satellite's claims don't hold the hub's local spawn cap", () => {
+    const d = tempDir("codeoid-fed-f3e-");
+    const store = new Store(join(d, "dispatch.db"));
+    for (const id of ["a", "b"]) {
+      store.dispatchEnqueue({ id, ...TENANT, kind: "spawn", shape: "scout", workdir: "/r", prompt: "p", failureLimit: 2, createdBy: "c", machineId: "laptop", now: 1 });
+      store.dispatchClaimForMachine("laptop", 2);
+    }
+    expect(store.dispatchActiveSpawnCount(TENANT.accountId, TENANT.projectId)).toBe(0);
   });
 
   it("F4: scatterMachineMap aggregates live workspace topology and offline placeholders", async () => {
@@ -589,6 +630,7 @@ describe("Federated dispatch end to end (Dispatcher + FederationHub)", () => {
     dispatcher.setFederationHub(hub);
     const laptop = rawSocket();
     hub.handleMessage(laptop.socket, hello("laptop"), LAPTOP_AUTH);
+    hub.handleMessage(laptop.socket, frame({ type: "federation.dispatch.reconcile", machineId: "laptop", activeWorkerIds: [] }), LAPTOP_AUTH);
     const enqueue = (shape: "ship" | "scout" = "ship") =>
       dispatcher.enqueue({ ...TENANT, kind: "spawn", shape, workdir: "/repo", prompt: "do it", machineId: "laptop", createdBy: "conductor" });
     const assigns = () => laptop.sent.filter((m) => m.type === "federation.dispatch.assign");
@@ -708,5 +750,234 @@ describe("Federated dispatch end to end (Dispatcher + FederationHub)", () => {
     dispatcher.stop();
     hub.stop();
     store.close();
+  });
+});
+
+describe("Federation round 2: reconnect races, acked reports, targets", () => {
+  function setup() {
+    const d = tempDir("codeoid-fed-r2-");
+    const store = new Store(join(d, "codeoid.db"));
+    const hub = new FederationHub(store, HUB_CONFIG);
+    const dispatcher = new Dispatcher(store, new StubHost(), {
+      tickMs: 999_999,
+      leaseMs: 60_000,
+      failureLimit: 3,
+      maxConcurrentWorkers: 2,
+      workerToolBudget: 10,
+      retryBaseMs: 0,
+      daemonId: "127.0.0.1:7400",
+      localMachineId: "hetzner",
+    });
+    dispatcher.setFederationHub(hub);
+    const enqueue = (shape: "ship" | "scout" = "ship") =>
+      dispatcher.enqueue({ ...TENANT, kind: "spawn", shape, workdir: "/repo", prompt: "do it", machineId: "laptop", createdBy: "conductor" });
+    const reconcile = (sock: ReturnType<typeof rawSocket>, activeTasks: Array<{ taskId: string; generation: number }> = []) =>
+      hub.handleMessage(sock.socket, frame({ type: "federation.dispatch.reconcile", machineId: "laptop", activeWorkerIds: [], activeTasks }), LAPTOP_AUTH);
+    const done = () => {
+      dispatcher.stop();
+      hub.stop();
+      store.close();
+    };
+    return { store, hub, dispatcher, enqueue, reconcile, done };
+  }
+
+  it("assigns nothing to a returning satellite until its reconcile is handled", async () => {
+    const { hub, dispatcher, enqueue, reconcile, done } = setup();
+    enqueue();
+    const laptop = rawSocket();
+    hub.handleMessage(laptop.socket, hello("laptop"), LAPTOP_AUTH);
+    await dispatcher.tick();
+    expect(laptop.sent.filter((m) => m.type === "federation.dispatch.assign")).toHaveLength(0);
+    reconcile(laptop);
+    await dispatcher.tick();
+    expect(laptop.sent.filter((m) => m.type === "federation.dispatch.assign")).toHaveLength(1);
+    done();
+  });
+
+  it("parked work survives an outage longer than the lease: the satellite's reconcile adopts it", async () => {
+    const { store, hub, dispatcher, enqueue, reconcile, done } = setup();
+    const id = enqueue();
+    const first = rawSocket();
+    hub.handleMessage(first.socket, hello("laptop"), LAPTOP_AUTH);
+    reconcile(first);
+    await dispatcher.tick();
+    const generation = store.dispatchGet(id)!.generation;
+    // The machine goes away; its lease lapses (claimed long ago).
+    hub.handleDisconnect(first.socket);
+    store.dispatchParkOfflineTasks(() => false, 0, Date.now() + 1);
+    store.dispatchRenewMachine("laptop", [], 0);
+    // It returns; ticks run before its reconcile arrives.
+    const again = rawSocket();
+    hub.handleMessage(again.socket, hello("laptop"), LAPTOP_AUTH);
+    await dispatcher.tick();
+    expect(store.dispatchGet(id)!.status).toBe("claimed");
+    reconcile(again, [{ taskId: id, generation }]);
+    const t = store.dispatchGet(id)!;
+    expect(t.status).toBe("running");
+    expect(t.parked).toBe(false);
+    done();
+  });
+
+  it("a satellite's blocked report is stored blocked, with no attempt spent", async () => {
+    const { store, hub, dispatcher, enqueue, reconcile, done } = setup();
+    const id = enqueue();
+    const laptop = rawSocket();
+    hub.handleMessage(laptop.socket, hello("laptop"), LAPTOP_AUTH);
+    reconcile(laptop);
+    await dispatcher.tick();
+    const generation = store.dispatchGet(id)!.generation;
+    hub.handleMessage(laptop.socket, frame({ type: "federation.dispatch.complete", taskId: id, machineId: "laptop", generation, status: "blocked", error: "needs review" }), LAPTOP_AUTH);
+    const t = store.dispatchGet(id)!;
+    expect(t.status).toBe("blocked");
+    expect(t.attempts).toBe(0);
+    expect(laptop.sent.at(-1)).toMatchObject({ type: "federation.dispatch.complete.ack", taskId: id, generation });
+    done();
+  });
+
+  it("closes an expired link and sends it nothing more", () => {
+    const d = tempDir("codeoid-fed-exp-");
+    const store = new Store(join(d, "codeoid.db"));
+    let now = 1_700_000_000_000;
+    const hub = new FederationHub(store, HUB_CONFIG, { nowFn: () => now });
+    const laptop = rawSocket();
+    hub.handleMessage(laptop.socket, hello("laptop"), { ...LAPTOP_AUTH, exp: Math.floor(now / 1000) + 60 });
+    now += 61_000;
+    hub.sweepLiveness();
+    expect(laptop.closes.at(-1)?.code).toBe(4003);
+    const before = laptop.sent.length;
+    expect(hub.interruptRemoteSession("s1", TENANT)).toBe(false);
+    expect(laptop.sent.length).toBe(before);
+    hub.stop();
+    store.close();
+  });
+
+  it("drops a disconnected machine's mirror after the offline grace", () => {
+    const d = tempDir("codeoid-fed-prune-");
+    const store = new Store(join(d, "codeoid.db"));
+    let now = 1_700_000_000_000;
+    const hub = new FederationHub(store, HUB_CONFIG, { nowFn: () => now });
+    const laptop = rawSocket();
+    hub.handleMessage(laptop.socket, hello("laptop"), LAPTOP_AUTH);
+    hub.handleMessage(laptop.socket, frame({ type: "federation.state", machineId: "laptop", sessions: [{ id: "s1", name: "n", workdir: "/w", workspaceId: "ws", status: "idle", providerId: "claude", attachedClients: 0, createdAt: "x" }] }), LAPTOP_AUTH);
+    hub.handleDisconnect(laptop.socket);
+    expect(hub.listRemoteSessions(TENANT)).toHaveLength(1);
+    now += HUB_CONFIG.offlineGraceMs;
+    hub.sweepLiveness();
+    expect(hub.listRemoteSessions(TENANT)).toHaveLength(0);
+    hub.stop();
+    store.close();
+  });
+
+  it("a mirrored session can't shadow a hub-local one, and is never 'the conductor'", () => {
+    const d = tempDir("codeoid-fed-shadow-");
+    const store = new Store(join(d, "codeoid.db"));
+    const hub = new FederationHub(store, HUB_CONFIG, { isLocalSessionId: (id) => id === "local-1" });
+    const laptop = rawSocket();
+    hub.handleMessage(laptop.socket, hello("laptop"), LAPTOP_AUTH);
+    const sess = (id: string, role?: string) => ({ id, name: "n\u001b[31m", workdir: "/w", workspaceId: "ws", status: "idle", providerId: "claude", attachedClients: 0, createdAt: "x", ...(role ? { role } : {}) });
+    hub.handleMessage(laptop.socket, frame({ type: "federation.state", machineId: "laptop", sessions: [sess("local-1"), sess("r1", "conductor")] }), LAPTOP_AUTH);
+    const remote = hub.listRemoteSessions(TENANT);
+    expect(remote.map((r) => r.id)).toEqual(["r1"]);
+    expect(remote[0]!.role).toBeUndefined();
+    expect(remote[0]!.name).not.toContain("\u001b");
+    hub.stop();
+    store.close();
+  });
+
+  it("satellite: keeps a report until the hub acks it, lists it on reconcile, and runs a repeated assign once", async () => {
+    let release: (() => void) | undefined;
+    let runs = 0;
+    const sat = new FederationSatellite(
+      { ...SAT_CONFIG, machineId: "laptop", machineLabel: "Laptop" },
+      callbacks({
+        admitDispatch: async () => {
+          await new Promise<void>((r) => {
+            release = r;
+          });
+          return { ok: true };
+        },
+        executeDispatch: async () => {
+          runs += 1;
+          return { status: "done", resultDigest: "r" };
+        },
+      }),
+    );
+    const out: Array<Record<string, unknown>> = [];
+    const hooks = sat.attachTransport({ send: (d) => out.push(JSON.parse(d) as Record<string, unknown>), close: () => {} });
+    const assign = JSON.stringify({ type: "federation.dispatch.assign", taskId: "t1", generation: 3, kind: "spawn", shape: "ship", prompt: "p", requireSandbox: true, createdBy: "c", hlc: new HlcClock("hub").now() });
+    hooks.onMessage(assign);
+    hooks.onMessage(assign); // a repeat while the first is still being admitted
+    await new Promise((r) => setTimeout(r, 5));
+    release?.();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(runs).toBe(1);
+    expect(out.filter((m) => m.type === "federation.dispatch.complete")).toHaveLength(1);
+
+    // Not acked: a reconnect's reconcile lists it, and the report is sent again.
+    const ack = JSON.stringify({ type: "federation.hello.ack", hubMachineId: "hetzner", hlc: new HlcClock("hub").now(), cardWatermark: { lastHlc: null, lastUpdatedAt: 0 } });
+    out.length = 0;
+    hooks.onMessage(ack);
+    await new Promise((r) => setTimeout(r, 5));
+    const rec = out.find((m) => m.type === "federation.dispatch.reconcile") as { activeTasks: unknown[] } | undefined;
+    expect(rec?.activeTasks).toEqual([{ taskId: "t1", generation: 3 }]);
+    expect(out.filter((m) => m.type === "federation.dispatch.complete")).toHaveLength(1);
+
+    // Acked: forgotten.
+    hooks.onMessage(JSON.stringify({ type: "federation.dispatch.complete.ack", taskId: "t1", generation: 3, hlc: new HlcClock("hub").now() }));
+    await new Promise((r) => setTimeout(r, 5));
+    out.length = 0;
+    hooks.onMessage(ack);
+    await new Promise((r) => setTimeout(r, 5));
+    expect((out.find((m) => m.type === "federation.dispatch.reconcile") as { activeTasks: unknown[] }).activeTasks).toEqual([]);
+    sat.stop();
+  });
+});
+
+describe("Federation: fleet tool targets", () => {
+  const local = { id: "api", name: "api-local", workdir: "/w", workspaceId: "ws", status: "idle", providerId: "claude", attachedClients: 0, createdAt: "x", machineId: "hetzner" };
+  const remote = { id: "remote-1", name: "api", workdir: "/w", workspaceId: "ws", status: "idle", providerId: "claude", attachedClients: 0, createdAt: "x", machineId: "laptop" };
+  function deps(enqueued: Array<Record<string, unknown>>) {
+    return {
+      tenant: TENANT,
+      listSessions: () => [remote, local],
+      audit: () => {},
+      conductorSessionId: () => "cond",
+      localMachineId: () => "hetzner",
+      knownMachine: (m: string) => m === "hetzner" || m === "laptop",
+      dispatch: {
+        enqueue: (input: Record<string, unknown>) => {
+          enqueued.push(input);
+          return "task-00000001";
+        },
+        enqueuePanel: () => ({ groupId: "g", taskIds: ["a", "b"] }),
+        checkWorkdir: (p: string) => p,
+        resolveBackend: () => ({ ok: true as const }),
+      },
+    } as unknown as Parameters<typeof createFleetHandlers>[0];
+  }
+
+  it("resolves this daemon's sessions first, and a remote send must name its machine", async () => {
+    const enqueued: Array<Record<string, unknown>> = [];
+    const h = createFleetHandlers(deps(enqueued));
+    // "api" is the local session's id and the remote one's name: the local one wins.
+    await h.fleet_send({ session: "api", message: "m" });
+    expect(enqueued[0]).toMatchObject({ targetSession: "api", machineId: "hetzner" });
+    // A remote target without its machine named is refused, never sent.
+    const out = await h.fleet_send({ session: "remote-1", message: "m" });
+    expect(out).toContain('machine: "laptop"');
+    expect(enqueued).toHaveLength(1);
+    await h.fleet_send({ session: "remote-1", message: "m", machine: "laptop" });
+    expect(enqueued[1]).toMatchObject({ targetSession: "remote-1", machineId: "laptop" });
+  });
+
+  it("refuses a panel with a remote member", async () => {
+    const h = createFleetHandlers(deps([]));
+    const out = await h.fleet_panel({ sessions: ["api-local", "remote-1"], message: "m" });
+    expect(out).toContain("other machines");
+  });
+
+  it("refuses an unknown machine", async () => {
+    const h = createFleetHandlers(deps([]));
+    expect(await h.fleet_spawn({ workdir: "/w", task: "t", machine: "nope" })).toContain("Unknown machine");
   });
 });
