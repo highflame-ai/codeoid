@@ -500,13 +500,14 @@ export const collaborationPanelsSchema = z.object({
 });
 
 /**
- * Fleet board subscribe/unsubscribe. `scope` is widened to support
- * `"tenant"`, `"machine"`, and `"account"` (federation-design.md §6).
+ * Fleet board subscribe/unsubscribe. `scope` is a closed enum so widening it
+ * is an explicit, reviewable protocol change: `"tenant"`, or `"machine"`
+ * (one machine's tasks of the tenant, federation-design.md §6).
  */
 export const fleetSubscribeSchema = z.object({
   ...base,
   type: z.literal("fleet.subscribe"),
-  scope: z.enum(["tenant", "machine", "account"]),
+  scope: z.enum(["tenant", "machine"]),
   machineId: z.string().min(1).max(128).optional(),
 });
 

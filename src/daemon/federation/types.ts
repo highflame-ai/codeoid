@@ -12,145 +12,182 @@ import type { FleetSessionView } from "../fleet.js";
 import type { SessionCard, Fact } from "../memory/cards.js";
 import type { MachineCapabilitiesWire, MachineTrustLevel, MachineWire } from "../../protocol/types.js";
 
+/**
+ * Bounds on every inbound frame (one authenticated socket must not be able to
+ * grow the hub's memory or database without limit).
+ */
+export const FEDERATION_LIMITS = {
+  ID: 128,
+  SHORT: 256,
+  PATH: 4096,
+  TEXT: 16_384,
+  SESSIONS: 2000,
+  CARDS: 500,
+  FACTS: 1000,
+  HITS: 200,
+  WORKERS: 2000,
+  WORKSPACES: 1000,
+  LIST: 64,
+} as const;
+
+const L = FEDERATION_LIMITS;
+const id = () => z.string().min(1).max(L.ID);
+const short = () => z.string().max(L.SHORT);
+const hlc = () => z.string().min(1).max(L.SHORT);
+
 export const federationCapabilitiesSchema = z.object({
-  providers: z.array(z.string()).optional(),
+  providers: z.array(short()).max(L.LIST).optional(),
   gpu: z.boolean().optional(),
-  os: z.string().optional(),
-  arch: z.string().optional(),
-  tags: z.array(z.string()).optional(),
+  os: short().optional(),
+  arch: short().optional(),
+  tags: z.array(short()).max(L.LIST).optional(),
 });
 
 export const federationHelloSchema = z.object({
   type: z.literal("federation.hello"),
-  machineId: z.string().min(1).max(128),
-  label: z.string().min(1).max(128),
-  bootId: z.string().min(1).max(128),
-  hlc: z.string().min(1).max(256),
+  machineId: id(),
+  label: z.string().min(1).max(L.ID),
+  bootId: id(),
+  hlc: hlc(),
   role: z.literal("satellite"),
   capabilities: federationCapabilitiesSchema.optional(),
 });
 
 export const federationHeartbeatSchema = z.object({
   type: z.literal("federation.heartbeat"),
-  machineId: z.string().min(1).max(128),
-  hlc: z.string().min(1).max(256),
-  activeWorkerIds: z.array(z.string()).optional(),
+  machineId: id(),
+  hlc: hlc(),
+  activeWorkerIds: z.array(id()).max(L.WORKERS).optional(),
+  /** Dispatch task ids the satellite is still running (lease renewal, §8). */
+  activeTaskIds: z.array(id()).max(L.WORKERS).optional(),
 });
 
 export const federationSessionViewSchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  workdir: z.string(),
-  workspaceId: z.string(),
-  status: z.string(),
+  id: id(),
+  name: short(),
+  workdir: z.string().max(L.PATH),
+  workspaceId: short(),
+  status: z.string().max(64),
   role: z.enum(["conductor", "worker"]).optional(),
-  providerId: z.string(),
-  model: z.string().optional(),
+  providerId: z.string().max(64),
+  model: short().optional(),
   attachedClients: z.number().int().nonnegative(),
-  createdAt: z.string(),
-  workstream: z.string().optional(),
+  createdAt: z.string().max(64),
+  workstream: z.string().max(64).optional(),
 });
 
 export const federationStateSchema = z.object({
   type: z.literal("federation.state"),
-  machineId: z.string().min(1).max(128),
-  hlc: z.string().min(1).max(256),
-  sessions: z.array(federationSessionViewSchema),
+  machineId: id(),
+  hlc: hlc(),
+  sessions: z.array(federationSessionViewSchema).max(L.SESSIONS),
 });
 
 export const replicatedCardSchema = z.object({
-  sessionId: z.string(),
-  workspaceId: z.string(),
-  repo: z.string().optional(),
-  branch: z.string().optional(),
-  task: z.string().optional(),
-  state: z.string().optional(),
-  lastAction: z.string().optional(),
-  openThreads: z.array(z.string()),
-  entities: z.array(z.string()),
-  gitAlias: z.string().optional(),
-  hlc: z.string().optional(),
-  createdAt: z.number(),
-  updatedAt: z.number(),
+  sessionId: id(),
+  workspaceId: short(),
+  repo: short().optional(),
+  branch: short().optional(),
+  task: z.string().max(L.TEXT).optional(),
+  state: z.string().max(L.TEXT).optional(),
+  lastAction: z.string().max(L.TEXT).optional(),
+  openThreads: z.array(z.string().max(L.TEXT)).max(L.LIST),
+  entities: z.array(short()).max(L.LIST * 4),
+  gitAlias: short().optional(),
+  hlc: hlc().optional(),
+  createdAt: z.number().finite(),
+  updatedAt: z.number().finite(),
 });
 
 export const replicatedFactSchema = z.object({
-  id: z.string(),
-  sessionId: z.string(),
-  subject: z.string(),
-  predicate: z.string(),
-  object: z.string(),
-  validAt: z.number(),
-  invalidAt: z.number().nullable(),
-  createdAt: z.number(),
-  expiredAt: z.number().nullable(),
-  hlc: z.string().optional(),
+  id: id(),
+  sessionId: id(),
+  subject: short(),
+  predicate: short(),
+  object: z.string().max(L.TEXT),
+  validAt: z.number().finite(),
+  invalidAt: z.number().finite().nullable(),
+  createdAt: z.number().finite(),
+  expiredAt: z.number().finite().nullable(),
+  hlc: hlc().optional(),
 });
 
 export const federationCardsSyncSchema = z.object({
   type: z.literal("federation.cards.sync"),
-  machineId: z.string().min(1).max(128),
-  hlc: z.string().min(1).max(256),
-  cards: z.array(replicatedCardSchema),
-  facts: z.array(replicatedFactSchema),
+  machineId: id(),
+  hlc: hlc(),
+  cards: z.array(replicatedCardSchema).max(L.CARDS),
+  facts: z.array(replicatedFactSchema).max(L.FACTS),
 });
 
 export const remoteRecallHitSchema = z.object({
-  episodeId: z.string(),
-  sessionId: z.string(),
-  workspaceId: z.string(),
-  gitAlias: z.string().optional(),
-  machineId: z.string(),
-  machineLabel: z.string().optional(),
-  summary: z.string(),
-  kind: z.string(),
-  toolName: z.string().optional(),
-  score: z.number(),
-  createdAt: z.number(),
-  hlc: z.string().optional(),
+  episodeId: id(),
+  sessionId: id(),
+  workspaceId: short(),
+  gitAlias: short().optional(),
+  /** Overwritten by the hub with the sending socket's machine; never trusted. */
+  machineId: z.string().max(L.ID),
+  machineLabel: z.string().max(L.ID).optional(),
+  /** The episode's workstream on the satellite, so the hub can withhold a closed one's text. */
+  workstreamId: z.string().max(64).optional(),
+  summary: z.string().max(L.TEXT),
+  kind: z.string().max(64),
+  toolName: z.string().max(L.SHORT).optional(),
+  score: z.number().finite(),
+  createdAt: z.number().finite(),
+  hlc: hlc().optional(),
 });
 
 export const federationRecallResultSchema = z.object({
   type: z.literal("federation.recall.result"),
-  requestId: z.string(),
-  machineId: z.string(),
-  hlc: z.string(),
-  hits: z.array(remoteRecallHitSchema),
-  error: z.string().optional(),
+  requestId: id(),
+  machineId: id(),
+  hlc: hlc(),
+  hits: z.array(remoteRecallHitSchema).max(L.HITS),
+  error: z.string().max(L.SHORT * 4).optional(),
 });
 
+/**
+ * Every dispatch report echoes the `generation` its assignment carried: the
+ * hub applies it only to that claim, so a late report from an earlier run
+ * never settles a later one.
+ */
 export const federationDispatchAckSchema = z.object({
   type: z.literal("federation.dispatch.ack"),
-  taskId: z.string(),
-  machineId: z.string(),
+  taskId: id(),
+  machineId: id(),
+  generation: z.number().int().nonnegative(),
   accepted: z.boolean(),
-  workerSessionId: z.string().optional(),
-  error: z.string().optional(),
-  hlc: z.string(),
+  workerSessionId: id().optional(),
+  error: z.string().max(L.TEXT).optional(),
+  hlc: hlc(),
 });
 
 export const federationDispatchCompleteSchema = z.object({
   type: z.literal("federation.dispatch.complete"),
-  taskId: z.string(),
-  machineId: z.string(),
+  taskId: id(),
+  machineId: id(),
+  generation: z.number().int().nonnegative(),
   status: z.enum(["done", "failed", "blocked"]),
-  resultDigest: z.string().optional(),
-  error: z.string().optional(),
-  workerSessionId: z.string().optional(),
-  hlc: z.string(),
+  resultDigest: z.string().max(L.TEXT).optional(),
+  error: z.string().max(L.TEXT).optional(),
+  workerSessionId: id().optional(),
+  hlc: hlc(),
 });
 
 export const federationDispatchReconcileSchema = z.object({
   type: z.literal("federation.dispatch.reconcile"),
-  machineId: z.string(),
-  activeWorkerIds: z.array(z.string()),
-  hlc: z.string(),
+  machineId: id(),
+  activeWorkerIds: z.array(id()).max(L.WORKERS),
+  /** Task ids still running (or finished, report pending) on the satellite. */
+  activeTaskIds: z.array(id()).max(L.WORKERS).optional(),
+  hlc: hlc(),
 });
 
 export const machineMapEntrySchema = z.object({
-  workspaceId: z.string(),
-  gitAlias: z.string().optional(),
-  branch: z.string().optional(),
+  workspaceId: short(),
+  gitAlias: short().optional(),
+  branch: short().optional(),
   dirty: z.boolean().optional(),
   sessionCount: z.number().int().nonnegative(),
   runningCount: z.number().int().nonnegative(),
@@ -158,10 +195,10 @@ export const machineMapEntrySchema = z.object({
 
 export const federationMachineMapResultSchema = z.object({
   type: z.literal("federation.machine_map.result"),
-  requestId: z.string(),
-  machineId: z.string(),
-  hlc: z.string(),
-  workspaces: z.array(machineMapEntrySchema),
+  requestId: id(),
+  machineId: id(),
+  hlc: hlc(),
+  workspaces: z.array(machineMapEntrySchema).max(L.WORKSPACES),
   activeSessions: z.number().int().nonnegative(),
   runningSessions: z.number().int().nonnegative(),
 });
@@ -183,50 +220,73 @@ export type ReplicatedCard = z.infer<typeof replicatedCardSchema>;
 export type RemoteRecallHit = z.infer<typeof remoteRecallHitSchema>;
 export type MachineMapWorkspace = z.infer<typeof machineMapEntrySchema>;
 
-/** Hub → Satellite messages. */
-export type HubOutboundMsg =
-  | {
-      type: "federation.hello.ack";
-      hubMachineId: string;
-      hlc: string;
-      cardWatermark: { lastHlc: string | null; lastUpdatedAt: number };
-    }
-  | {
-      type: "federation.recall.request";
-      requestId: string;
-      hlc: string;
-      query: string;
-      limit: number;
-      workspaceId?: string;
-      gitAlias?: string;
-    }
-  | {
-      type: "federation.dispatch.assign";
-      taskId: string;
-      kind: "send" | "spawn";
-      shape: "ship" | "scout";
-      targetSession?: string;
-      workdir?: string;
-      prompt: string;
-      provider?: string;
-      model?: string;
-      workstream?: string;
-      hlc: string;
-    }
-  | {
-      type: "federation.interrupt";
-      sessionId: string;
-      hlc: string;
-    }
-  | {
-      type: "federation.machine_map.request";
-      requestId: string;
-      hlc: string;
-    };
+/** Hub → Satellite messages, validated by the satellite before it acts on one. */
+export const hubOutboundSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("federation.hello.ack"),
+    hubMachineId: id(),
+    hlc: hlc(),
+    cardWatermark: z.object({ lastHlc: hlc().nullable(), lastUpdatedAt: z.number().finite() }),
+  }),
+  z.object({
+    type: z.literal("federation.recall.request"),
+    requestId: id(),
+    hlc: hlc(),
+    query: z.string().max(L.TEXT),
+    limit: z.number().int().min(1).max(L.HITS),
+    workspaceId: short().optional(),
+    gitAlias: short().optional(),
+    workstream: z.string().max(64).optional(),
+  }),
+  z.object({
+    type: z.literal("federation.dispatch.assign"),
+    taskId: id(),
+    generation: z.number().int().nonnegative(),
+    kind: z.enum(["send", "spawn"]),
+    shape: z.enum(["ship", "scout"]),
+    targetSession: id().optional(),
+    workdir: z.string().max(L.PATH).optional(),
+    prompt: z.string().max(1_000_000),
+    provider: z.string().max(64).optional(),
+    model: short().optional(),
+    workstream: z.string().max(64).optional(),
+    /**
+     * Always true: a hub-assigned worker is unattended work, so the satellite
+     * runs it only inside an enforced sandbox, under its own workdir and
+     * workstream rules, and refuses (acks `accepted: false`) otherwise.
+     */
+    requireSandbox: z.literal(true),
+    /** The ZeroID subject that queued it on the hub (for the satellite's audit). */
+    createdBy: short(),
+    hlc: hlc(),
+  }),
+  z.object({
+    type: z.literal("federation.interrupt"),
+    sessionId: id(),
+    hlc: hlc(),
+  }),
+  z.object({
+    type: z.literal("federation.machine_map.request"),
+    requestId: id(),
+    hlc: hlc(),
+  }),
+]);
+
+export type HubOutboundMsg = z.infer<typeof hubOutboundSchema>;
+export type DispatchAssignMsg = Extract<HubOutboundMsg, { type: "federation.dispatch.assign" }>;
 
 export interface FederatedSessionRecord extends FleetSessionView {
   machineId: string;
   machineLabel: string;
+  /** The tenant of the satellite link's verified token — never from the payload. */
+  accountId: string;
+  projectId: string;
+}
+
+/** A caller's tenant: every remote read and action is scoped to one. */
+export interface FederationTenant {
+  accountId: string;
+  projectId: string;
 }
 
 export interface UnavailableMachine {

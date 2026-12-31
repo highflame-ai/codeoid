@@ -222,8 +222,8 @@ export class SessionCardStore {
              last_action = excluded.last_action,
              open_threads = excluded.open_threads,
              entities = excluded.entities,
-             embedding = COALESCE(excluded.embedding, session_cards.embedding),
-             embedding_model = COALESCE(excluded.embedding_model, session_cards.embedding_model),
+             embedding = excluded.embedding,
+             embedding_model = excluded.embedding_model,
              machine_id = COALESCE(excluded.machine_id, session_cards.machine_id),
              git_alias = COALESCE(excluded.git_alias, session_cards.git_alias),
              hlc = COALESCE(excluded.hlc, session_cards.hlc),
@@ -299,6 +299,25 @@ export class SessionCardStore {
       .all(sanitized, limit) as Array<{ sessionId: string; bm25: number }>;
   }
 
+  /**
+   * Mirror a card replicated from satellite `machineId` (§6). Applied only
+   * when the card is that machine's (or new) and not older than what is kept:
+   * a satellite never overwrites a hub-local card or another machine's, and
+   * an older resend never clobbers newer data. Returns whether it applied.
+   */
+  upsertMirroredCard(
+    card: Omit<SessionCard, "createdAt" | "updatedAt" | "machineId"> & { machineId: string; createdAt: number; updatedAt: number },
+  ): boolean {
+    const existing = this.getCard(card.sessionId);
+    if (existing) {
+      if (existing.machineId !== card.machineId) return false;
+      if (existing.updatedAt > card.updatedAt) return false;
+      if (existing.updatedAt === card.updatedAt && existing.hlc && card.hlc && existing.hlc >= card.hlc) return false;
+    }
+    this.upsertCard(card);
+    return true;
+  }
+
   /** List cards updated after `sinceUpdatedAt` (watermarked resync, §15 Q2). */
   listCardsSince(sinceUpdatedAt: number, limit = 200): SessionCard[] {
     const rows = this.#db
@@ -339,7 +358,7 @@ export class SessionCardStore {
   }
 
   /** Mirror a fact replicated from a satellite onto the hub store idempotently. */
-  upsertMirroredFact(fact: Fact): void {
+  upsertMirroredFact(fact: Fact & { machineId: string }): void {
     this.#db
       .prepare(
         `INSERT INTO facts
@@ -348,7 +367,9 @@ export class SessionCardStore {
          ON CONFLICT(id) DO UPDATE SET
            invalid_at = COALESCE(excluded.invalid_at, facts.invalid_at),
            expired_at = COALESCE(excluded.expired_at, facts.expired_at),
-           hlc = COALESCE(excluded.hlc, facts.hlc)`,
+           hlc = COALESCE(excluded.hlc, facts.hlc)
+         -- Only the machine that sent the fact may supersede it (never a hub-local one).
+         WHERE facts.machine_id IS excluded.machine_id AND excluded.machine_id IS NOT NULL`,
       )
       .run(
         fact.id,

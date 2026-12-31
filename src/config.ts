@@ -25,7 +25,7 @@ import { credentialProblems, credentialsSchema, secretStoreSchema, type Credenti
 import { existsSync, readFileSync, mkdirSync, writeFileSync, renameSync, chmodSync, rmSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join, isAbsolute, resolve, dirname } from "node:path";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { z } from "zod";
 import { EFFORT_LEVELS, type EffortLevel } from "./protocol/types.js";
 import type { AuthConfig } from "./daemon/auth.js";
@@ -2338,7 +2338,18 @@ export function loadConfig(opts: LoadOptions = {}): CodeoidConfig {
     conductor: parsed.conductor,
     dispatch: parsed.dispatch,
     mcpControl: parsed.mcpControl,
-    federation: parsed.federation,
+    // One machine id for every consumer (hub roster, dispatcher, session views):
+    // a hub without one is "hub"; a satellite needs its own, defaulted to the host name.
+    federation: {
+      ...parsed.federation,
+      ...(parsed.federation.machineId
+        ? {}
+        : parsed.federation.role === "hub"
+          ? { machineId: "hub" }
+          : parsed.federation.role === "satellite"
+            ? { machineId: hostname().slice(0, 128) || "satellite" }
+            : {}),
+    },
     routines: parsed.routines,
     loops: parsed.loops,
     collaboration: parsed.collaboration,

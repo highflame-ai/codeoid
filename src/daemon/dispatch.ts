@@ -42,6 +42,7 @@ import type {
 } from "./store.js";
 import type { SessionStatus } from "../protocol/types.js";
 import type { FederationHub } from "./federation/hub.js";
+import { satelliteClaimOwner } from "./store.js";
 
 export interface DispatchConfig {
   enabled: boolean;
@@ -296,34 +297,46 @@ export class Dispatcher {
     this.#federationHub = hub;
     hub.setDispatchCallbacks({
       onDispatchAck: (ack) => {
-        if (ack.accepted && ack.workerSessionId) {
-          const task = this.#store.dispatchGet(ack.taskId);
-          if (task) {
-            this.#store.dispatchMarkRunning(ack.taskId, task.generation, ack.workerSessionId, Date.now());
+        const task = this.#remoteClaim(ack.taskId, ack.machineId, ack.generation);
+        if (!task) return;
+        if (!ack.accepted) {
+          // Refused before it ran (e.g. no sandbox there, a workdir it won't use): terminal, never retried blind.
+          const status = this.#store.dispatchFail(task.id, ack.generation, `refused on ${ack.machineId}: ${ack.error ?? "not accepted"}`, Date.now(), { retryable: false });
+          if (status) {
+            this.#emitEvent(task, "task_failed", `task ${task.id.slice(0, 8)} refused on ${ack.machineId}: ${ack.error ?? "not accepted"}`);
+            this.#signalBoardChange();
           }
+          return;
+        }
+        if (ack.workerSessionId) {
+          this.#store.dispatchMarkRunning(ack.taskId, ack.generation, ack.workerSessionId, Date.now());
         }
       },
       onDispatchComplete: (done) => {
-        const task = this.#store.dispatchGet(done.taskId);
+        const task = this.#remoteClaim(done.taskId, done.machineId, done.generation);
         if (!task) return;
         const now = Date.now();
+        const short = task.id.slice(0, 8);
         if (done.status === "done") {
-          this.#store.dispatchComplete(task.id, task.generation, done.resultDigest ?? "done", now);
-          this.#emitEvent(task, "task_done", done.resultDigest ?? `task ${task.id.slice(0, 8)} completed on ${done.machineId}`);
-        } else if (done.status === "blocked") {
-          this.#store.dispatchFail(task.id, task.generation, done.error ?? "blocked on satellite", now, { retryable: false });
-          this.#emitEvent(task, "task_blocked", `task ${task.id.slice(0, 8)} blocked on ${done.machineId}: ${done.error ?? "error"}`);
+          if (!this.#store.dispatchComplete(task.id, done.generation, done.resultDigest ?? "done", now)) return;
+          this.#emitEvent(task, "task_done", done.resultDigest ?? `task ${short} completed on ${done.machineId}`);
         } else {
-          this.#store.dispatchFail(task.id, task.generation, done.error ?? "failed on satellite", now, {
-            retryable: true,
-            notBefore: now + this.#config.retryBaseMs,
-          });
-          this.#emitEvent(task, "task_failed", `task ${task.id.slice(0, 8)} failed on ${done.machineId}: ${done.error ?? "error"}`);
+          const status = done.status === "blocked"
+            ? this.#store.dispatchFail(task.id, done.generation, done.error ?? "blocked on satellite", now, { retryable: false })
+            : this.#store.dispatchFail(task.id, done.generation, done.error ?? "failed on satellite", now, {
+                retryable: true,
+                notBefore: now + this.#config.retryBaseMs,
+              });
+          // Only what applied is said, as what it became (a retryable failure past its limit is blocked).
+          if (!status) return;
+          if (status !== "queued") {
+            this.#emitEvent(task, status === "blocked" || done.status === "blocked" ? "task_blocked" : "task_failed", `task ${short} ${done.status === "blocked" ? "blocked" : "failed"} on ${done.machineId}: ${done.error ?? "error"}`);
+          }
         }
         this.#signalBoardChange();
       },
-      onReconcileReturn: (machineId, activeWorkerIds) => {
-        const res = this.#store.dispatchReconcileMachine(machineId, activeWorkerIds, Date.now());
+      onReconcileReturn: (machineId, activeWorkerIds, activeTaskIds) => {
+        const res = this.#store.dispatchReconcileMachine(machineId, activeWorkerIds, Date.now(), activeTaskIds);
         for (const b of res.blocked) {
           this.#emitEvent(
             b,
@@ -335,7 +348,23 @@ export class Dispatcher {
           this.#signalBoardChange();
         }
       },
+      onHeartbeat: (machineId, activeTaskIds) => {
+        this.#store.dispatchRenewMachine(machineId, activeTaskIds, Date.now());
+      },
     });
+  }
+
+  /**
+   * The task a satellite's report is about, only when it is that machine's own
+   * live claim on that generation: a report for another machine's task, a
+   * hub-local one, a settled one or an earlier run is dropped.
+   */
+  #remoteClaim(taskId: string, machineId: string, generation: number): DispatchTaskRow | null {
+    const task = this.#store.dispatchGet(taskId);
+    if (!task || task.machineId !== machineId || task.generation !== generation) return null;
+    if (task.status !== "claimed" && task.status !== "running") return null;
+    if (task.claimOwner !== satelliteClaimOwner(machineId)) return null;
+    return task;
   }
 
   constructor(store: Store, host: DispatcherHost, config?: Partial<DispatchConfig>) {
@@ -755,6 +784,17 @@ export class Dispatcher {
       for (const task of parked) {
         this.#host.audit("dispatch.parked", `task=${task.id} machine=${task.machineId}`);
       }
+      // A live satellite that stopped renewing a claim (its heartbeats no longer
+      // list it) lost that task: decided as on a reconnect without it.
+      const now = Date.now();
+      for (const m of this.#store.listMachines()) {
+        if (m.role !== "satellite" || !this.#federationHub.isMachineLive(m.id)) continue;
+        const res = this.#store.dispatchReconcileMachine(m.id, [], now, [], now - this.#config.leaseMs);
+        for (const b of res.blocked) {
+          this.#emitEvent(b, "task_blocked", `task ${b.id.slice(0, 8)} (${b.kind}/${b.shape}) on ${m.id} blocked: its lease lapsed while the machine was live`);
+        }
+        if (res.blocked.length > 0 || res.requeued.length > 0) this.#signalBoardChange();
+      }
     }
     const reclaimed = this.#store.dispatchReclaimStale(
       this.bootId,
@@ -850,11 +890,14 @@ export class Dispatcher {
 
     // Push queued tasks pinned to live remote satellites (§8).
     if (this.#federationHub) {
-      for (const m of this.#federationHub.listMachineWires()) {
-        if (m.role !== "satellite" || m.status !== "live") continue;
-        const remoteTask = this.#store.dispatchClaimForMachine(m.id, Date.now());
+      for (const m of this.#store.listMachines()) {
+        if (m.role !== "satellite" || !this.#federationHub.isMachineLive(m.id)) continue;
+        const remoteTask = this.#store.dispatchClaimForMachine(m.id, Date.now(), this.#config.daemonId);
         if (!remoteTask) continue;
         const sent = this.#federationHub.assignDispatch(m.id, {
+          generation: remoteTask.generation,
+          createdBy: remoteTask.createdBy,
+          tenant: { accountId: remoteTask.accountId, projectId: remoteTask.projectId },
           taskId: remoteTask.id,
           kind: remoteTask.kind === "attempt" ? "spawn" : remoteTask.kind,
           shape: remoteTask.shape,

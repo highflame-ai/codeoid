@@ -12,13 +12,18 @@
 import { HlcClock } from "../hlc.js";
 import type { SessionCardStore } from "../memory/cards.js";
 import type { MachineCapabilitiesWire } from "../../protocol/types.js";
-import type {
-  FleetSessionView,
-  HubOutboundMsg,
-  MachineMapWorkspace,
-  RemoteRecallHit,
-  SatelliteInboundMsg,
+import {
+  hubOutboundSchema,
+  type DispatchAssignMsg,
+  type FleetSessionView,
+  type HubOutboundMsg,
+  type MachineMapWorkspace,
+  type RemoteRecallHit,
+  type SatelliteInboundMsg,
 } from "./types.js";
+
+/** What a satellite runs for the hub: the assignment as the hub sent it, checked. */
+export type DispatchInput = Omit<DispatchAssignMsg, "type" | "hlc">;
 
 export interface SatelliteTransport {
   send(data: string): void;
@@ -28,23 +33,25 @@ export interface SatelliteTransport {
 export interface SatelliteCallbacks {
   listLocalSessions(): FleetSessionView[];
   getActiveWorkerIds(): string[];
+  /**
+   * Local recall for the hub. Must apply this daemon's own tenancy and
+   * closed-workstream withholding, and `workstream` when given.
+   */
   recallLocal(opts: {
     query: string;
     limit: number;
     workspaceId?: string;
     gitAlias?: string;
-  }): Promise<RemoteRecallHit[]>;
-  executeDispatch(input: {
-    taskId: string;
-    kind: "send" | "spawn";
-    shape: "ship" | "scout";
-    targetSession?: string;
-    workdir?: string;
-    prompt: string;
-    provider?: string;
-    model?: string;
     workstream?: string;
-  }): Promise<{
+  }): Promise<RemoteRecallHit[]>;
+  /**
+   * Decide, before acking, whether this daemon will run an assignment: under
+   * its own workdir and workstream rules, and only inside an enforced sandbox
+   * (`requireSandbox`). A refusal is acked `accepted: false` and nothing runs.
+   */
+  admitDispatch(input: DispatchInput): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Run an admitted assignment; `onStarted` once its worker session exists. */
+  executeDispatch(input: DispatchInput, hooks: { onStarted(workerSessionId: string): void }): Promise<{
     status: "done" | "failed" | "blocked";
     workerSessionId?: string;
     resultDigest?: string;
@@ -80,12 +87,18 @@ export class FederationSatellite {
   #heartbeatTimer?: ReturnType<typeof setInterval>;
   #reconnectTimer?: ReturnType<typeof setTimeout>;
   #reconnectAttempt = 0;
+  /** Assignments running here, by task id (an assign repeated for one is not run twice). */
+  #running = new Map<string, { generation: number; workerSessionId?: string }>();
+  /** Completions not yet delivered (the link was down when they finished), sent after the next reconcile. */
+  #outbox = new Map<string, SatelliteInboundMsg>();
 
   constructor(
     config: FederationSatelliteConfig,
     callbacks: SatelliteCallbacks,
     cards?: SessionCardStore,
   ) {
+    // Refused at construction, not retried forever: a cleartext upstream is a config error.
+    federationUrl(config.upstreamUrl);
     this.#config = config;
     this.#callbacks = callbacks;
     this.#cards = cards;
@@ -199,10 +212,10 @@ export class FederationSatellite {
   async #connect(): Promise<void> {
     if (this.#stopped) return;
     try {
+      const url = federationUrl(this.#config.upstreamUrl);
       const token = await this.#config.getToken();
-      const url = new URL("/federation", this.#config.upstreamUrl);
-      if (url.protocol === "https:") url.protocol = "wss:";
-      else if (url.protocol === "http:") url.protocol = "ws:";
+      // A stop while the token was fetched opens nothing.
+      if (this.#stopped) return;
 
       const ws = new WebSocket(url.toString(), {
         headers: {
@@ -253,6 +266,7 @@ export class FederationSatellite {
         machineId: this.#config.machineId,
         hlc: this.#hlc.now(),
         activeWorkerIds: this.#callbacks.getActiveWorkerIds(),
+        activeTaskIds: [...this.#running.keys()],
       });
     }, this.#config.heartbeatIntervalMs);
     this.#heartbeatTimer.unref?.();
@@ -281,23 +295,38 @@ export class FederationSatellite {
   }
 
   async #handleHubMessage(raw: string): Promise<void> {
-    let msg: HubOutboundMsg;
+    let json: unknown;
     try {
-      msg = JSON.parse(raw) as HubOutboundMsg;
+      json = JSON.parse(raw);
     } catch {
       return;
     }
-    if (msg.hlc) this.#hlc.receive(msg.hlc);
+    const parsed = hubOutboundSchema.safeParse(json);
+    if (!parsed.success) return;
+    const msg: HubOutboundMsg = parsed.data;
+    this.#hlc.receive(msg.hlc);
+    try {
+      await this.#dispatchHubMessage(msg);
+    } catch (err) {
+      console.warn(`[codeoid] federation: ${msg.type} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 
+  async #dispatchHubMessage(msg: HubOutboundMsg): Promise<void> {
     switch (msg.type) {
       case "federation.hello.ack": {
-        // 1. Reconcile any surviving workers (§8.1)
+        // 1. Reconcile (§8.1): what still runs here, and what finished with its report pending.
         this.#send({
           type: "federation.dispatch.reconcile",
           machineId: this.#config.machineId,
           activeWorkerIds: this.#callbacks.getActiveWorkerIds(),
+          activeTaskIds: [...new Set([...this.#running.keys(), ...this.#outbox.keys()])],
           hlc: this.#hlc.now(),
         });
+        // 1b. Reports that finished while the link was down.
+        for (const [taskId, report] of this.#outbox) {
+          if (this.#send(report)) this.#outbox.delete(taskId);
+        }
         // 2. Push current session state
         this.pushState();
         // 3. Watermarked card/fact resync (§15 Q2)
@@ -312,6 +341,7 @@ export class FederationSatellite {
             limit: msg.limit,
             workspaceId: msg.workspaceId,
             gitAlias: msg.gitAlias,
+            workstream: msg.workstream,
           });
           this.#send({
             type: "federation.recall.result",
@@ -334,45 +364,7 @@ export class FederationSatellite {
       }
 
       case "federation.dispatch.assign": {
-        this.#send({
-          type: "federation.dispatch.ack",
-          taskId: msg.taskId,
-          machineId: this.#config.machineId,
-          accepted: true,
-          hlc: this.#hlc.now(),
-        });
-        try {
-          const result = await this.#callbacks.executeDispatch({
-            taskId: msg.taskId,
-            kind: msg.kind,
-            shape: msg.shape,
-            targetSession: msg.targetSession,
-            workdir: msg.workdir,
-            prompt: msg.prompt,
-            provider: msg.provider,
-            model: msg.model,
-            workstream: msg.workstream,
-          });
-          this.#send({
-            type: "federation.dispatch.complete",
-            taskId: msg.taskId,
-            machineId: this.#config.machineId,
-            status: result.status,
-            ...(result.resultDigest ? { resultDigest: result.resultDigest } : {}),
-            ...(result.error ? { error: result.error } : {}),
-            ...(result.workerSessionId ? { workerSessionId: result.workerSessionId } : {}),
-            hlc: this.#hlc.now(),
-          });
-        } catch (err) {
-          this.#send({
-            type: "federation.dispatch.complete",
-            taskId: msg.taskId,
-            machineId: this.#config.machineId,
-            status: "failed",
-            error: err instanceof Error ? err.message : String(err),
-            hlc: this.#hlc.now(),
-          });
-        }
+        await this.#runAssignment(msg);
         break;
       }
 
@@ -395,12 +387,92 @@ export class FederationSatellite {
     }
   }
 
-  #send(msg: SatelliteInboundMsg): void {
-    if (!this.#ws) return;
+  async #runAssignment(msg: DispatchAssignMsg): Promise<void> {
+    const { type: _type, hlc: _hlc, ...input } = msg;
+    const ack = (accepted: boolean, extra: { workerSessionId?: string; error?: string } = {}) =>
+      this.#send({
+        type: "federation.dispatch.ack",
+        taskId: msg.taskId,
+        machineId: this.#config.machineId,
+        generation: msg.generation,
+        accepted,
+        ...extra,
+        hlc: this.#hlc.now(),
+      });
+    const prior = this.#running.get(msg.taskId);
+    if (prior) {
+      // A repeat (the hub re-sent it): never run twice; say again what runs.
+      if (prior.generation === msg.generation) ack(true, prior.workerSessionId ? { workerSessionId: prior.workerSessionId } : {});
+      return;
+    }
+    const admitted = await this.#callbacks.admitDispatch(input);
+    if (!admitted.ok) {
+      ack(false, { error: admitted.error });
+      return;
+    }
+    const entry: { generation: number; workerSessionId?: string } = { generation: msg.generation };
+    this.#running.set(msg.taskId, entry);
+    ack(true);
+    let report: SatelliteInboundMsg;
+    try {
+      const result = await this.#callbacks.executeDispatch(input, {
+        onStarted: (workerSessionId) => {
+          entry.workerSessionId = workerSessionId;
+          ack(true, { workerSessionId });
+        },
+      });
+      report = {
+        type: "federation.dispatch.complete",
+        taskId: msg.taskId,
+        machineId: this.#config.machineId,
+        generation: msg.generation,
+        status: result.status,
+        ...(result.resultDigest ? { resultDigest: result.resultDigest } : {}),
+        ...(result.error ? { error: result.error } : {}),
+        ...(result.workerSessionId ? { workerSessionId: result.workerSessionId } : {}),
+        hlc: this.#hlc.now(),
+      };
+    } catch (err) {
+      report = {
+        type: "federation.dispatch.complete",
+        taskId: msg.taskId,
+        machineId: this.#config.machineId,
+        generation: msg.generation,
+        status: "failed",
+        error: err instanceof Error ? err.message : String(err),
+        hlc: this.#hlc.now(),
+      };
+    }
+    this.#running.delete(msg.taskId);
+    if (!this.#connected || !this.#send(report)) this.#outbox.set(msg.taskId, report);
+  }
+
+  /** Whether the frame was handed to the transport. */
+  #send(msg: SatelliteInboundMsg): boolean {
+    if (!this.#ws) return false;
     try {
       this.#ws.send(JSON.stringify(msg));
+      return true;
     } catch {
-      // ignore send failures; close handler will reconnect
+      // close handler will reconnect
+      return false;
     }
   }
+}
+
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+/**
+ * The hub's `/federation` URL. The link carries a bearer token and dispatch
+ * prompts, so it must be TLS (`https:`/`wss:`); plain `http:`/`ws:` is
+ * allowed only to a loopback hub.
+ */
+export function federationUrl(upstream: string): URL {
+  const url = new URL("/federation", upstream);
+  if (url.protocol === "https:") url.protocol = "wss:";
+  else if (url.protocol === "http:") url.protocol = "ws:";
+  if (url.protocol !== "wss:" && !(url.protocol === "ws:" && LOOPBACK.has(url.hostname))) {
+    throw new Error(`federation.upstream must be https:// or wss:// (plain only to a loopback hub): ${url.protocol}//${url.host}`);
+  }
+  return url;
 }

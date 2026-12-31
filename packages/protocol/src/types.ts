@@ -2964,8 +2964,8 @@ export type FleetDelta =
 /** Subscribe to the fleet board: replies with a snapshot, then streams deltas. */
 export interface FleetSubscribeMsg extends BaseClientMsg {
   type: "fleet.subscribe";
-  /** Board scope: tenant-wide, filtered to one machine, or account-wide (federation-design.md §6). */
-  scope: "tenant" | "machine" | "account";
+  /** Board scope: tenant-wide, or one machine's tasks of the tenant (federation-design.md §6). */
+  scope: "tenant" | "machine";
   /** Optional machine filter when `scope` is `"machine"`. */
   machineId?: string;
 }

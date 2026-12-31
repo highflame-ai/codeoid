@@ -411,6 +411,8 @@ export class DaemonServer {
       this.#federationHub = new FederationHub(this.#store, {
         machineId: fed.machineId ?? "hub",
         machineLabel: fed.machineLabel ?? fed.machineId ?? "hub",
+        // fed.machineId is resolved once in config.ts (hub default "hub"), so the
+        // dispatcher's and the session manager's local machine id is this one.
         staleGraceMs: fed.staleGraceMs,
         offlineGraceMs: fed.offlineGraceMs,
         recallTimeoutMs: fed.recallTimeoutMs,
@@ -500,6 +502,8 @@ export class DaemonServer {
     // LIFO: registered after sessions → stops BEFORE the drain, so the
     // dispatcher can't claim new work or inject events into draining sessions.
     this.#shutdown.register("dispatcher", () => this.#manager.stopDispatcher());
+    // Before the store closes (LIFO): the liveness sweep and satellite frames write to it.
+    this.#shutdown.register("federation", () => this.#federationHub?.stop());
     // Registered after the dispatcher, so (LIFO) it stops scheduling before
     // the session drain interrupts any run in flight.
     this.#shutdown.register("routines", () => this.#manager.stopRoutines());
@@ -1014,9 +1018,18 @@ export class DaemonServer {
         async message(ws, rawMessage) {
           const data = ws.data as SocketData;
           if (data.kind === "federation") {
+            const auth = data.auth;
+            // Upgraded only with a verified token; its expiry is enforced on every
+            // frame, as for clients (a satellite reconnects with a fresh token).
+            if (!auth || (typeof auth.exp === "number" && auth.exp > 0 && auth.exp <= Math.floor(Date.now() / 1000))) {
+              ws.close(4003, "Token expired");
+              return;
+            }
             const raw = typeof rawMessage === "string" ? rawMessage : new TextDecoder().decode(rawMessage);
             self.#federationHub?.handleMessage(ws, raw, {
-              sub: data.auth?.sub ?? "unknown",
+              sub: auth.sub,
+              accountId: auth.accountId,
+              projectId: auth.projectId,
               trustLevel: "L1",
             });
             return;
@@ -1246,7 +1259,6 @@ export class DaemonServer {
   }
 
   async stop(): Promise<void> {
-    this.#federationHub?.stop();
     await this.#shutdown.shutdown("manual");
   }
 

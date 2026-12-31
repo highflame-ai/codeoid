@@ -38,16 +38,17 @@ describe("SCOPES constants", () => {
     expect(SCOPES.PIPELINE_MANAGE).toBe("pipeline:manage");
   });
 
-  test("ALL_SCOPES contains all 19", () => {
-    expect(ALL_SCOPES).toHaveLength(19);
+  test("ALL_SCOPES contains every person scope, and no machine scope", () => {
+    expect(ALL_SCOPES).toHaveLength(18);
     for (const scope of Object.values(SCOPES)) {
-      expect(ALL_SCOPES).toContain(scope);
+      if (scope === SCOPES.FLEET_REPLICATE) expect(ALL_SCOPES).not.toContain(scope);
+      else expect(ALL_SCOPES).toContain(scope);
     }
   });
 
   test("ALL_SCOPES_STRING is space-delimited", () => {
     const parts = ALL_SCOPES_STRING.split(" ");
-    expect(parts).toHaveLength(19);
+    expect(parts).toHaveLength(18);
     for (const scope of ALL_SCOPES) {
       expect(parts).toContain(scope);
     }

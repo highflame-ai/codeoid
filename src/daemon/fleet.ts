@@ -164,6 +164,7 @@ export interface FleetDeps {
       sessionId: string;
       machineId: string;
       machineLabel?: string;
+      workstreamId?: string;
       summary: string;
       kind: string;
       toolName?: string;
@@ -182,6 +183,8 @@ export interface FleetDeps {
     }>
   >;
   localMachineId?(): string | undefined;
+  /** Whether a machine id is one this caller may target (this daemon, or a satellite of its tenant). */
+  knownMachine?(machineId: string): boolean;
 }
 
 /**
@@ -302,6 +305,7 @@ export function createFleetHandlers(deps: FleetDeps) {
       const sessionNames = new Map(sessions.map((s) => [s.id, s.name]));
       const sessionWorkstreams = new Map(sessions.map((s) => [s.id, s.workstream]));
       const sessionMachines = new Map(sessions.map((s) => [s.id, s.machineLabel ?? s.machineId]));
+      const sessionMachineIds = new Map(sessions.map((s) => [s.id, s.machineId]));
       const conductorId = deps.conductorSessionId();
       const hits = (
         await deps.memory.searchSessions({
@@ -317,9 +321,10 @@ export function createFleetHandlers(deps: FleetDeps) {
           ...h,
           workstream: sessionWorkstreams.get(h.sessionId) ?? h.snippets.find((sn) => sn.workstreamId)?.workstreamId,
           machine: sessionMachines.get(h.sessionId) ?? deps.localMachineId?.(),
+          machineId: sessionMachineIds.get(h.sessionId) ?? deps.localMachineId?.(),
         }))
         .filter((h) => !args.workstream || h.workstream === args.workstream)
-        .filter((h) => !args.machine || h.machine === args.machine)
+        .filter((h) => !args.machine || h.machine === args.machine || h.machineId === args.machine)
         // A closed workstream's sessions never come back from a query: that they matched is text too (§10).
         .filter((h) => !deps.textWithheld?.({ sessionId: h.sessionId, ...(h.workstream ? { workstream: h.workstream } : {}) }) && !h.snippets.some((sn) => deps.textWithheld?.({ sessionId: h.sessionId, ...(sn.workstreamId ? { workstream: sn.workstreamId } : {}) })));
       if (hits.length === 0) {
@@ -414,8 +419,12 @@ export function createFleetHandlers(deps: FleetDeps) {
         });
       });
 
-      remote.hits.forEach((rh, idx) => {
-        if (deps.textWithheld?.({ sessionId: rh.sessionId })) return;
+      // Remote hits are the satellites' already-scoped results, ranked per machine and interleaved by the hub.
+      // The filters a satellite can't apply (failed / backend / origin facts) leave them out rather than unfiltered.
+      const remoteHits = filtered ? [] : remote.hits;
+      remoteHits.forEach((rh, idx) => {
+        if (args.workstream && rh.workstreamId !== args.workstream) return;
+        if (deps.textWithheld?.({ sessionId: rh.sessionId, ...(rh.workstreamId ? { workstream: rh.workstreamId } : {}) })) return;
         const name = sessionNames.get(rh.sessionId) ?? rh.sessionId.slice(0, 8);
         const mLabel = rh.machineLabel ?? rh.machineId;
         const existing = merged.get(rh.episodeId);
@@ -477,6 +486,10 @@ export function createFleetHandlers(deps: FleetDeps) {
       if (localBlocks.length === 0 && remoteReports.length === 0) {
         return "No sessions — the machine map is empty.";
       }
+      // Not federated: the map reads as it always has.
+      if (!localMachine && remoteReports.length === 0) {
+        return `Machine map — ${byWorkdir.size} workspace(s):\n\n${localBlocks.join("\n\n")}`;
+      }
 
       const sections: string[] = [];
       if (localBlocks.length > 0) {
@@ -514,13 +527,20 @@ export function createFleetHandlers(deps: FleetDeps) {
       if (!deps.dispatch) return "Dispatch is disabled on this daemon.";
       const sessions = deps.listSessions();
       const target = resolveSession(sessions, args.session);
-      const targetMachine = args.machine ?? target?.machineId;
+      const targetMachine = target?.machineId ?? args.machine;
       deps.audit(
         "fleet.send",
         `target=${args.session.slice(0, 100)} resolved=${target?.id ?? "none"} machine=${targetMachine ?? "local"}`,
       );
       if (!target) {
         return `No session matches "${args.session}". Use fleet_list / fleet_find to locate the target first.`;
+      }
+      // A session lives on one machine: a different one named is a mistake, never a re-route.
+      if (args.machine && target.machineId && args.machine !== target.machineId) {
+        return `Session ${target.name} is on machine ${target.machineId}, not ${args.machine}. Omit machine, or name a session on ${args.machine}.`;
+      }
+      if (targetMachine && deps.knownMachine && !deps.knownMachine(targetMachine)) {
+        return `Unknown machine "${targetMachine}". Use machine_map to see the fleet's machines.`;
       }
       if (target.id === deps.conductorSessionId()) {
         return "Refusing to dispatch to yourself — fleet_send targets other sessions.";
@@ -600,7 +620,11 @@ export function createFleetHandlers(deps: FleetDeps) {
       if (!deps.dispatch) return "Dispatch is disabled on this daemon.";
       const shape = args.shape ?? "scout";
       const localMachine = deps.localMachineId?.();
-      const isRemote = Boolean(args.machine && localMachine && args.machine !== localMachine);
+      if (args.machine && args.machine !== localMachine && !deps.knownMachine?.(args.machine)) {
+        return `Unknown machine "${args.machine}". Use machine_map to see the fleet's machines.`;
+      }
+      // A remote spawn's workdir and workstream are judged on that machine, under its own rules, before it accepts.
+      const isRemote = Boolean(args.machine && args.machine !== localMachine);
       const workdir = isRemote ? args.workdir : deps.dispatch.checkWorkdir(args.workdir);
       const backend = deps.dispatch.resolveBackend(args.provider, args.model);
       deps.audit(
@@ -629,7 +653,9 @@ export function createFleetHandlers(deps: FleetDeps) {
         model: backend.model,
         // Stored only when named: the folder's own is decided again at claim, as for any spawn (its
         // remote may have been changed meanwhile: SessionManager #workstreamForFolder).
-        ...(args.workstream && home.workstream ? { workstream: home.workstream } : {}),
+        ...(isRemote
+          ? args.workstream ? { workstream: args.workstream } : {}
+          : args.workstream && home.workstream ? { workstream: home.workstream } : {}),
         ...(home.override ? { workstreamOverride: true, ...(home.revision ? { workstreamRevision: home.revision } : {}) } : {}),
         ...(args.machine ? { machineId: args.machine } : {}),
       });

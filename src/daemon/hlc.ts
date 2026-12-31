@@ -18,6 +18,18 @@ export interface HlcTimestamp {
 
 const WALL_PAD = 15;
 const LOGICAL_PAD = 6;
+/** The largest logical counter that keeps its fixed width (6 hex digits). */
+const LOGICAL_MAX = 0xffffff;
+/** The largest wall time that keeps its fixed width (15 digits). */
+const WALL_MAX = 999_999_999_999_999;
+/**
+ * How far ahead of local physical time a remote timestamp may be and still be
+ * merged. A peer further ahead (a bad clock, or a hostile frame) would drag
+ * this clock forward for good; its time is ignored and the merge treated as a
+ * local event.
+ */
+export const HLC_MAX_DRIFT_MS = 60_000;
+const HLC_PATTERN = /^(\d{15})-([0-9a-f]{6})-(.+)$/;
 
 export function formatHlc(ts: HlcTimestamp): string {
   const w = Math.max(0, Math.floor(ts.wallMs)).toString().padStart(WALL_PAD, "0");
@@ -25,16 +37,11 @@ export function formatHlc(ts: HlcTimestamp): string {
   return `${w}-${l}-${ts.nodeId}`;
 }
 
+/** Strict: only the fixed-width form `formatHlc` writes (so string order is clock order). */
 export function parseHlc(raw: string): HlcTimestamp | null {
-  const firstDash = raw.indexOf("-");
-  if (firstDash <= 0) return null;
-  const secondDash = raw.indexOf("-", firstDash + 1);
-  if (secondDash <= firstDash + 1) return null;
-  const wallMs = Number(raw.slice(0, firstDash));
-  const logical = Number.parseInt(raw.slice(firstDash + 1, secondDash), 16);
-  const nodeId = raw.slice(secondDash + 1);
-  if (!Number.isFinite(wallMs) || !Number.isFinite(logical) || !nodeId) return null;
-  return { wallMs, logical, nodeId };
+  const m = HLC_PATTERN.exec(raw);
+  if (!m) return null;
+  return { wallMs: Number(m[1]), logical: Number.parseInt(m[2]!, 16), nodeId: m[3]! };
 }
 
 export function compareHlc(a: string | HlcTimestamp, b: string | HlcTimestamp): number {
@@ -67,12 +74,12 @@ export class HlcClock {
 
   /** Advance the clock for a local event and return the formatted HLC string. */
   now(): string {
-    const phys = Math.max(0, Math.floor(this.#nowFn()));
+    const phys = Math.min(WALL_MAX, Math.max(0, Math.floor(this.#nowFn())));
     if (phys > this.#wallMs) {
       this.#wallMs = phys;
       this.#logical = 0;
     } else {
-      this.#logical += 1;
+      this.#bumpLogical(this.#logical + 1);
     }
     return formatHlc({
       wallMs: this.#wallMs,
@@ -89,7 +96,9 @@ export class HlcClock {
     const remote = typeof remoteRaw === "string" ? parseHlc(remoteRaw) : remoteRaw;
     if (!remote) return this.now();
 
-    const phys = Math.max(0, Math.floor(this.#nowFn()));
+    const phys = Math.min(WALL_MAX, Math.max(0, Math.floor(this.#nowFn())));
+    // A remote time too far ahead is not merged: it would pin this clock there.
+    if (!Number.isFinite(remote.wallMs) || remote.wallMs > phys + HLC_MAX_DRIFT_MS) return this.now();
     const prevWall = this.#wallMs;
     const prevLogical = this.#logical;
 
@@ -107,12 +116,22 @@ export class HlcClock {
     }
 
     this.#wallMs = nextWall;
-    this.#logical = nextLogical;
+    this.#bumpLogical(nextLogical);
     return formatHlc({
       wallMs: this.#wallMs,
       logical: this.#logical,
       nodeId: this.#nodeId,
     });
+  }
+
+  /** Set the logical counter, carrying into the wall time past its fixed width. */
+  #bumpLogical(next: number): void {
+    if (next > LOGICAL_MAX) {
+      this.#wallMs += 1;
+      this.#logical = 0;
+    } else {
+      this.#logical = next;
+    }
   }
 
   /** Current wall-ms component (useful for "last Tuesday" bi-temporal queries). */
