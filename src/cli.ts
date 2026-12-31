@@ -3427,4 +3427,33 @@ pipeline
   .description("Re-run the halted phase with your feedback (loop until satisfied, then approve)")
   .action((id: string, feedback: string[]) => withClient((c) => c.pipelineDecide(id, "revise", feedback.join(" "))));
 
+const federation = program
+  .command("federation")
+  .description("Inspect federation topology, connected satellites, and machine liveness");
+
+federation
+  .command("status")
+  .alias("machines")
+  .description("List machines in the federated fleet")
+  .action(() =>
+    withClient(async (c) => {
+      const resp = await c.request({ type: "federation.list", id: randomUUID() });
+      if (resp.type !== "federation.list.result") {
+        process.exitCode = 1;
+        return c.printError(resp);
+      }
+      console.log(`Role: ${resp.role}${resp.machineId ? ` (${resp.machineId})` : ""}`);
+      if (resp.machines.length === 0) {
+        console.log("No machines registered.");
+        return;
+      }
+      for (const m of resp.machines) {
+        const seen = m.lastSeenAt ? new Date(m.lastSeenAt).toISOString() : "never";
+        console.log(
+          `- ${m.label} (${m.id}) · ${m.role} · ${m.status}${m.trustLevel ? ` · ${m.trustLevel}` : ""} · ${m.sessionCount ?? 0} session(s) · last seen ${seen}`,
+        );
+      }
+    }),
+  );
+
 program.parse();

@@ -48,6 +48,10 @@ export interface FleetSessionView {
   createdAt: string;
   /** Its home workstream (workstreams §10); absent with none configured, or no home. */
   workstream?: string;
+  /** Federation machine id owning this session (§6). */
+  machineId?: string;
+  /** Human-friendly machine label. */
+  machineLabel?: string;
 }
 
 /** A dispatch task as the conductor sees it on the fleet_tasks board. */
@@ -61,6 +65,8 @@ export interface FleetTaskView {
   createdAt: number;
   error: string | null;
   resultDigest: string | null;
+  machineId?: string;
+  parked?: boolean;
 }
 
 /**
@@ -81,6 +87,7 @@ export interface FleetDispatchDeps {
     workstream?: string;
     workstreamOverride?: boolean;
     workstreamRevision?: string;
+    machineId?: string;
   }): string;
   /**
    * A spawn's home (workstreams §10, §5): the workstream asked for, else the
@@ -145,6 +152,36 @@ export interface FleetDeps {
    * nothing withheld (no workstreams, or isolation off).
    */
   textWithheld?(ref: { workstream?: string; sessionId?: string }): boolean;
+  /** Federated scatter-gather recall across connected satellites (§7). */
+  scatterRecall?(opts: {
+    query: string;
+    limit: number;
+    workstream?: string;
+    machine?: string;
+  }): Promise<{
+    hits: Array<{
+      episodeId: string;
+      sessionId: string;
+      machineId: string;
+      machineLabel?: string;
+      summary: string;
+      kind: string;
+      toolName?: string;
+      score: number;
+      createdAt: number;
+    }>;
+    unavailableMachines: Array<{ machineId: string; label: string; reason: string }>;
+  }>;
+  /** Federated machine_map across connected & offline satellites (F4). */
+  federatedMachineMap?(): Promise<
+    Array<{
+      machine: { id: string; label: string; role: string; status: string; lastSeenAt?: number };
+      workspaces: Array<{ workspaceId: string; gitAlias?: string; branch?: string; dirty?: boolean; sessionCount: number; runningCount: number }>;
+      activeSessions: number;
+      runningSessions: number;
+    }>
+  >;
+  localMachineId?(): string | undefined;
 }
 
 /**
@@ -256,7 +293,7 @@ export function createFleetHandlers(deps: FleetDeps) {
       return `${sessions.length} session(s) across ${byWorkdir.size} workspace(s):\n\n${blocks.join("\n\n")}`;
     },
 
-    async fleet_find(args: { query: string; limit?: number; workstream?: string }): Promise<string> {
+    async fleet_find(args: { query: string; limit?: number; workstream?: string; machine?: string }): Promise<string> {
       deps.audit("fleet.find", `query=${args.query.slice(0, 200)}`);
       if (!deps.memory) {
         return "Memory is disabled on this daemon — fleet_find needs the memory engine. Use fleet_list instead.";
@@ -264,6 +301,7 @@ export function createFleetHandlers(deps: FleetDeps) {
       const sessions = deps.listSessions();
       const sessionNames = new Map(sessions.map((s) => [s.id, s.name]));
       const sessionWorkstreams = new Map(sessions.map((s) => [s.id, s.workstream]));
+      const sessionMachines = new Map(sessions.map((s) => [s.id, s.machineLabel ?? s.machineId]));
       const conductorId = deps.conductorSessionId();
       const hits = (
         await deps.memory.searchSessions({
@@ -275,8 +313,13 @@ export function createFleetHandlers(deps: FleetDeps) {
         })
       )
         .filter((h) => h.sessionId !== conductorId)
-        .map((h) => ({ ...h, workstream: sessionWorkstreams.get(h.sessionId) ?? h.snippets.find((sn) => sn.workstreamId)?.workstreamId }))
+        .map((h) => ({
+          ...h,
+          workstream: sessionWorkstreams.get(h.sessionId) ?? h.snippets.find((sn) => sn.workstreamId)?.workstreamId,
+          machine: sessionMachines.get(h.sessionId) ?? deps.localMachineId?.(),
+        }))
         .filter((h) => !args.workstream || h.workstream === args.workstream)
+        .filter((h) => !args.machine || h.machine === args.machine)
         // A closed workstream's sessions never come back from a query: that they matched is text too (§10).
         .filter((h) => !deps.textWithheld?.({ sessionId: h.sessionId, ...(h.workstream ? { workstream: h.workstream } : {}) }) && !h.snippets.some((sn) => deps.textWithheld?.({ sessionId: h.sessionId, ...(sn.workstreamId ? { workstream: sn.workstreamId } : {}) })));
       if (hits.length === 0) {
@@ -289,7 +332,8 @@ export function createFleetHandlers(deps: FleetDeps) {
           .slice(0, 2)
           .map((sn) => `    · [${sn.kind}] ${sn.summary}`)
           .join("\n");
-        return `${i + 1}. ${name} (${h.sessionId.slice(0, 8)})${h.workstream ? ` [${h.workstream}]` : ""} — ${h.matchCount} match(es), last activity ${ago(h.lastMatchAt)}\n${evidence}`;
+        const machineChip = h.machine ? ` @${h.machine}` : "";
+        return `${i + 1}. ${name} (${h.sessionId.slice(0, 8)})${machineChip}${h.workstream ? ` [${h.workstream}]` : ""} — ${h.matchCount} match(es), last activity ${ago(h.lastMatchAt)}\n${evidence}`;
       });
       return `Top session(s) for "${args.query}":\n${lines.join("\n")}`;
     },
@@ -317,45 +361,107 @@ export function createFleetHandlers(deps: FleetDeps) {
       return `${head}\n\nRecent activity (${episodes.length} episode(s), newest first):\n${lines.join("\n")}`;
     },
 
-    async fleet_recall(args: { query: string; limit?: number; workstream?: string; only_failed?: boolean; backend?: string; origin?: EpisodeOrigin }): Promise<string> {
+    async fleet_recall(args: { query: string; limit?: number; workstream?: string; only_failed?: boolean; backend?: string; origin?: EpisodeOrigin; machine?: string }): Promise<string> {
       deps.audit("fleet.recall", `query=${args.query.slice(0, 200)}`);
       if (!deps.memory) {
         return "Memory is disabled on this daemon — fleet_recall needs the memory engine.";
       }
       const sessionNames = new Map(deps.listSessions().map((s) => [s.id, s.name]));
       const limit = Math.min(args.limit ?? 6, MAX_LIMIT);
+      const localMachine = deps.localMachineId?.();
+      const skipLocal = Boolean(args.machine && localMachine && args.machine !== localMachine);
+
       // Asked for more than shown: a closed workstream's episodes are dropped, never shown (§10).
       const filtered = args.only_failed === true || args.backend !== undefined || args.origin !== undefined;
       // Filtered by facts after a text search: asked for many more, so the filter has something to keep.
-      const all = await deps.memory.recallGlobal({ query: args.query, tenant: deps.tenant, limit: filtered ? limit * 20 : limit * 3, ...(filtered ? { candidateK: 600 } : {}) });
+      const all = skipLocal
+        ? []
+        : await deps.memory.recallGlobal({ query: args.query, tenant: deps.tenant, limit: filtered ? limit * 20 : limit * 3, ...(filtered ? { candidateK: 600 } : {}) });
       const facts = { ...(args.only_failed ? { onlyFailed: true } : {}), ...(args.backend ? { backend: args.backend } : {}), ...(args.origin ? { origin: args.origin } : {}) };
       const inScope = all.filter((h) => (!args.workstream || h.episode.workstreamId === args.workstream) && matchesFacts(h.episode, facts));
       // Dropped before anything is counted or said: even "N more were withheld" would answer the query.
-      const hits = inScope
+      const localHits = inScope
         .filter((h) => !deps.textWithheld?.({ sessionId: h.episode.sessionId, ...(h.episode.workstreamId ? { workstream: h.episode.workstreamId } : {}) }))
         .slice(0, limit);
-      const note = "";
-      if (hits.length === 0) return `Nothing recalled for "${args.query}".`;
-      const lines = hits.map((h) => {
+
+      // Scatter-gather across connected satellites (§7) and fuse with RRF (k=60).
+      const remote = deps.scatterRecall
+        ? await deps.scatterRecall({
+            query: args.query,
+            limit,
+            ...(args.workstream ? { workstream: args.workstream } : {}),
+            ...(args.machine ? { machine: args.machine } : {}),
+          })
+        : { hits: [], unavailableMachines: [] };
+
+      type MergedHit = {
+        episodeId: string;
+        rrfScore: number;
+        line: string;
+      };
+      const merged = new Map<string, MergedHit>();
+      const RRF_K = 60;
+
+      localHits.forEach((h, idx) => {
         const e = h.episode;
         const name = sessionNames.get(e.sessionId) ?? e.sessionId.slice(0, 8);
         const f = [e.exitCode === -1 ? "failed" : e.exitCode !== undefined && e.exitCode !== 0 ? `exit ${e.exitCode}` : "", e.backend ?? "", e.origin && e.origin !== "user" ? e.origin : ""].filter(Boolean).join(", ");
-        return `- [${name}${e.workstreamId ? ` · ${e.workstreamId}` : ""}] ${e.kind}${e.toolName ? `/${e.toolName}` : ""}: ${e.summary}${f ? ` (${f})` : ""}`;
+        const machineTag = localMachine ? ` @${localMachine}` : "";
+        merged.set(e.id, {
+          episodeId: e.id,
+          rrfScore: 1 / (RRF_K + idx + 1),
+          line: `- [${name}${machineTag}${e.workstreamId ? ` · ${e.workstreamId}` : ""}] ${e.kind}${e.toolName ? `/${e.toolName}` : ""}: ${e.summary}${f ? ` (${f})` : ""}`,
+        });
       });
-      return `Recalled ${hits.length} episode(s) across the fleet:\n${lines.join("\n")}${note}`;
+
+      remote.hits.forEach((rh, idx) => {
+        if (deps.textWithheld?.({ sessionId: rh.sessionId })) return;
+        const name = sessionNames.get(rh.sessionId) ?? rh.sessionId.slice(0, 8);
+        const mLabel = rh.machineLabel ?? rh.machineId;
+        const existing = merged.get(rh.episodeId);
+        const score = 1 / (RRF_K + idx + 1);
+        if (existing) {
+          existing.rrfScore += score;
+        } else {
+          merged.set(rh.episodeId, {
+            episodeId: rh.episodeId,
+            rrfScore: score,
+            line: `- [${name} @${mLabel}] ${rh.kind}${rh.toolName ? `/${rh.toolName}` : ""}: ${rh.summary}`,
+          });
+        }
+      });
+
+      const ranked = [...merged.values()]
+        .sort((a, b) => b.rrfScore - a.rrfScore)
+        .slice(0, limit);
+
+      const gapNote =
+        remote.unavailableMachines.length > 0
+          ? `\n\n⚠ Unavailable machines (results may be partial): ${remote.unavailableMachines
+              .map((u) => `${u.label} (${u.reason})`)
+              .join(", ")}`
+          : "";
+
+      if (ranked.length === 0) {
+        return `Nothing recalled for "${args.query}".${gapNote}`;
+      }
+      return `Recalled ${ranked.length} episode(s) across the fleet:\n${ranked.map((r) => r.line).join("\n")}${gapNote}`;
     },
 
     async machine_map(): Promise<string> {
       const sessions = deps.listSessions();
       deps.audit("fleet.machine_map", `workspaces=${new Set(sessions.map((s) => s.workdir)).size}`);
-      if (sessions.length === 0) return "No sessions — the machine map is empty.";
+      const localMachine = deps.localMachineId?.();
+      const localSessions = localMachine
+        ? sessions.filter((s) => !s.machineId || s.machineId === localMachine)
+        : sessions;
       const byWorkdir = new Map<string, FleetSessionView[]>();
-      for (const s of sessions) {
+      for (const s of localSessions) {
         const group = byWorkdir.get(s.workdir) ?? [];
         group.push(s);
         byWorkdir.set(s.workdir, group);
       }
-      const blocks = await Promise.all(
+      const localBlocks = await Promise.all(
         [...byWorkdir.entries()].map(async ([workdir, group]) => {
           // A closed workstream's branches are its text too (feat/acme-acquisition).
           const closed = group.some((s) => deps.textWithheld?.({ sessionId: s.id, ...(s.workstream ? { workstream: s.workstream } : {}) }));
@@ -366,7 +472,35 @@ export function createFleetHandlers(deps: FleetDeps) {
           return `${workdir}\n  git: ${git}\n  sessions: ${members}`;
         }),
       );
-      return `Machine map — ${byWorkdir.size} workspace(s):\n\n${blocks.join("\n\n")}`;
+
+      const remoteReports = deps.federatedMachineMap ? await deps.federatedMachineMap() : [];
+      if (localBlocks.length === 0 && remoteReports.length === 0) {
+        return "No sessions — the machine map is empty.";
+      }
+
+      const sections: string[] = [];
+      if (localBlocks.length > 0) {
+        const header = localMachine ? `[${localMachine} · live]` : "Local";
+        sections.push(`${header} — ${byWorkdir.size} workspace(s):\n${localBlocks.join("\n\n")}`);
+      }
+      for (const rep of remoteReports) {
+        const m = rep.machine;
+        const seen = m.lastSeenAt ? ` · last seen ${ago(m.lastSeenAt)}` : "";
+        const header = `[${m.label} · ${m.status}${seen}] — ${rep.activeSessions} session(s)`;
+        if (m.status === "offline") {
+          sections.push(`${header}\n  (offline — workspaces unavailable)`);
+        } else if (rep.workspaces.length === 0) {
+          sections.push(`${header}\n  (no active workspaces)`);
+        } else {
+          const wsLines = rep.workspaces.map(
+            (w) =>
+              `  ${w.gitAlias ?? w.workspaceId}${w.branch ? ` [${w.branch}${w.dirty ? ", dirty" : ""}]` : ""} — ${w.sessionCount} session(s), ${w.runningCount} running`,
+          );
+          sections.push(`${header}\n${wsLines.join("\n")}`);
+        }
+      }
+
+      return `Machine map:\n\n${sections.join("\n\n")}`;
     },
 
     // ── Send-class (P4) — owner-approved, executed via the dispatch queue ──
@@ -375,13 +509,15 @@ export function createFleetHandlers(deps: FleetDeps) {
       session: string;
       message: string;
       shape?: "ship" | "scout";
+      machine?: string;
     }): Promise<string> {
       if (!deps.dispatch) return "Dispatch is disabled on this daemon.";
       const sessions = deps.listSessions();
       const target = resolveSession(sessions, args.session);
+      const targetMachine = args.machine ?? target?.machineId;
       deps.audit(
         "fleet.send",
-        `target=${args.session.slice(0, 100)} resolved=${target?.id ?? "none"}`,
+        `target=${args.session.slice(0, 100)} resolved=${target?.id ?? "none"} machine=${targetMachine ?? "local"}`,
       );
       if (!target) {
         return `No session matches "${args.session}". Use fleet_list / fleet_find to locate the target first.`;
@@ -394,8 +530,10 @@ export function createFleetHandlers(deps: FleetDeps) {
         shape: args.shape ?? "ship",
         targetSession: target.id,
         prompt: args.message,
+        ...(targetMachine ? { machineId: targetMachine } : {}),
       });
-      return `Queued task ${taskId.slice(0, 8)}: send to ${target.name} (${target.workdir}${target.workstream ? `, workstream ${target.workstream}` : ""}). Delivery happens on the next dispatcher tick — track it with fleet_tasks.`;
+      const machineTag = targetMachine ? ` on ${targetMachine}` : "";
+      return `Queued task ${taskId.slice(0, 8)}: send to ${target.name} (${target.workdir}${target.workstream ? `, workstream ${target.workstream}` : ""}${machineTag}). Delivery happens on the next dispatcher tick — track it with fleet_tasks.`;
     },
 
     /**
@@ -455,16 +593,20 @@ export function createFleetHandlers(deps: FleetDeps) {
       provider?: string;
       model?: string;
       workstream?: string;
+      machine?: string;
       /** Set by codeoid on an approved call whose card confirmed something (workstreams §10); never the model's. */
       confirmation?: string;
     }): Promise<string> {
       if (!deps.dispatch) return "Dispatch is disabled on this daemon.";
       const shape = args.shape ?? "scout";
-      const workdir = deps.dispatch.checkWorkdir(args.workdir);
+      const localMachine = deps.localMachineId?.();
+      const isRemote = Boolean(args.machine && localMachine && args.machine !== localMachine);
+      const workdir = isRemote ? args.workdir : deps.dispatch.checkWorkdir(args.workdir);
       const backend = deps.dispatch.resolveBackend(args.provider, args.model);
       deps.audit(
         "fleet.spawn",
         `workdir=${args.workdir.slice(0, 200)} shape=${shape} ok=${workdir !== null}` +
+          `${args.machine ? ` machine=${args.machine.slice(0, 64)}` : ""}` +
           `${args.provider ? ` provider=${args.provider.slice(0, 40)}` : ""}` +
           `${args.model ? ` model=${args.model.slice(0, 60)}` : ""}` +
           `${backend.ok ? "" : " backend=rejected"}`,
@@ -474,7 +616,7 @@ export function createFleetHandlers(deps: FleetDeps) {
       }
       if (!backend.ok) return backend.error;
       // Its home (§10): the workstream named, else the folder's — a conflict is the conductor's to resolve now.
-      const home: { ok: true; workstream?: string; override?: boolean; revision?: string } | { ok: false; error: string } = deps.dispatch.checkWorkstream
+      const home: { ok: true; workstream?: string; override?: boolean; revision?: string } | { ok: false; error: string } = !isRemote && deps.dispatch.checkWorkstream
         ? deps.dispatch.checkWorkstream(workdir, args.workstream, args.confirmation)
         : { ok: true };
       if (!home.ok) return home.error;
@@ -489,12 +631,14 @@ export function createFleetHandlers(deps: FleetDeps) {
         // remote may have been changed meanwhile: SessionManager #workstreamForFolder).
         ...(args.workstream && home.workstream ? { workstream: home.workstream } : {}),
         ...(home.override ? { workstreamOverride: true, ...(home.revision ? { workstreamRevision: home.revision } : {}) } : {}),
+        ...(args.machine ? { machineId: args.machine } : {}),
       });
       const on = backend.provider
         ? ` on ${backend.provider}${backend.model ? `/${backend.model}` : ""}`
         : "";
+      const machineTag = args.machine ? ` [${args.machine}]` : "";
       const ws = home.workstream ? `, homed in workstream ${home.workstream}${home.override ? " (past the folder's own, as approved)" : ""}` : "";
-      return `Queued task ${taskId.slice(0, 8)}: spawn ${shape} worker${on} in ${workdir}${ws}. You'll receive a <fleet_events> digest when it finishes — track it with fleet_tasks.`;
+      return `Queued task ${taskId.slice(0, 8)}: spawn ${shape} worker${on}${machineTag} in ${workdir}${ws}. You'll receive a <fleet_events> digest when it finishes — track it with fleet_tasks.`;
     },
 
     async fleet_interrupt(args: { session: string }): Promise<string> {
@@ -523,7 +667,9 @@ export function createFleetHandlers(deps: FleetDeps) {
           t.status === "done"
             ? (t.resultDigest?.split("\n")[0] ?? "")
             : (t.error ?? "");
-        return `- ${t.id.slice(0, 8)} ${t.kind}/${t.shape} → ${t.target ?? "-"} — ${t.status}${t.attempts > 0 ? ` (attempts ${t.attempts})` : ""}, ${ago(t.createdAt)}${detail ? ` · ${detail.slice(0, 120)}` : ""}`;
+        const machineTag = t.machineId ? ` @${t.machineId}` : "";
+        const parkedTag = t.parked ? " [parked]" : "";
+        return `- ${t.id.slice(0, 8)} ${t.kind}/${t.shape}${machineTag} → ${t.target ?? "-"} — ${t.status}${parkedTag}${t.attempts > 0 ? ` (attempts ${t.attempts})` : ""}, ${ago(t.createdAt)}${detail ? ` · ${detail.slice(0, 120)}` : ""}`;
       });
       return `Task board (${tasks.length}):\n${lines.join("\n")}`;
     },
@@ -637,8 +783,9 @@ export function buildFleetMcpServer(
           query: z.string().describe("Natural-language description of the work/session to find"),
           limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe("Max sessions to return (default 5)"),
           workstream: z.string().max(64).optional().describe("Only this workstream's sessions (each result names its workstream)"),
+          machine: z.string().max(128).optional().describe("Only sessions on this machine (e.g. 'laptop', 'hetzner')"),
         },
-        async ({ query, limit, workstream }) => text(await handlers.fleet_find({ query, limit, ...(workstream ? { workstream } : {}) })),
+        async ({ query, limit, workstream, machine }) => text(await handlers.fleet_find({ query, limit, ...(workstream ? { workstream } : {}), ...(machine ? { machine } : {}) })),
       ),
       tool(
         "fleet_summary",
@@ -658,9 +805,10 @@ export function buildFleetMcpServer(
           only_failed: z.boolean().optional().describe("Only calls that failed (a non-zero exit code) and errors"),
           backend: z.string().max(64).optional().describe("Only what one backend did (e.g. 'claude', 'codex')"),
           origin: z.enum(["user", "delegated", "agent", "dispatch"]).optional().describe("Only turns of this origin: a person's, the agent's own background work, a dispatched worker's"),
+          machine: z.string().max(128).optional().describe("Only episodes from this machine (e.g. 'laptop', 'hetzner')"),
         },
-        async ({ query, limit, workstream, only_failed, backend, origin }) =>
-          text(await handlers.fleet_recall({ query, limit, ...(workstream ? { workstream } : {}), ...(only_failed ? { only_failed } : {}), ...(backend ? { backend } : {}), ...(origin ? { origin } : {}) })),
+        async ({ query, limit, workstream, only_failed, backend, origin, machine }) =>
+          text(await handlers.fleet_recall({ query, limit, ...(workstream ? { workstream } : {}), ...(only_failed ? { only_failed } : {}), ...(backend ? { backend } : {}), ...(origin ? { origin } : {}), ...(machine ? { machine } : {}) })),
       ),
       tool(
         "machine_map",
@@ -685,9 +833,10 @@ export function buildFleetMcpServer(
           session: z.string().describe("Target session name, id, or id prefix (prefer the NAME so the owner can verify the repo)"),
           message: z.string().describe("The full instruction to deliver — complete and self-contained"),
           shape: z.enum(["ship", "scout"]).optional().describe("ship = deliver a change (default); scout = investigate and report"),
+          machine: z.string().max(128).optional().describe("Target machine id (inferred from the resolved session when omitted; shown on R3 approval)"),
         },
-        async ({ session, message, shape }) =>
-          text(await handlers.fleet_send({ session, message, shape })),
+        async ({ session, message, shape, machine }) =>
+          text(await handlers.fleet_send({ session, message, shape, ...(machine ? { machine } : {}) })),
       ),
       tool(
         "fleet_panel",
@@ -723,10 +872,11 @@ export function buildFleetMcpServer(
             .max(64)
             .optional()
             .describe("The workstream the worker is homed in: it gets that workstream's servers, credentials and memory only. Omit for the folder's own; required where the folder has none. A conflict with the folder's exclusive workstream is shown on the approval card."),
+          machine: z.string().max(128).optional().describe("Target machine id to spawn on (e.g. 'laptop'). Shown on R3 approval."),
           confirmation: z.string().max(64).optional().describe("Set by codeoid when the owner approves; never set it yourself."),
         },
-        async ({ workdir, task, shape, provider, model, workstream, confirmation }) =>
-          text(await handlers.fleet_spawn({ workdir, task, shape, provider, model, ...(workstream ? { workstream } : {}), ...(confirmation ? { confirmation } : {}) })),
+        async ({ workdir, task, shape, provider, model, workstream, machine, confirmation }) =>
+          text(await handlers.fleet_spawn({ workdir, task, shape, provider, model, ...(workstream ? { workstream } : {}), ...(machine ? { machine } : {}), ...(confirmation ? { confirmation } : {}) })),
       ),
       tool(
         "fleet_interrupt",

@@ -500,19 +500,24 @@ export const collaborationPanelsSchema = z.object({
 });
 
 /**
- * Fleet board subscribe/unsubscribe. `scope` is a closed literal rather than a
- * free string so widening it later ("machine", "account") is an explicit,
- * reviewable protocol change instead of something a client can just ask for.
+ * Fleet board subscribe/unsubscribe. `scope` is widened to support
+ * `"tenant"`, `"machine"`, and `"account"` (federation-design.md §6).
  */
 export const fleetSubscribeSchema = z.object({
   ...base,
   type: z.literal("fleet.subscribe"),
-  scope: z.literal("tenant"),
+  scope: z.enum(["tenant", "machine", "account"]),
+  machineId: z.string().min(1).max(128).optional(),
 });
 
 export const fleetUnsubscribeSchema = z.object({
   ...base,
   type: z.literal("fleet.unsubscribe"),
+});
+
+export const federationListSchema = z.object({
+  ...base,
+  type: z.literal("federation.list"),
 });
 
 export const blackboardIndexSchema = z.object({
@@ -1522,6 +1527,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   pushUnregisterSchema,
   fleetSubscribeSchema,
   fleetUnsubscribeSchema,
+  federationListSchema,
 ]);
 
 /**

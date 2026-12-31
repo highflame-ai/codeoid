@@ -60,6 +60,10 @@ export interface DispatchTaskRow {
   workstreamOverride: boolean;
   /** The config revision that confirmation was given at: it holds only at that one. */
   workstreamRevision: string | null;
+  /** Federation machine id this task is pinned to (federation-design.md §8); NULL = hub-local. */
+  machineId: string | null;
+  /** True when parked waiting for its offline machine to return (§8.2). */
+  parked?: boolean;
   status: DispatchTaskStatus;
   attempts: number;
   failureLimit: number;
@@ -151,6 +155,8 @@ interface RawDispatchRow {
   workstream?: string | null;
   workstream_override?: number | null;
   workstream_revision?: string | null;
+  machine_id?: string | null;
+  parked?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -172,6 +178,8 @@ function rowToDispatchTask(r: RawDispatchRow): DispatchTaskRow {
     workstream: r.workstream ?? null,
     workstreamOverride: r.workstream_override === 1,
     workstreamRevision: r.workstream_revision ?? null,
+    machineId: r.machine_id ?? null,
+    parked: r.parked === 1,
     status: r.status,
     attempts: r.attempts,
     failureLimit: r.failure_limit,
@@ -266,6 +274,18 @@ export interface McpOAuthServerKey {
   name: string;
   url: string;
   slot?: string;
+}
+
+export interface MachineRow {
+  id: string;
+  label: string;
+  identitySub: string | null;
+  trustLevel: "L0" | "L1" | "L2" | null;
+  role: "hub" | "satellite" | "standalone";
+  lastSeenAt: number | null;
+  bootId: string | null;
+  capabilities: string | null;
+  createdAt: number;
 }
 
 export class Store {
@@ -376,6 +396,8 @@ export class Store {
     // collaboration is visible to anything querying the sessions table
     // directly (audit, future admin surfaces) rather than only via meta.
     this.#addColumnIfMissing("sessions", "collaboration", "TEXT");
+    // Federation machine axis (docs/federation-design.md §6); NULL = this daemon (pre-upgrade).
+    this.#addColumnIfMissing("sessions", "machine_id", "TEXT");
 
     this.#db.exec(`
 
@@ -398,6 +420,11 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);
       CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log(session_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_account ON sessions(account_id, project_id);
+    `);
+
+    this.#addColumnIfMissing("audit_log", "machine_id", "TEXT");
+
+    this.#db.exec(`
 
       -- Remotes an owner connected for the git gateway (git-gateway/connect.ts): their sandboxed sessions' agents
       -- may fetch and push there with the owner's credential. One owner's: it decides only that owner's sessions.
@@ -791,6 +818,24 @@ export class Store {
     this.#addColumnIfMissing("dispatch_tasks", "workstream", "TEXT");
     this.#addColumnIfMissing("dispatch_tasks", "workstream_override", "INTEGER");
     this.#addColumnIfMissing("dispatch_tasks", "workstream_revision", "TEXT");
+    this.#addColumnIfMissing("dispatch_tasks", "machine_id", "TEXT");
+    this.#addColumnIfMissing("dispatch_tasks", "parked", "INTEGER NOT NULL DEFAULT 0");
+
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS machines (
+        id            TEXT PRIMARY KEY,
+        label         TEXT NOT NULL,
+        identity_sub  TEXT,
+        trust_level   TEXT,
+        role          TEXT NOT NULL,
+        last_seen_at  INTEGER,
+        boot_id       TEXT,
+        capabilities  TEXT,
+        created_at    INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_dispatch_machine
+        ON dispatch_tasks(machine_id, status, created_at) WHERE machine_id IS NOT NULL;
+    `);
     // AFTER the ALTERs, never inside the CREATE block above. On an existing
     // database `CREATE TABLE IF NOT EXISTS` is a no-op, so an index declared
     // there would run against a table that does not have the column yet and
@@ -1329,14 +1374,16 @@ export class Store {
      * any daemon, which is the pre-upgrade compatibility path.
      */
     ownerDaemon?: string;
+    /** Federation machine id this task is pinned to (§8). */
+    machineId?: string;
   }): void {
     this.#db
       .prepare(
         `INSERT INTO dispatch_tasks
            (id, account_id, project_id, kind, shape, target_session, workdir,
             prompt, provider, model, failure_limit, created_by, group_id,
-            group_ordinal, owner_daemon, run_id, attempt_id, workstream, workstream_override, workstream_revision, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            group_ordinal, owner_daemon, run_id, attempt_id, workstream, workstream_override, workstream_revision, machine_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.id,
@@ -1359,6 +1406,7 @@ export class Store {
         task.workstream ?? null,
         task.workstreamOverride ? 1 : null,
         task.workstreamRevision ?? null,
+        task.machineId ?? null,
         task.now,
         task.now,
       );
@@ -1382,17 +1430,19 @@ export class Store {
     now: number,
     excludeIds: readonly string[] = [],
     ownerDaemon?: string,
+    localMachineId?: string,
   ): DispatchTaskRow | null {
     const row = this.#db
       .prepare(
         `UPDATE dispatch_tasks
-         SET status = 'claimed', claim_owner = ?, claimed_at = ?, updated_at = ?,
+         SET status = 'claimed', claim_owner = ?, claimed_at = ?, parked = 0, updated_at = ?,
              generation = generation + 1
          WHERE id = (
            SELECT id FROM dispatch_tasks
            WHERE status = 'queued'
              AND (not_before IS NULL OR not_before <= ?)
              AND (owner_daemon IS NULL OR owner_daemon IS ?)
+             AND (machine_id IS NULL OR machine_id = ?)
              AND id NOT IN (SELECT value FROM json_each(?))
            ORDER BY created_at LIMIT 1
          )
@@ -1404,9 +1454,140 @@ export class Store {
         now,
         now,
         ownerDaemon ?? null,
+        localMachineId ?? "",
         JSON.stringify(excludeIds),
       ) as RawDispatchRow | null;
     return row ? rowToDispatchTask(row) : null;
+  }
+
+  /**
+   * Claim the next queued task pinned to a specific remote satellite machine (§8).
+   */
+  dispatchClaimForMachine(machineId: string, now: number): DispatchTaskRow | null {
+    const row = this.#db
+      .prepare(
+        `UPDATE dispatch_tasks
+         SET status = 'claimed', claim_owner = ?, claimed_at = ?, parked = 0, updated_at = ?,
+             generation = generation + 1
+         WHERE id = (
+           SELECT id FROM dispatch_tasks
+           WHERE status = 'queued'
+             AND machine_id = ?
+             AND (not_before IS NULL OR not_before <= ?)
+           ORDER BY created_at LIMIT 1
+         )
+         RETURNING *`,
+      )
+      .get(`satellite:${machineId}`, now, now, machineId, now) as RawDispatchRow | null;
+    return row ? rowToDispatchTask(row) : null;
+  }
+
+  /**
+   * Park expired claims whose target machine is offline (§8.2): release the
+   * lease and mark `parked = 1` WITHOUT incrementing `attempts`, so an offline
+   * laptop never burns `failureLimit` overnight.
+   */
+  dispatchParkOfflineTasks(
+    isMachineLive: (machineId: string) => boolean,
+    leaseMs: number,
+    now: number,
+  ): DispatchTaskRow[] {
+    const candidates = this.#db
+      .prepare(
+        `SELECT * FROM dispatch_tasks
+         WHERE status IN ('claimed', 'running')
+           AND machine_id IS NOT NULL
+           AND (claimed_at IS NULL OR claimed_at + ? < ?)`,
+      )
+      .all(leaseMs, now) as RawDispatchRow[];
+
+    const parked: DispatchTaskRow[] = [];
+    for (const row of candidates) {
+      if (!row.machine_id || isMachineLive(row.machine_id)) continue;
+      const updated = this.#db
+        .prepare(
+          `UPDATE dispatch_tasks
+           SET status = 'queued', parked = 1, claim_owner = NULL, claimed_at = NULL, updated_at = ?
+           WHERE id = ? AND status IN ('claimed', 'running')
+           RETURNING *`,
+        )
+        .get(now, row.id) as RawDispatchRow | null;
+      if (updated) parked.push(rowToDispatchTask(updated));
+    }
+    return parked;
+  }
+
+  /**
+   * Reconcile in-flight tasks when a satellite reconnects (§8.1):
+   * - If the worker session is still alive on the satellite → adopt (renew lease).
+   * - If the worker is gone and shape === 'ship' → block for owner review (never silently re-run).
+   * - If the worker is gone and shape === 'scout' → re-queue (attempts++, or block at failure_limit).
+   */
+  dispatchReconcileMachine(
+    machineId: string,
+    activeWorkerIds: readonly string[],
+    now: number,
+  ): { adopted: DispatchTaskRow[]; blocked: DispatchTaskRow[]; requeued: DispatchTaskRow[] } {
+    const active = new Set(activeWorkerIds);
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM dispatch_tasks
+         WHERE machine_id = ? AND status IN ('claimed', 'running')`,
+      )
+      .all(machineId) as RawDispatchRow[];
+
+    const adopted: DispatchTaskRow[] = [];
+    const blocked: DispatchTaskRow[] = [];
+    const requeued: DispatchTaskRow[] = [];
+
+    for (const row of rows) {
+      if (row.worker_session_id && active.has(row.worker_session_id)) {
+        const res = this.#db
+          .prepare(
+            `UPDATE dispatch_tasks
+             SET status = 'running', claimed_at = ?, parked = 0, updated_at = ?
+             WHERE id = ?
+             RETURNING *`,
+          )
+          .get(now, now, row.id) as RawDispatchRow | null;
+        if (res) adopted.push(rowToDispatchTask(res));
+      } else if (row.shape === "ship") {
+        const res = this.#db
+          .prepare(
+            `UPDATE dispatch_tasks
+             SET status = 'blocked', claim_owner = NULL, claimed_at = NULL, parked = 0,
+                 error = 'reconcile: worker session missing after satellite reconnect — review before retrying',
+                 updated_at = ?
+             WHERE id = ?
+             RETURNING *`,
+          )
+          .get(now, row.id) as RawDispatchRow | null;
+        if (res) {
+          this.#scrubSettledTask(row.id);
+          blocked.push(rowToDispatchTask(res));
+        }
+      } else {
+        const nextAttempts = row.attempts + 1;
+        const nextStatus = nextAttempts >= row.failure_limit ? "blocked" : "queued";
+        const res = this.#db
+          .prepare(
+            `UPDATE dispatch_tasks
+             SET status = ?, attempts = ?, claim_owner = NULL, claimed_at = NULL, parked = 0,
+                 error = 'reconcile: scout worker missing after satellite reconnect',
+                 updated_at = ?
+             WHERE id = ?
+             RETURNING *`,
+          )
+          .get(nextStatus, nextAttempts, now, row.id) as RawDispatchRow | null;
+        if (res) {
+          if (nextStatus === "blocked") this.#scrubSettledTask(row.id);
+          const mapped = rowToDispatchTask(res);
+          if (nextStatus === "blocked") blocked.push(mapped);
+          else requeued.push(mapped);
+        }
+      }
+    }
+    return { adopted, blocked, requeued };
   }
 
   /**
@@ -2525,6 +2706,86 @@ export class Store {
         );
       }
     }
+  }
+
+  // ── Federation machines (docs/federation-design.md §6) ────────────────
+
+  upsertMachine(input: {
+    id: string;
+    label: string;
+    identitySub?: string | null;
+    trustLevel?: "L0" | "L1" | "L2" | null;
+    role: "hub" | "satellite" | "standalone";
+    lastSeenAt?: number | null;
+    bootId?: string | null;
+    capabilities?: Record<string, unknown> | null;
+  }): MachineRow {
+    const now = Date.now();
+    const capsJson = input.capabilities ? JSON.stringify(input.capabilities) : null;
+    this.#db
+      .prepare(
+        `INSERT INTO machines (id, label, identity_sub, trust_level, role, last_seen_at, boot_id, capabilities, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           label = excluded.label,
+           identity_sub = COALESCE(excluded.identity_sub, machines.identity_sub),
+           trust_level = COALESCE(excluded.trust_level, machines.trust_level),
+           role = excluded.role,
+           last_seen_at = COALESCE(excluded.last_seen_at, machines.last_seen_at),
+           boot_id = COALESCE(excluded.boot_id, machines.boot_id),
+           capabilities = COALESCE(excluded.capabilities, machines.capabilities)`,
+      )
+      .run(
+        input.id,
+        input.label,
+        input.identitySub ?? null,
+        input.trustLevel ?? null,
+        input.role,
+        input.lastSeenAt ?? now,
+        input.bootId ?? null,
+        capsJson,
+        now,
+      );
+    return this.getMachine(input.id)!;
+  }
+
+  touchMachine(id: string, lastSeenAt: number = Date.now()): void {
+    this.#db.prepare("UPDATE machines SET last_seen_at = ? WHERE id = ?").run(lastSeenAt, id);
+  }
+
+  getMachine(id: string): MachineRow | null {
+    const row = this.#db
+      .prepare("SELECT * FROM machines WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      label: String(row.label),
+      identitySub: row.identity_sub ? String(row.identity_sub) : null,
+      trustLevel: (row.trust_level as MachineRow["trustLevel"]) ?? null,
+      role: String(row.role) as MachineRow["role"],
+      lastSeenAt: typeof row.last_seen_at === "number" ? row.last_seen_at : null,
+      bootId: row.boot_id ? String(row.boot_id) : null,
+      capabilities: row.capabilities ? String(row.capabilities) : null,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  listMachines(): MachineRow[] {
+    const rows = this.#db
+      .prepare("SELECT * FROM machines ORDER BY created_at ASC, id ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      label: String(row.label),
+      identitySub: row.identity_sub ? String(row.identity_sub) : null,
+      trustLevel: (row.trust_level as MachineRow["trustLevel"]) ?? null,
+      role: String(row.role) as MachineRow["role"],
+      lastSeenAt: typeof row.last_seen_at === "number" ? row.last_seen_at : null,
+      bootId: row.boot_id ? String(row.boot_id) : null,
+      capabilities: row.capabilities ? String(row.capabilities) : null,
+      createdAt: Number(row.created_at),
+    }));
   }
 
   close(): void {

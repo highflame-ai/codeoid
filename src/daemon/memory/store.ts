@@ -453,7 +453,7 @@ export class SqliteEpisodeStore {
     if (!hasWorkstream) this.#db.exec("ALTER TABLE episodes ADD COLUMN workstream_id TEXT");
     // Episode facts (docs/secrets-and-memory-design.md §3); NULL on episodes from before them.
     const cols = new Set((this.#db.prepare("SELECT name FROM pragma_table_info('episodes')").all() as { name: string }[]).map((c) => c.name));
-    for (const [name, type] of [["exit_code", "INTEGER"], ["cwd", "TEXT"], ["duration_ms", "INTEGER"], ["backend", "TEXT"], ["model", "TEXT"], ["origin", "TEXT"]] as const) {
+    for (const [name, type] of [["exit_code", "INTEGER"], ["cwd", "TEXT"], ["duration_ms", "INTEGER"], ["backend", "TEXT"], ["model", "TEXT"], ["origin", "TEXT"], ["machine_id", "TEXT"], ["hlc", "TEXT"]] as const) {
       if (!cols.has(name)) this.#db.exec(`ALTER TABLE episodes ADD COLUMN ${name} ${type}`);
     }
   }

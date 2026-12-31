@@ -41,6 +41,7 @@ import type {
   Store,
 } from "./store.js";
 import type { SessionStatus } from "../protocol/types.js";
+import type { FederationHub } from "./federation/hub.js";
 
 export interface DispatchConfig {
   enabled: boolean;
@@ -82,6 +83,8 @@ export interface DispatchConfig {
    * path, and the default in tests that run a single dispatcher.
    */
   daemonId?: string;
+  /** Federation machine id of this daemon (§8). */
+  localMachineId?: string;
 }
 
 export const DEFAULT_DISPATCH_CONFIG: DispatchConfig = {
@@ -287,6 +290,53 @@ export class Dispatcher {
   /** Re-entrancy guard — a slow tick must not overlap the next. */
   #ticking = false;
   #deliveringEvents = false;
+  #federationHub?: FederationHub;
+
+  setFederationHub(hub: FederationHub): void {
+    this.#federationHub = hub;
+    hub.setDispatchCallbacks({
+      onDispatchAck: (ack) => {
+        if (ack.accepted && ack.workerSessionId) {
+          const task = this.#store.dispatchGet(ack.taskId);
+          if (task) {
+            this.#store.dispatchMarkRunning(ack.taskId, task.generation, ack.workerSessionId, Date.now());
+          }
+        }
+      },
+      onDispatchComplete: (done) => {
+        const task = this.#store.dispatchGet(done.taskId);
+        if (!task) return;
+        const now = Date.now();
+        if (done.status === "done") {
+          this.#store.dispatchComplete(task.id, task.generation, done.resultDigest ?? "done", now);
+          this.#emitEvent(task, "task_done", done.resultDigest ?? `task ${task.id.slice(0, 8)} completed on ${done.machineId}`);
+        } else if (done.status === "blocked") {
+          this.#store.dispatchFail(task.id, task.generation, done.error ?? "blocked on satellite", now, { retryable: false });
+          this.#emitEvent(task, "task_blocked", `task ${task.id.slice(0, 8)} blocked on ${done.machineId}: ${done.error ?? "error"}`);
+        } else {
+          this.#store.dispatchFail(task.id, task.generation, done.error ?? "failed on satellite", now, {
+            retryable: true,
+            notBefore: now + this.#config.retryBaseMs,
+          });
+          this.#emitEvent(task, "task_failed", `task ${task.id.slice(0, 8)} failed on ${done.machineId}: ${done.error ?? "error"}`);
+        }
+        this.#signalBoardChange();
+      },
+      onReconcileReturn: (machineId, activeWorkerIds) => {
+        const res = this.#store.dispatchReconcileMachine(machineId, activeWorkerIds, Date.now());
+        for (const b of res.blocked) {
+          this.#emitEvent(
+            b,
+            "task_blocked",
+            `task ${b.id.slice(0, 8)} (${b.kind}/${b.shape}) on ${machineId} blocked on reconnect: ${b.error ?? "worker missing"}`,
+          );
+        }
+        if (res.adopted.length > 0 || res.blocked.length > 0 || res.requeued.length > 0) {
+          this.#signalBoardChange();
+        }
+      },
+    });
+  }
 
   constructor(store: Store, host: DispatcherHost, config?: Partial<DispatchConfig>) {
     this.#store = store;
@@ -363,6 +413,7 @@ export class Dispatcher {
     workstream?: string;
     workstreamOverride?: boolean;
     workstreamRevision?: string;
+    machineId?: string;
     createdBy: string;
   }): string {
     const isAttempt = input.kind === "attempt";
@@ -693,6 +744,18 @@ export class Dispatcher {
   }
 
   #reclaimStale(): void {
+    // §8.2: park expired claims for offline satellites BEFORE normal reclaim so
+    // an offline laptop never burns attempts / failureLimit.
+    if (this.#federationHub) {
+      const parked = this.#store.dispatchParkOfflineTasks(
+        (m) => this.#federationHub!.isMachineLive(m),
+        this.#config.leaseMs,
+        Date.now(),
+      );
+      for (const task of parked) {
+        this.#host.audit("dispatch.parked", `task=${task.id} machine=${task.machineId}`);
+      }
+    }
     const reclaimed = this.#store.dispatchReclaimStale(
       this.bootId,
       this.#config.leaseMs,
@@ -767,8 +830,9 @@ export class Dispatcher {
         Date.now(),
         touched,
         this.#config.daemonId,
+        this.#config.localMachineId,
       );
-      if (!task) return;
+      if (!task) break;
       touched.push(task.id);
       if (
         (task.kind === "spawn" || task.kind === "attempt") &&
@@ -782,6 +846,29 @@ export class Dispatcher {
         continue;
       }
       await this.#execute(task);
+    }
+
+    // Push queued tasks pinned to live remote satellites (§8).
+    if (this.#federationHub) {
+      for (const m of this.#federationHub.listMachineWires()) {
+        if (m.role !== "satellite" || m.status !== "live") continue;
+        const remoteTask = this.#store.dispatchClaimForMachine(m.id, Date.now());
+        if (!remoteTask) continue;
+        const sent = this.#federationHub.assignDispatch(m.id, {
+          taskId: remoteTask.id,
+          kind: remoteTask.kind === "attempt" ? "spawn" : remoteTask.kind,
+          shape: remoteTask.shape,
+          ...(remoteTask.targetSession ? { targetSession: remoteTask.targetSession } : {}),
+          ...(remoteTask.workdir ? { workdir: remoteTask.workdir } : {}),
+          prompt: remoteTask.prompt,
+          ...(remoteTask.provider ? { provider: remoteTask.provider } : {}),
+          ...(remoteTask.model ? { model: remoteTask.model } : {}),
+          ...(remoteTask.workstream ? { workstream: remoteTask.workstream } : {}),
+        });
+        if (!sent) {
+          this.#store.dispatchRelease(remoteTask.id, Date.now());
+        }
+      }
     }
   }
 

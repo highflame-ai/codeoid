@@ -1583,6 +1583,41 @@ const RootSchema = z.object({
         .default({ runCommands: "never", trustedRepos: [] }),
     })
     .default({ setup: { runCommands: "never", trustedRepos: [] } }),
+  /**
+   * Machine federation (docs/federation-design.md).
+   * - `role: "standalone"` (default): single-daemon mode.
+   * - `role: "hub"`: accepts satellite connections and aggregates the fleet.
+   * - `role: "satellite"`: dials outbound to `upstream` (ZeroID-only).
+   */
+  federation: z
+    .object({
+      machineId: z.string().min(1).max(128).optional(),
+      machineLabel: z.string().min(1).max(128).optional(),
+      role: z.enum(["standalone", "hub", "satellite"]).default("standalone"),
+      upstream: z.string().url().optional(),
+      heartbeatIntervalMs: z.number().int().min(1000).max(300_000).default(15_000),
+      staleGraceMs: z.number().int().min(5000).max(600_000).default(45_000),
+      offlineGraceMs: z.number().int().min(10_000).max(3_600_000).default(120_000),
+      recallTimeoutMs: z.number().int().min(100).max(30_000).default(1500),
+      replicate: z.enum(["cards", "full"]).default("cards"),
+      capabilities: z
+        .object({
+          providers: z.array(z.string()).optional(),
+          gpu: z.boolean().optional(),
+          os: z.string().optional(),
+          arch: z.string().optional(),
+          tags: z.array(z.string()).optional(),
+        })
+        .optional(),
+    })
+    .default({
+      role: "standalone",
+      heartbeatIntervalMs: 15_000,
+      staleGraceMs: 45_000,
+      offlineGraceMs: 120_000,
+      recallTimeoutMs: 1500,
+      replicate: "cards",
+    }),
 }).superRefine((cfg, ctx) => {
   // Credential references across sections (workstreams G2): declared once, of a kind that fits.
   for (const p of credentialProblems(cfg)) ctx.addIssue({ code: z.ZodIssueCode.custom, message: p.message, path: p.path });
@@ -1601,6 +1636,9 @@ export type RoutinesConfigBlock = z.infer<typeof RoutinesSchema>;
 
 /** Parsed `mcpControl` block (see McpControlSchema). */
 export type McpControlConfig = z.infer<typeof McpControlSchema>;
+
+/** Parsed `federation` block (see RootSchema.federation). */
+export type FederationConfig = ParsedConfig["federation"];
 
 export interface CodeoidConfig {
   /** Daemon WebSocket URL. */
@@ -1917,6 +1955,8 @@ export interface CodeoidConfig {
   mcpServers?: Record<string, RawMcpServerConfig>;
   /** OAuth for remote MCP servers — see `RootSchema.mcpOAuth`. */
   mcpOAuth?: { redirectBaseUrl?: string };
+  /** Machine federation (docs/federation-design.md). Optional on hand-built test configs; loadConfig fills it. */
+  federation?: FederationConfig;
   /**
    * Workstreams (docs/workstreams-design.md). Optional in the type so
    * hand-built test configs stay minimal; loadConfig always populates it
@@ -2298,6 +2338,7 @@ export function loadConfig(opts: LoadOptions = {}): CodeoidConfig {
     conductor: parsed.conductor,
     dispatch: parsed.dispatch,
     mcpControl: parsed.mcpControl,
+    federation: parsed.federation,
     routines: parsed.routines,
     loops: parsed.loops,
     collaboration: parsed.collaboration,

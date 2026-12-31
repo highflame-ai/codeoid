@@ -187,4 +187,18 @@ describe("taskSession", () => {
     expect(taskSession(base, task("c", 1))).toBeNull();
     expect(taskSession(base, task("d", 1, { workerSessionId: "gone" }))).toBeNull();
   });
+
+  it("applies machine delta updates in place and appends new machines", () => {
+    const s1 = applyDelta(EMPTY_FLEET, {
+      kind: "machine",
+      machine: { id: "laptop", label: "Laptop", role: "satellite", status: "live", lastSeenAt: 100 },
+    });
+    expect(s1.machines).toHaveLength(1);
+    const s2 = applyDelta(s1, {
+      kind: "machine",
+      machine: { id: "laptop", label: "Laptop", role: "satellite", status: "stale", lastSeenAt: 100 },
+    });
+    expect(s2.machines).toHaveLength(1);
+    expect(s2.machines[0]!.status).toBe("stale");
+  });
 });

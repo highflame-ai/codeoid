@@ -41,6 +41,7 @@ import {
 } from "./providers/registry.js";
 import type { HookBus } from "./hooks/bus.js";
 import type { Store } from "./store.js";
+import type { FederationHub } from "./federation/hub.js";
 import { createPushTransport, PushService } from "./push/index.js";
 import { hasScope, SCOPES } from "../protocol/scopes.js";
 import { applyPatches, getManifest, getSnapshot, previewPatches, readMcpServerEntry, readDotEnvValueSet, writeConfigBlock, writeCredentialValue, writeMcpServerEntry, writeWorktreeTrust } from "./settings/store.js";
@@ -390,6 +391,8 @@ function toFleetTaskWire(row: DispatchTaskRow): FleetTaskWire {
     groupId: row.groupId ?? undefined,
     runId: row.runId ?? undefined,
     attemptId: row.attemptId ?? undefined,
+    ...(row.machineId ? { machineId: row.machineId } : {}),
+    ...(row.parked ? { parked: true } : {}),
   };
 }
 
@@ -636,6 +639,21 @@ export class SessionManager {
   setMcpOAuth(server: McpOAuthServer): void {
     this.#connectorAuth = server;
   }
+
+  /** Set by the daemon when running as a federation hub. */
+  #federationHub?: FederationHub;
+  setFederationHub(hub: FederationHub): void {
+    this.#federationHub = hub;
+    this.#dispatcher.setFederationHub(hub);
+    hub.setOnMachineChange((machine) => {
+      for (const sub of this.#fleetSubscribers.values()) {
+        sub.client.send({
+          type: "fleet.update",
+          delta: { kind: "machine", machine },
+        });
+      }
+    });
+  }
   /** Workstreams (docs/workstreams-design.md): decides a session's home; the session keeps it. */
   #workstreams: WorkstreamService;
   /** Where credential values live (workstreams G2): read when used, never cached. */
@@ -878,6 +896,7 @@ export class SessionManager {
     this.#dispatcher = new Dispatcher(store, this.#makeDispatcherHost(), {
       ...opts?.config?.dispatch,
       daemonId: opts?.daemonId,
+      localMachineId: opts?.config?.federation?.machineId,
     });
     this.#pushService = new PushService(
       store,
@@ -1704,6 +1723,8 @@ mcpHub: this.#mcpHub,
         return this.#fleetSubscribe(msg, auth, client);
       case "fleet.unsubscribe":
         return this.#fleetUnsubscribe(msg, client);
+      case "federation.list":
+        return this.#federationList(msg, auth);
       case "models.list":
         return this.#modelsList(msg, auth);
       case "providers.list":
@@ -7113,6 +7134,14 @@ mcpHub: this.#mcpHub,
     if (this.#config?.conductor?.enabled === false) {
       return { type: "response.error", requestId: msg.id, error: "Conductor is disabled (config.conductor.enabled)", code: "invalid_request" };
     }
+    if (this.#config?.federation?.role === "satellite") {
+      return {
+        type: "response.error",
+        requestId: msg.id,
+        error: "Conductor cannot run on a federation satellite (docs/federation-design.md §9)",
+        code: "invalid_request",
+      };
+    }
 
     const existing = this.#conductorFor(auth.accountId, auth.projectId);
     if (existing) {
@@ -9263,7 +9292,11 @@ mcpHub: this.#mcpHub,
     }
 
     const { accountId, projectId } = auth;
-    const taskRows = this.#store.dispatchListForTenant(accountId, projectId, FLEET_TASK_LIMIT);
+    const allTasks = this.#store.dispatchListForTenant(accountId, projectId, FLEET_TASK_LIMIT);
+    const taskRows =
+      msg.scope === "machine" && msg.machineId
+        ? allTasks.filter((t) => (t.machineId ?? this.#config?.federation?.machineId) === msg.machineId)
+        : allTasks;
     const eventRows = this.#store.dispatchEventsRecent(accountId, projectId, FLEET_EVENT_LIMIT);
 
     // Sessions the board references — spawned workers AND existing sessions a
@@ -9274,13 +9307,44 @@ mcpHub: this.#mcpHub,
       if (t.workerSessionId) referenced.add(t.workerSessionId);
       if (t.targetSession) referenced.add(t.targetSession);
     }
+    const localMachineId = this.#config?.federation?.machineId;
+    const localMachineLabel = this.#config?.federation?.machineLabel ?? localMachineId;
     let conductor: SessionInfo | undefined;
     const workers: SessionInfo[] = [];
+    let localCount = 0;
     for (const session of this.#sessions.values()) {
       if (session.accountId !== accountId || session.projectId !== projectId) continue;
-      const info = { ...session.toInfo(), attachedClients: session.attachedClientCount };
+      localCount += 1;
+      const info: SessionInfo = {
+        ...session.toInfo(),
+        attachedClients: session.attachedClientCount,
+        ...(localMachineId ? { machineId: localMachineId, machineLabel: localMachineLabel } : {}),
+      };
       if (info.role === "conductor") conductor = info;
-      if (referenced.has(session.id)) workers.push(info);
+      if (referenced.has(session.id)) {
+        if (msg.scope !== "machine" || !msg.machineId || info.machineId === msg.machineId) {
+          workers.push(info);
+        }
+      }
+    }
+    if (this.#federationHub) {
+      for (const remote of this.#federationHub.listRemoteSessions(msg.scope === "machine" ? msg.machineId : undefined)) {
+        if (referenced.has(remote.id)) {
+          workers.push({
+            id: remote.id,
+            name: remote.name,
+            workdir: remote.workdir,
+            status: remote.status as SessionInfo["status"],
+            createdBy: "satellite",
+            createdAt: remote.createdAt,
+            attachedClients: remote.attachedClients,
+            role: remote.role,
+            providerId: remote.providerId,
+            machineId: remote.machineId,
+            machineLabel: remote.machineLabel,
+          });
+        }
+      }
     }
 
     // Watermark BEFORE registering: taken from the rows just read, so a task
@@ -9297,6 +9361,8 @@ mcpHub: this.#mcpHub,
     this.#fleetWatermarks.set(tenantKey(accountId, projectId), mark);
     this.#fleetSubscribers.set(client.id, { client, accountId, projectId });
 
+    const machines = this.#federationHub?.listMachineWires(localCount);
+
     return {
       type: "fleet.snapshot.result",
       requestId: msg.id,
@@ -9306,7 +9372,44 @@ mcpHub: this.#mcpHub,
         tasks: taskRows.map(toFleetTaskWire),
         events: eventRows.map(toFleetEventWire),
         agg: this.#fleetUsage(accountId, projectId),
+        ...(machines ? { machines } : {}),
       },
+    };
+  }
+
+  #federationList(
+    msg: Extract<ClientMessage, { type: "federation.list" }>,
+    auth: AuthContext,
+  ): DaemonMessage {
+    if (!hasScope(auth.scopes as string[], SCOPES.SESSION_LIST) && !hasScope(auth.scopes as string[], SCOPES.FLEET_READ)) {
+      return {
+        type: "response.error",
+        requestId: msg.id,
+        error: "Missing scope: session:list or fleet:read",
+        code: "forbidden",
+      };
+    }
+    const role = this.#config?.federation?.role ?? "standalone";
+    const machineId = this.#config?.federation?.machineId;
+    const localCount = this.#sessions.size;
+    const machines = this.#federationHub
+      ? this.#federationHub.listMachineWires(localCount)
+      : machineId
+        ? [{
+            id: machineId,
+            label: this.#config?.federation?.machineLabel ?? machineId,
+            role,
+            status: "live" as const,
+            lastSeenAt: Date.now(),
+            sessionCount: localCount,
+          }]
+        : [];
+    return {
+      type: "federation.list.result",
+      requestId: msg.id,
+      role,
+      ...(machineId ? { machineId } : {}),
+      machines,
     };
   }
 
@@ -9536,6 +9639,8 @@ mcpHub: this.#mcpHub,
       textWithheld: (ref) => this.#workstreamTextWithheld(ref),
       listSessions: (): FleetSessionView[] => {
         const views: FleetSessionView[] = [];
+        const localMachineId = this.#config?.federation?.machineId;
+        const localMachineLabel = this.#config?.federation?.machineLabel ?? localMachineId;
         for (const s of this.#sessions.values()) {
           if (s.accountId !== accountId || s.projectId !== projectId) continue;
           views.push({
@@ -9550,11 +9655,29 @@ mcpHub: this.#mcpHub,
             attachedClients: s.attachedClientCount,
             createdAt: s.createdAt,
             ...(s.workstream?.id ? { workstream: s.workstream.id } : {}),
+            ...(localMachineId ? { machineId: localMachineId, machineLabel: localMachineLabel } : {}),
           });
+        }
+        if (this.#federationHub) {
+          for (const remote of this.#federationHub.listRemoteSessions()) {
+            views.push(remote);
+          }
         }
         return views;
       },
       memory: this.#memory,
+      localMachineId: () => this.#config?.federation?.machineId,
+      ...(this.#federationHub
+        ? {
+            scatterRecall: (opts) =>
+              this.#federationHub!.scatterRecall({
+                query: opts.query,
+                limit: opts.limit,
+                ...(opts.machine ? { machineId: opts.machine } : {}),
+              }),
+            federatedMachineMap: () => this.#federationHub!.scatterMachineMap(),
+          }
+        : {}),
       audit: (action, detail) =>
         this.#store.audit(
           this.#identityManager?.conductorUri ?? `conductor:${accountId}/${projectId}`,
@@ -9592,14 +9715,17 @@ mcpHub: this.#mcpHub,
         }),
       interrupt: async (sessionId: string) => {
         const session = this.#sessions.get(sessionId);
-        if (
-          !session ||
-          session.accountId !== accountId ||
-          session.projectId !== projectId
-        ) {
-          throw new Error("target session no longer exists");
+        if (session) {
+          if (session.accountId !== accountId || session.projectId !== projectId) {
+            throw new Error("target session no longer exists");
+          }
+          await session.interrupt(this.#dispatchSystemAuth(accountId, projectId));
+          return;
         }
-        await session.interrupt(this.#dispatchSystemAuth(accountId, projectId));
+        if (this.#federationHub?.interruptRemoteSession(sessionId)) {
+          return;
+        }
+        throw new Error("target session no longer exists");
       },
       // Not an active loop's worktree: a dispatched worker there would edit
       // what the run verifies.
@@ -9698,6 +9824,8 @@ mcpHub: this.#mcpHub,
               goalIdFromCreatedBy(t.createdBy) !== undefined && this.#workstreamTextWithheld({ ...(t.workerSessionId ? { sessionId: t.workerSessionId } : t.targetSession ? { sessionId: t.targetSession } : {}) })
                 ? (t.resultDigest ? "(a closed workstream's result: not shared with the conductor)" : null)
                 : t.resultDigest,
+            ...(t.machineId ? { machineId: t.machineId } : {}),
+            ...(t.parked ? { parked: true } : {}),
           })),
     };
   }
@@ -9939,15 +10067,35 @@ mcpHub: this.#mcpHub,
         continue;
       }
       const info = session.toInfo();
+      const localMachineId = this.#config?.federation?.machineId;
+      const localMachineLabel = this.#config?.federation?.machineLabel ?? localMachineId;
       sessions.push({
         ...info,
         attachedClients: session.attachedClientCount,
+        ...(localMachineId ? { machineId: localMachineId, machineLabel: localMachineLabel } : {}),
         ...(piloted.has(session.id)
           ? { managedBy: "pipeline" as const }
           : routineRuns.has(session.id)
             ? { managedBy: "routine" as const }
             : {}),
       });
+    }
+    if (this.#federationHub) {
+      for (const remote of this.#federationHub.listRemoteSessions()) {
+        sessions.push({
+          id: remote.id,
+          name: remote.name,
+          workdir: remote.workdir,
+          status: remote.status as SessionInfo["status"],
+          createdBy: "satellite",
+          createdAt: remote.createdAt,
+          attachedClients: remote.attachedClients,
+          role: remote.role,
+          providerId: remote.providerId,
+          machineId: remote.machineId,
+          machineLabel: remote.machineLabel,
+        });
+      }
     }
 
     return { type: "session.list.result", requestId: msg.id, sessions };

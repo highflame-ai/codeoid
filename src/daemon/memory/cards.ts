@@ -39,6 +39,12 @@ export interface SessionCard {
   /** Embedding of the fuzzy fields (task + open threads). Filled in P1. */
   embedding?: Float32Array;
   embeddingModel?: string;
+  /** Federation machine id that produced this card (§6). */
+  machineId?: string;
+  /** Canonical git remote alias (e.g. "github.com/org/repo") for cross-machine join (§3, §6). */
+  gitAlias?: string;
+  /** Hybrid Logical Clock timestamp (§16.3). */
+  hlc?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -58,6 +64,10 @@ export interface Fact {
   createdAt: number;
   /** System time: when we superseded our belief (null = current belief). */
   expiredAt: number | null;
+  /** Federation machine id (§6). */
+  machineId?: string;
+  /** Hybrid Logical Clock timestamp (§16.3). */
+  hlc?: string;
 }
 
 interface CardRow {
@@ -72,6 +82,9 @@ interface CardRow {
   entities: string;
   embedding: Uint8Array | null;
   embedding_model: string | null;
+  machine_id: string | null;
+  git_alias: string | null;
+  hlc: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -86,6 +99,8 @@ interface FactRow {
   invalid_at: number | null;
   created_at: number;
   expired_at: number | null;
+  machine_id: string | null;
+  hlc: string | null;
 }
 
 export class SessionCardStore {
@@ -145,7 +160,26 @@ export class SessionCardStore {
         ON facts(subject, predicate, valid_at DESC);
       CREATE INDEX IF NOT EXISTS idx_facts_session
         ON facts(session_id, valid_at DESC);
+
+      CREATE TABLE IF NOT EXISTS machine_watermarks (
+        machine_id      TEXT PRIMARY KEY,
+        last_hlc        TEXT,
+        last_updated_at INTEGER NOT NULL DEFAULT 0
+      );
     `);
+
+    const cardCols = new Set(
+      (this.#db.prepare("SELECT name FROM pragma_table_info('session_cards')").all() as { name: string }[]).map((c) => c.name),
+    );
+    for (const [name, type] of [["machine_id", "TEXT"], ["git_alias", "TEXT"], ["hlc", "TEXT"]] as const) {
+      if (!cardCols.has(name)) this.#db.exec(`ALTER TABLE session_cards ADD COLUMN ${name} ${type}`);
+    }
+    const factCols = new Set(
+      (this.#db.prepare("SELECT name FROM pragma_table_info('facts')").all() as { name: string }[]).map((c) => c.name),
+    );
+    for (const [name, type] of [["machine_id", "TEXT"], ["hlc", "TEXT"]] as const) {
+      if (!factCols.has(name)) this.#db.exec(`ALTER TABLE facts ADD COLUMN ${name} ${type}`);
+    }
   }
 
   // ── Cards ───────────────────────────────────────────────────────────────
@@ -177,8 +211,8 @@ export class SessionCardStore {
         .prepare(
           `INSERT INTO session_cards (
              session_id, workspace_id, repo, branch, task, state, last_action,
-             open_threads, entities, embedding, embedding_model, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             open_threads, entities, embedding, embedding_model, machine_id, git_alias, hlc, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(session_id) DO UPDATE SET
              workspace_id = excluded.workspace_id,
              repo = excluded.repo,
@@ -188,8 +222,11 @@ export class SessionCardStore {
              last_action = excluded.last_action,
              open_threads = excluded.open_threads,
              entities = excluded.entities,
-             embedding = excluded.embedding,
-             embedding_model = excluded.embedding_model,
+             embedding = COALESCE(excluded.embedding, session_cards.embedding),
+             embedding_model = COALESCE(excluded.embedding_model, session_cards.embedding_model),
+             machine_id = COALESCE(excluded.machine_id, session_cards.machine_id),
+             git_alias = COALESCE(excluded.git_alias, session_cards.git_alias),
+             hlc = COALESCE(excluded.hlc, session_cards.hlc),
              updated_at = excluded.updated_at`,
         )
         .run(
@@ -204,6 +241,9 @@ export class SessionCardStore {
           JSON.stringify(card.entities ?? []),
           embeddingBuf,
           card.embeddingModel ?? null,
+          card.machineId ?? null,
+          card.gitAlias ?? null,
+          card.hlc ?? null,
           createdAt,
           now,
         );
@@ -259,6 +299,91 @@ export class SessionCardStore {
       .all(sanitized, limit) as Array<{ sessionId: string; bm25: number }>;
   }
 
+  /** List cards updated after `sinceUpdatedAt` (watermarked resync, §15 Q2). */
+  listCardsSince(sinceUpdatedAt: number, limit = 200): SessionCard[] {
+    const rows = this.#db
+      .prepare(
+        "SELECT * FROM session_cards WHERE updated_at > ? ORDER BY updated_at ASC LIMIT ?",
+      )
+      .all(sinceUpdatedAt, limit) as CardRow[];
+    return rows.map(rowToCard);
+  }
+
+  /** Filter cards by optional machineId and/or gitAlias (§6 cross-machine queries). */
+  listCardsFiltered(filter: { machineId?: string; gitAlias?: string; limit?: number }): SessionCard[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter.machineId) {
+      clauses.push("machine_id = ?");
+      params.push(filter.machineId);
+    }
+    if (filter.gitAlias) {
+      clauses.push("git_alias = ?");
+      params.push(filter.gitAlias);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = filter.limit ?? 50;
+    params.push(limit);
+    const rows = this.#db
+      .prepare(`SELECT * FROM session_cards ${where} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params) as CardRow[];
+    return rows.map(rowToCard);
+  }
+
+  /** List facts created after `sinceCreatedAt` for watermarked resync. */
+  listFactsSince(sinceCreatedAt: number, limit = 500): Fact[] {
+    const rows = this.#db
+      .prepare("SELECT * FROM facts WHERE created_at > ? ORDER BY created_at ASC LIMIT ?")
+      .all(sinceCreatedAt, limit) as FactRow[];
+    return rows.map(rowToFact);
+  }
+
+  /** Mirror a fact replicated from a satellite onto the hub store idempotently. */
+  upsertMirroredFact(fact: Fact): void {
+    this.#db
+      .prepare(
+        `INSERT INTO facts
+           (id, session_id, subject, predicate, object, valid_at, invalid_at, created_at, expired_at, machine_id, hlc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           invalid_at = COALESCE(excluded.invalid_at, facts.invalid_at),
+           expired_at = COALESCE(excluded.expired_at, facts.expired_at),
+           hlc = COALESCE(excluded.hlc, facts.hlc)`,
+      )
+      .run(
+        fact.id,
+        fact.sessionId,
+        fact.subject,
+        fact.predicate,
+        fact.object,
+        fact.validAt,
+        fact.invalidAt,
+        fact.createdAt,
+        fact.expiredAt,
+        fact.machineId ?? null,
+        fact.hlc ?? null,
+      );
+  }
+
+  getMachineWatermark(machineId: string): { lastHlc: string | null; lastUpdatedAt: number } {
+    const row = this.#db
+      .prepare("SELECT last_hlc, last_updated_at FROM machine_watermarks WHERE machine_id = ?")
+      .get(machineId) as { last_hlc: string | null; last_updated_at: number } | undefined;
+    return row ? { lastHlc: row.last_hlc, lastUpdatedAt: row.last_updated_at } : { lastHlc: null, lastUpdatedAt: 0 };
+  }
+
+  setMachineWatermark(machineId: string, lastUpdatedAt: number, lastHlc?: string | null): void {
+    this.#db
+      .prepare(
+        `INSERT INTO machine_watermarks (machine_id, last_hlc, last_updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(machine_id) DO UPDATE SET
+           last_hlc = COALESCE(excluded.last_hlc, machine_watermarks.last_hlc),
+           last_updated_at = MAX(machine_watermarks.last_updated_at, excluded.last_updated_at)`,
+      )
+      .run(machineId, lastHlc ?? null, lastUpdatedAt);
+  }
+
   // ── Bi-temporal facts ─────────────────────────────────────────────────────
 
   /**
@@ -277,6 +402,8 @@ export class SessionCardStore {
     object: string;
     validAt?: number;
     now?: number;
+    machineId?: string;
+    hlc?: string;
   }): Fact {
     const now = input.now ?? Date.now();
     const validAt = input.validAt ?? now;
@@ -317,8 +444,8 @@ export class SessionCardStore {
       this.#db
         .prepare(
           `INSERT INTO facts
-             (id, session_id, subject, predicate, object, valid_at, invalid_at, created_at, expired_at)
-           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+             (id, session_id, subject, predicate, object, valid_at, invalid_at, created_at, expired_at, machine_id, hlc)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)`,
         )
         .run(
           id,
@@ -328,6 +455,8 @@ export class SessionCardStore {
           input.object,
           validAt,
           now,
+          input.machineId ?? null,
+          input.hlc ?? null,
         );
 
       return {
@@ -340,6 +469,8 @@ export class SessionCardStore {
         invalidAt: null,
         createdAt: now,
         expiredAt: null,
+        ...(input.machineId ? { machineId: input.machineId } : {}),
+        ...(input.hlc ? { hlc: input.hlc } : {}),
       };
     })();
   }
@@ -424,6 +555,9 @@ function rowToCard(row: CardRow): SessionCard {
     entities: safeJsonArray(row.entities),
     embedding: row.embedding ? uint8ToFloat32(row.embedding) : undefined,
     embeddingModel: row.embedding_model ?? undefined,
+    ...(row.machine_id ? { machineId: row.machine_id } : {}),
+    ...(row.git_alias ? { gitAlias: row.git_alias } : {}),
+    ...(row.hlc ? { hlc: row.hlc } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -440,6 +574,8 @@ function rowToFact(row: FactRow): Fact {
     invalidAt: row.invalid_at,
     createdAt: row.created_at,
     expiredAt: row.expired_at,
+    ...(row.machine_id ? { machineId: row.machine_id } : {}),
+    ...(row.hlc ? { hlc: row.hlc } : {}),
   };
 }
 

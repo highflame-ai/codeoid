@@ -58,6 +58,8 @@ import { createHookBus } from "./hooks/bus.js";
 import { stopOpencodeServers } from "./providers/opencode/server.js";
 import type { CodeoidConfig, McpControlConfig } from "../config.js";
 import { CAPABILITIES, PROTOCOL_VERSION, type AuthContext, type DaemonMessage } from "../protocol/types.js";
+import { hasScope, SCOPES } from "../protocol/scopes.js";
+import { FederationHub } from "./federation/hub.js";
 import { parseAuthMsg, parseClientMessage } from "@highflame/codeoid-protocol/schemas";
 import type { AttachedClient } from "./session.js";
 import type { Frontend, FrontendContext } from "../frontends/types.js";
@@ -104,6 +106,8 @@ type SocketData = {
   capabilities?: string[];
   /** Set by the close handler — an auth still verifying must not register a dead socket. */
   closed?: boolean;
+  /** `"federation"` for `/federation` satellite links; `"client"` (default) for normal clients. */
+  kind?: "client" | "federation";
 };
 
 // ── Token-proxy guards ──────────────────────────────────────────────────────
@@ -260,6 +264,12 @@ export class DaemonServer {
   #mcpOAuth: McpOAuthServer | null = null;
   /** `mcpControl.oauth.clientIpHeader`: where a local proxy puts the caller's address. */
   #mcpOAuthIpHeader: string | undefined;
+  /** Federation hub — null unless ZeroID mode + `federation.role === "hub"`. */
+  #federationHub: FederationHub | null = null;
+
+  get federationHub(): FederationHub | null {
+    return this.#federationHub;
+  }
 
   constructor(config: DaemonConfig) {
     this.#config = config;
@@ -279,6 +289,16 @@ export class DaemonServer {
     this.#store = new Store(config.dbPath);
     this.#transcriptStore = new TranscriptStore(config.transcriptDir);
     this.#shutdown = new ShutdownManager();
+
+    // Federation requires ZeroID mode (§13.1): local mode cannot act as a
+    // hub or satellite, refused once at construction.
+    const fed = config.fullConfig?.federation;
+    if (config.localMode && fed && (fed.role === "hub" || fed.role === "satellite" || fed.upstream)) {
+      throw new Error(
+        "Federation requires ZeroID auth (run `codeoid login` and start without `--local`). " +
+        "Local mode cannot act as a federation hub or satellite (docs/federation-design.md §13.1).",
+      );
+    }
 
     // The auth posture is chosen exactly once, here. Every enforcement site
     // downstream reads the resulting AuthContext and never learns which issuer
@@ -386,6 +406,19 @@ export class DaemonServer {
         ...(this.#secretService ? { secretService: this.#secretService } : {}),
       },
     );
+
+    if (!config.localMode && fed?.role === "hub") {
+      this.#federationHub = new FederationHub(this.#store, {
+        machineId: fed.machineId ?? "hub",
+        machineLabel: fed.machineLabel ?? fed.machineId ?? "hub",
+        staleGraceMs: fed.staleGraceMs,
+        offlineGraceMs: fed.offlineGraceMs,
+        recallTimeoutMs: fed.recallTimeoutMs,
+        capabilities: fed.capabilities,
+      });
+      this.#manager.setFederationHub(this.#federationHub);
+      console.log(`[codeoid] federation: hub enabled (machineId=${this.#federationHub.machineId})`);
+    }
 
     const control = config.mcpControl ?? config.fullConfig?.mcpControl;
     if (control?.enabled) {
@@ -717,8 +750,34 @@ export class DaemonServer {
 
         // WebSocket upgrade
         if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+          if (url.pathname === "/federation") {
+            const hub = self.#federationHub;
+            if (!hub) return new Response("Federation hub not enabled", { status: 404 });
+            const authHeader = req.headers.get("authorization") ?? "";
+            const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+            if (!token) return new Response("Missing Bearer token", { status: 401 });
+            try {
+              const auth = await self.#verifier.verify(token);
+              if (!hasScope(auth.scopes as string[], SCOPES.FLEET_REPLICATE)) {
+                return new Response("Missing scope: fleet:replicate", { status: 403 });
+              }
+              const success = server.upgrade(req, {
+                data: {
+                  clientId: randomUUID(),
+                  authenticated: true,
+                  auth,
+                  kind: "federation",
+                } satisfies SocketData,
+              });
+              return success
+                ? undefined
+                : new Response("WebSocket upgrade failed", { status: 500 });
+            } catch {
+              return new Response("Invalid token", { status: 401 });
+            }
+          }
           const success = server.upgrade(req, {
-            data: { clientId: randomUUID(), authenticated: false, auth: null } satisfies SocketData,
+            data: { clientId: randomUUID(), authenticated: false, auth: null, kind: "client" } satisfies SocketData,
           });
           return success
             ? undefined
@@ -944,6 +1003,7 @@ export class DaemonServer {
         open(ws) {
           // Auth timeout — client must authenticate within 10 seconds
           const data = ws.data as SocketData;
+          if (data.kind === "federation") return;
           data.authTimer = setTimeout(() => {
             if (!data.authenticated) {
               ws.close(4001, "Authentication timeout");
@@ -953,6 +1013,14 @@ export class DaemonServer {
 
         async message(ws, rawMessage) {
           const data = ws.data as SocketData;
+          if (data.kind === "federation") {
+            const raw = typeof rawMessage === "string" ? rawMessage : new TextDecoder().decode(rawMessage);
+            self.#federationHub?.handleMessage(ws, raw, {
+              sub: data.auth?.sub ?? "unknown",
+              trustLevel: "L1",
+            });
+            return;
+          }
           let parsed: Record<string, unknown>;
 
           try {
@@ -1105,6 +1173,10 @@ export class DaemonServer {
 
         close(ws) {
           const data = ws.data as SocketData;
+          if (data.kind === "federation") {
+            self.#federationHub?.handleDisconnect(ws);
+            return;
+          }
           if (data.authTimer) clearTimeout(data.authTimer);
           // Unblock any in-flight replay flush so its stream loop can observe
           // the detach and stop instead of awaiting a drain that never comes.
@@ -1149,6 +1221,7 @@ export class DaemonServer {
     this.#manager.startPipelines();
     // After resume: boot recovery closes runs a previous process left in flight.
     this.#manager.startRoutines();
+    this.#federationHub?.startLivenessSweep();
     this.#ready = true;
 
     // Start all registered frontends
@@ -1173,6 +1246,7 @@ export class DaemonServer {
   }
 
   async stop(): Promise<void> {
+    this.#federationHub?.stop();
     await this.#shutdown.shutdown("manual");
   }
 

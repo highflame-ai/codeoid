@@ -304,6 +304,7 @@ const samples: { [T in ClientTypes]: Extract<ClientMessage, { type: T }> } = {
   "push.unregister": { type: "push.unregister", id: "r45", token: "ExponentPushToken[abc]" },
   "fleet.subscribe": { type: "fleet.subscribe", id: "r46", scope: "tenant" },
   "fleet.unsubscribe": { type: "fleet.unsubscribe", id: "r47" },
+  "federation.list": { type: "federation.list", id: "r48" },
 };
 
 describe("fidelity — valid samples round-trip unchanged", () => {

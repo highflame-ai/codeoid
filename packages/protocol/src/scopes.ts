@@ -44,6 +44,12 @@ export const SCOPES = {
    * session enumeration a watcher already gets.
    */
   FLEET_READ: "fleet:read",
+  /**
+   * Replicate satellite state (session status, cards, facts, recall responses,
+   * and dispatch claims) to/from the federation hub (federation-design.md §13.2).
+   * Held by satellite ZeroID identities.
+   */
+  FLEET_REPLICATE: "fleet:replicate",
   /** Read files and list directories under a session's workdir */
   FS_READ: "fs:read",
   /** Read the settings manifest + current (non-secret) daemon configuration */
