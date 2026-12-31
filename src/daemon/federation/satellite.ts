@@ -9,10 +9,13 @@
  * Note: Satellites NEVER run a conductor (§9, §15 Q7).
  */
 
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { HlcClock } from "../hlc.js";
 import type { SessionCardStore } from "../memory/cards.js";
 import type { MachineCapabilitiesWire } from "../../protocol/types.js";
 import {
+  FEDERATION_LIMITS,
   hubOutboundSchema,
   type DispatchAssignMsg,
   type FleetSessionView,
@@ -60,12 +63,9 @@ export interface SatelliteCallbacks {
    */
   admitDispatch(input: DispatchInput): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Run an admitted assignment; `onStarted` once its worker session exists. */
-  executeDispatch(input: DispatchInput, hooks: { onStarted(workerSessionId: string): void }): Promise<{
-    status: "done" | "failed" | "blocked";
-    workerSessionId?: string;
-    resultDigest?: string;
-    error?: string;
-  }>;
+  executeDispatch(input: DispatchInput, hooks: { onStarted(workerSessionId: string): void }): Promise<DispatchResult>;
+  /** The hub acknowledged a task's final report: nothing more is owed for it. */
+  onReportAcked?(taskId: string, generation: number): void;
   interruptSession(sessionId: string): Promise<void>;
   buildMachineMap(): Promise<{
     workspaces: MachineMapWorkspace[];
@@ -83,7 +83,28 @@ export interface FederationSatelliteConfig {
   capabilities?: MachineCapabilitiesWire;
   /** Returns a fresh ZeroID token with `fleet:replicate` scope. */
   getToken: () => Promise<string> | string;
+  /**
+   * `federation.allowInsecureUpstream`: also dial plain `ws://` to a hub on a
+   * private network (a VPN or tailnet address or name). Never to a public one.
+   */
+  allowInsecure?: boolean;
+  /** Called with each state the link enters, for the daemon's log. */
+  onLink?: (state: "connected" | "disconnected" | "refused", detail?: string) => void;
 }
+
+/** What a finished assignment reports. */
+export interface DispatchResult {
+  status: "done" | "failed" | "blocked";
+  workerSessionId?: string;
+  resultDigest?: string;
+  error?: string;
+}
+
+/** Assignments a satellite holds at once (running, or finished with the report unacknowledged): past it, refused. */
+export const MAX_HELD_ASSIGNMENTS = 200;
+
+/** How long before its token's expiry a link asks for it to be renewed. */
+const REAUTH_LEAD_MS = 60_000;
 
 export class FederationSatellite {
   #config: FederationSatelliteConfig;
@@ -95,6 +116,7 @@ export class FederationSatellite {
   #stopped = false;
   #heartbeatTimer?: ReturnType<typeof setInterval>;
   #reconnectTimer?: ReturnType<typeof setTimeout>;
+  #reauthTimer?: ReturnType<typeof setTimeout>;
   #reconnectAttempt = 0;
   /** Assignments running here, by task id (an assign repeated for one is not run twice). */
   #running = new Map<string, { generation: number; workerSessionId?: string }>();
@@ -111,7 +133,7 @@ export class FederationSatellite {
     cards?: SessionCardStore,
   ) {
     // Refused at construction, not retried forever: a cleartext upstream is a config error.
-    federationUrl(config.upstreamUrl);
+    federationUrl(config.upstreamUrl, config.allowInsecure);
     this.#config = config;
     this.#callbacks = callbacks;
     this.#cards = cards;
@@ -142,6 +164,10 @@ export class FederationSatellite {
       clearTimeout(this.#reconnectTimer);
       this.#reconnectTimer = undefined;
     }
+    if (this.#reauthTimer) {
+      clearTimeout(this.#reauthTimer);
+      this.#reauthTimer = undefined;
+    }
     if (this.#ws) {
       try {
         this.#ws.close();
@@ -150,6 +176,23 @@ export class FederationSatellite {
       }
       this.#ws = null;
     }
+  }
+
+  /**
+   * Work that outlived a daemon restart, handed back before `start()`: an
+   * assignment still running here (its report follows `done`), or one that
+   * finished with its report not yet acknowledged. Both are named in the next
+   * reconcile, so the hub neither re-runs the first nor forgets the second.
+   */
+  adoptRunning(ref: { taskId: string; generation: number; workerSessionId?: string }, done: Promise<DispatchResult>): void {
+    if (this.#running.has(ref.taskId) || this.#outbox.has(ref.taskId)) return;
+    this.#running.set(ref.taskId, { generation: ref.generation, ...(ref.workerSessionId ? { workerSessionId: ref.workerSessionId } : {}) });
+    void this.#finish(ref.taskId, ref.generation, done);
+  }
+
+  adoptReport(ref: { taskId: string; generation: number }, result: DispatchResult): void {
+    if (this.#running.has(ref.taskId) || this.#outbox.has(ref.taskId)) return;
+    this.#outbox.set(ref.taskId, this.#reportOf(ref.taskId, ref.generation, result));
   }
 
   /** Push updated local session state upstream immediately. */
@@ -239,10 +282,11 @@ export class FederationSatellite {
   async #connect(): Promise<void> {
     if (this.#stopped) return;
     try {
-      const url = federationUrl(this.#config.upstreamUrl);
+      const url = await dialUrl(federationUrl(this.#config.upstreamUrl, this.#config.allowInsecure));
       const token = await this.#config.getToken();
       // A stop while the token was fetched opens nothing.
       if (this.#stopped) return;
+      this.#scheduleReauth(token);
 
       const ws = new WebSocket(url.toString(), {
         headers: {
@@ -262,19 +306,59 @@ export class FederationSatellite {
         void this.#handleHubMessage(data);
       });
 
-      ws.addEventListener("close", () => {
+      ws.addEventListener("close", (ev) => {
+        // Not this link's close: a stale socket's must not drop its successor.
+        if (this.#ws !== ws) return;
+        const refused = ev.code === 4003 || ev.code === 1002;
+        this.#config.onLink?.(refused ? "refused" : "disconnected", ev.reason || (this.#connected ? undefined : "the hub did not accept the connection"));
         this.#onClose();
       });
 
       ws.addEventListener("error", () => {
         // close event will trigger reconnect
       });
-    } catch {
+    } catch (err) {
+      this.#config.onLink?.("disconnected", err instanceof Error ? err.message : String(err));
       this.#scheduleReconnect();
     }
   }
 
+  /**
+   * Renew the link's token a minute before it expires (`federation.reauth`),
+   * so a long-lived link isn't closed and re-made at every expiry. A renewal
+   * the hub refuses changes nothing: the link closes at expiry and is re-dialled.
+   */
+  #scheduleReauth(token: string): void {
+    if (this.#reauthTimer) clearTimeout(this.#reauthTimer);
+    this.#reauthTimer = undefined;
+    const exp = jwtExpMs(token);
+    if (exp === undefined) return;
+    const wait = Math.max(5_000, exp - Date.now() - REAUTH_LEAD_MS);
+    // Past a timer's range the link will have been re-made long before.
+    if (wait > 2 ** 31 - 1) return;
+    this.#reauthTimer = setTimeout(() => {
+      this.#reauthTimer = undefined;
+      void this.#reauth();
+    }, wait);
+    this.#reauthTimer.unref?.();
+  }
+
+  async #reauth(): Promise<void> {
+    if (this.#stopped) return;
+    try {
+      const token = await this.#config.getToken();
+      if (this.#stopped) return;
+      if (this.#connected) {
+        this.#send({ type: "federation.reauth", machineId: this.#config.machineId, hlc: this.#hlc.now(), token });
+      }
+      this.#scheduleReauth(token);
+    } catch {
+      // The link closes at expiry and the reconnect fetches a token again.
+    }
+  }
+
   #onOpen(): void {
+    this.#config.onLink?.("connected");
     this.#send({
       type: "federation.hello",
       machineId: this.#config.machineId,
@@ -395,7 +479,10 @@ export class FederationSatellite {
 
       case "federation.dispatch.complete.ack": {
         const held = this.#outbox.get(msg.taskId);
-        if (held && held.generation === msg.generation) this.#outbox.delete(msg.taskId);
+        if (held && held.generation === msg.generation) {
+          this.#outbox.delete(msg.taskId);
+          this.#callbacks.onReportAcked?.(msg.taskId, msg.generation);
+        }
         break;
       }
 
@@ -436,6 +523,11 @@ export class FederationSatellite {
       if (prior.generation === msg.generation) ack(true, prior.workerSessionId ? { workerSessionId: prior.workerSessionId } : {});
       return;
     }
+    // Bounded: one link can't fill this daemon's queue (each prompt may be large).
+    if (this.#running.size + this.#outbox.size >= MAX_HELD_ASSIGNMENTS) {
+      ack(false, { error: "this machine holds too many assignments already" });
+      return;
+    }
     // Reserved before the first await: a repeat arriving meanwhile finds it.
     const entry: { generation: number; workerSessionId?: string } = { generation: msg.generation };
     this.#running.set(msg.taskId, entry);
@@ -451,40 +543,48 @@ export class FederationSatellite {
       return;
     }
     ack(true);
-    let report: Extract<SatelliteInboundMsg, { type: "federation.dispatch.complete" }>;
+    await this.#finish(
+      msg.taskId,
+      msg.generation,
+      // Started inside the chain: a throw before its first await is a failed run too.
+      Promise.resolve().then(() =>
+        this.#callbacks.executeDispatch(input, {
+          onStarted: (workerSessionId) => {
+            entry.workerSessionId = workerSessionId;
+            ack(true, { workerSessionId });
+          },
+        }),
+      ),
+    );
+  }
+
+  /** Wait for a running assignment, then hold its report until the hub acknowledges it. */
+  async #finish(taskId: string, generation: number, done: Promise<DispatchResult>): Promise<void> {
+    let result: DispatchResult;
     try {
-      const result = await this.#callbacks.executeDispatch(input, {
-        onStarted: (workerSessionId) => {
-          entry.workerSessionId = workerSessionId;
-          ack(true, { workerSessionId });
-        },
-      });
-      report = {
-        type: "federation.dispatch.complete",
-        taskId: msg.taskId,
-        machineId: this.#config.machineId,
-        generation: msg.generation,
-        status: result.status,
-        ...(result.resultDigest ? { resultDigest: result.resultDigest } : {}),
-        ...(result.error ? { error: result.error } : {}),
-        ...(result.workerSessionId ? { workerSessionId: result.workerSessionId } : {}),
-        hlc: this.#hlc.now(),
-      };
+      result = await done;
     } catch (err) {
-      report = {
-        type: "federation.dispatch.complete",
-        taskId: msg.taskId,
-        machineId: this.#config.machineId,
-        generation: msg.generation,
-        status: "failed",
-        error: err instanceof Error ? err.message : String(err),
-        hlc: this.#hlc.now(),
-      };
+      result = { status: "failed", error: err instanceof Error ? err.message : String(err) };
     }
+    const report = this.#reportOf(taskId, generation, result);
     // Held until the hub acknowledges it, then sent (now, or after the next reconcile).
-    this.#outbox.set(msg.taskId, report);
-    this.#running.delete(msg.taskId);
+    this.#outbox.set(taskId, report);
+    this.#running.delete(taskId);
     if (this.#connected) this.#send(report);
+  }
+
+  #reportOf(taskId: string, generation: number, result: DispatchResult): Extract<SatelliteInboundMsg, { type: "federation.dispatch.complete" }> {
+    return {
+      type: "federation.dispatch.complete",
+      taskId,
+      machineId: this.#config.machineId,
+      generation,
+      status: result.status,
+      ...(result.resultDigest ? { resultDigest: result.resultDigest.slice(0, FEDERATION_LIMITS.TEXT) } : {}),
+      ...(result.error ? { error: result.error.slice(0, FEDERATION_LIMITS.TEXT) } : {}),
+      ...(result.workerSessionId ? { workerSessionId: result.workerSessionId } : {}),
+      hlc: this.#hlc.now(),
+    };
   }
 
   /** Tasks this satellite holds, with their generations; `withReports`: those whose report isn't acknowledged too. */
@@ -510,17 +610,83 @@ export class FederationSatellite {
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
+/** A token's `exp` in epoch ms, read without verifying it (it is this daemon's own, fresh from the issuer). */
+export function jwtExpMs(token: string): number | undefined {
+  try {
+    const seg = token.split(".")[1];
+    if (!seg) return undefined;
+    const claims = JSON.parse(Buffer.from(seg, "base64url").toString("utf8")) as { exp?: unknown };
+    return typeof claims.exp === "number" && claims.exp > 0 ? claims.exp * 1000 : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a host is on a private network: a loopback, RFC 1918, CGNAT
+ * (100.64/10: a tailnet's), link-local or unique-local address, or a name
+ * that can only resolve inside one (`.ts.net`, `.local`, `.lan`, `.internal`,
+ * `.home.arpa`, or a bare single-label name). Any other name or address is public.
+ */
+export function isPrivateHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (LOOPBACK.has(h)) return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if ([a, b, Number(v4[3]), Number(v4[4])].some((n) => n > 255)) return false;
+    return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (h.includes(":")) {
+    // fc00::/7 (unique local, a tailnet's fd7a:…) and fe80::/10 (link-local).
+    return /^f[cd][0-9a-f]{2}:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h);
+  }
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(h)) return false;
+  // All digits and dots that didn't parse above is no name.
+  if (/^[0-9.]+$/.test(h)) return false;
+  if (!h.includes(".")) return true;
+  return [".ts.net", ".local", ".lan", ".internal", ".home.arpa"].some((suffix) => h.endsWith(suffix));
+}
+
 /**
  * The hub's `/federation` URL. The link carries a bearer token and dispatch
  * prompts, so it must be TLS (`https:`/`wss:`); plain `http:`/`ws:` is
- * allowed only to a loopback hub.
+ * allowed to a loopback hub, and with `allowInsecure`
+ * (`federation.allowInsecureUpstream`) to a hub on a private network, where
+ * the VPN or tailnet is what encrypts it.
  */
-export function federationUrl(upstream: string): URL {
+export function federationUrl(upstream: string, allowInsecure = false): URL {
   const url = new URL("/federation", upstream);
+  if (url.username || url.password) throw new Error("federation.upstream must not carry a username or password");
   if (url.protocol === "https:") url.protocol = "wss:";
   else if (url.protocol === "http:") url.protocol = "ws:";
-  if (url.protocol !== "wss:" && !(url.protocol === "ws:" && LOOPBACK.has(url.hostname))) {
-    throw new Error(`federation.upstream must be https:// or wss:// (plain only to a loopback hub): ${url.protocol}//${url.host}`);
-  }
-  return url;
+  if (url.protocol === "wss:") return url;
+  if (url.protocol === "ws:" && (LOOPBACK.has(url.hostname) || (allowInsecure && isPrivateHost(url.hostname)))) return url;
+  throw new Error(
+    url.protocol === "ws:" && isPrivateHost(url.hostname)
+      ? `federation.upstream is plain ${url.protocol}//${url.host}: use https:// or wss://, or set federation.allowInsecureUpstream for a hub reached over a VPN or tailnet`
+      : `federation.upstream must be https:// or wss:// (plain only to a loopback hub, or with federation.allowInsecureUpstream to a private-network one): ${url.protocol}//${url.host}`,
+  );
+}
+
+/**
+ * The URL a link is dialled at. A plain `ws://` hub named by host name is
+ * resolved here and dialled by address: the name's spelling says nothing of
+ * where it leads, and the link's token must not go in cleartext to a public
+ * address a resolver handed back. Every address must be private.
+ */
+export async function dialUrl(url: URL, resolve: (host: string) => Promise<string[]> = lookupAll): Promise<URL> {
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (url.protocol !== "ws:" || isIP(host) !== 0 || host === "localhost") return url;
+  const addresses = await resolve(host);
+  if (addresses.length === 0) throw new Error(`federation.upstream: ${host} did not resolve`);
+  const pub = addresses.find((a) => !isPrivateHost(a));
+  if (pub) throw new Error(`federation.upstream: ${host} resolves to ${pub}, which is not on a private network: use https://`);
+  const dialled = new URL(url.toString());
+  dialled.hostname = isIP(addresses[0]!) === 6 ? `[${addresses[0]}]` : addresses[0]!;
+  return dialled;
+}
+
+async function lookupAll(host: string): Promise<string[]> {
+  return (await lookup(host, { all: true })).map((a) => a.address);
 }

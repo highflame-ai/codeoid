@@ -42,7 +42,8 @@ import {
 import type { HookBus } from "./hooks/bus.js";
 import type { Store } from "./store.js";
 import type { FederationHub } from "./federation/hub.js";
-import type { FederatedSessionRecord } from "./federation/types.js";
+import type { FederatedSessionRecord, FederationTenant } from "./federation/types.js";
+import type { SatelliteHost, SatelliteHostDeps } from "./federation/satellite-host.js";
 import { createPushTransport, PushService } from "./push/index.js";
 import { hasScope, SCOPES } from "../protocol/scopes.js";
 import { applyPatches, getManifest, getSnapshot, previewPatches, readMcpServerEntry, readDotEnvValueSet, writeConfigBlock, writeCredentialValue, writeMcpServerEntry, writeWorktreeTrust } from "./settings/store.js";
@@ -115,6 +116,7 @@ import {
   type FleetDispatchDeps,
   type FleetSessionView,
   type FleetTaskView,
+  probeGitState,
 } from "./fleet.js";
 import {
   Dispatcher,
@@ -758,6 +760,7 @@ export class SessionManager {
       return;
     }
     this.#dispatcher.onSessionStatus(sessionId, status);
+    this.#satelliteHost?.sessionsChanged();
     this.#routines?.onSessionStatus(sessionId);
     this.#loops?.workerStatusChanged(sessionId, status as Parameters<LoopService["workerStatusChanged"]>[1]);
     // Content-blind push: a session that just blocked on approval alerts its
@@ -8916,6 +8919,11 @@ mcpHub: this.#mcpHub,
             `target session ${task.targetSession ?? "?"} no longer exists`,
           );
         }
+        // A hub's send: judged again now (the session may have changed since it was admitted).
+        if (task.originTaskId) {
+          const problem = this.#federatedSendProblem(target);
+          if (problem) throw new NonRetryableDispatchError(problem);
+        }
         // A loop's worker has one driver, its run (§5).
         if (this.#loops?.runOfWorker(target.id)) {
           throw new NonRetryableDispatchError(
@@ -8975,6 +8983,10 @@ mcpHub: this.#mcpHub,
           if (!h.ok) throw new NonRetryableDispatchError(`workstream: ${h.error}`);
           home = h.binding;
         } else home = this.#workstreamForFolder(workdir, this.#dispatchSenderAuth(task));
+        if (task.originTaskId) {
+          const closed = this.#federatedHomeProblem(home);
+          if (closed) throw new NonRetryableDispatchError(closed);
+        }
         const budget = this.#dispatcher.config.workerToolBudget;
         const session = new Session({
           ...this.#workstreamOpts(home),
@@ -9195,6 +9207,7 @@ mcpHub: this.#mcpHub,
 
       onBoardChange: (): void => {
         this.#flushFleetDeltas();
+        this.#satelliteHost?.boardChanged();
       },
     };
   }
@@ -9434,6 +9447,128 @@ mcpHub: this.#mcpHub,
       ...(machineId ? { machineId } : {}),
       machines,
     };
+  }
+
+  /** Set by the daemon when running as a federation satellite: it hears session and board changes. */
+  #satelliteHost?: SatelliteHost;
+  setFederationSatelliteHost(host: SatelliteHost): void {
+    this.#satelliteHost = host;
+  }
+
+  /**
+   * What a satellite's link reaches of this daemon (federation/satellite-host.ts).
+   * `tenant` is the link token's: every answer is for that tenant alone.
+   */
+  federationSatelliteDeps(tenant: () => FederationTenant | null): SatelliteHostDeps {
+    const inTenant = (s: Session, t: FederationTenant) => s.accountId === t.accountId && s.projectId === t.projectId;
+    return {
+      tenant,
+      listSessions: (t) => {
+        const views: FleetSessionView[] = [];
+        for (const s of this.#sessions.values()) {
+          if (!inTenant(s, t)) continue;
+          views.push({
+            id: s.id,
+            name: s.name,
+            workdir: s.workdir,
+            workspaceId: s.workspaceId,
+            status: s.status,
+            role: s.role,
+            providerId: s.providerId,
+            model: s.toInfo().model,
+            attachedClients: s.attachedClientCount,
+            createdAt: s.createdAt,
+            ...(s.workstream?.id ? { workstream: s.workstream.id } : {}),
+          });
+        }
+        return views;
+      },
+      textWithheld: (ref) => this.#workstreamTextWithheld(ref),
+      ...(this.#memory
+        ? { recall: (q) => this.#memory!.recallGlobal({ query: q.query, tenant: q.tenant, limit: q.limit }) }
+        : {}),
+      dispatchEnabled: this.#config?.dispatch?.enabled !== false,
+      admissionProblem: async (input, t) => {
+        if (input.kind === "send") {
+          const target = input.targetSession ? this.#sessions.get(input.targetSession) : undefined;
+          if (!target || !inTenant(target, t)) return `no session ${input.targetSession ?? "(none)"} on this machine`;
+          return this.#federatedSendProblem(target);
+        }
+        const workdir = input.workdir ? normalizeWorkdir(input.workdir) : null;
+        if (!workdir) return `workdir not usable on this machine: ${input.workdir ?? "(none)"}`;
+        const looped = this.#loopWorktreeProblem(workdir);
+        if (looped) return looped;
+        if (input.provider && !this.#providers.has(input.provider)) {
+          return `provider "${input.provider}" is not registered on this machine (available: ${this.#providers.ids().join(", ")})`;
+        }
+        // Judged by this machine's own workstreams. A confirmation given on the hub's card doesn't travel.
+        if (input.workstream || this.#workstreams.configured) {
+          const home = this.#fleetSpawnHome(workdir, input.workstream, false, t);
+          if (!home.ok) return `workstream: ${home.error}`;
+          const closed = this.#federatedHomeProblem(home.binding);
+          if (closed) return closed;
+        }
+        // The worker runs unattended: only inside a sandbox that is enforced here (#448).
+        return await this.#unattendedSandboxRefusal(input.provider ?? this.#providers.defaultId, undefined);
+      },
+      enqueue: (input, t) =>
+        this.#dispatcher.enqueue({
+          accountId: t.accountId,
+          projectId: t.projectId,
+          kind: input.kind,
+          shape: input.shape,
+          ...(input.targetSession ? { targetSession: input.targetSession } : {}),
+          ...(input.workdir ? { workdir: input.workdir } : {}),
+          prompt: input.prompt,
+          ...(input.provider ? { provider: input.provider } : {}),
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.workstream ? { workstream: input.workstream } : {}),
+          originTaskId: input.taskId,
+          originGeneration: input.generation,
+          // Never the hub's string as it came: a `createdBy` is read here for
+          // what it starts with (a collaboration orchestrator's is exempt from
+          // the conductor's workstream rules), and the hub must not pick that.
+          createdBy: `federation:${input.createdBy}`,
+        }),
+      getTask: (id) => this.#store.dispatchGet(id),
+      unreportedTasks: () => this.#store.dispatchOriginUnreported(this.#dispatcher.config.daemonId),
+      markReported: (taskId, generation) => this.#store.dispatchOriginReported(taskId, generation, Date.now()),
+      interrupt: async (sessionId, t) => {
+        const session = this.#sessions.get(sessionId);
+        if (!session || !inTenant(session, t)) return;
+        // A closed workstream's session isn't the hub's to see, or to stop.
+        if (this.#workstreamTextWithheld({ sessionId: session.id, ...(session.workstream?.id ? { workstream: session.workstream.id } : {}) })) return;
+        await session.interrupt(this.#dispatchSystemAuth(t.accountId, t.projectId));
+      },
+      probeGit: (workdir) => probeGitState(workdir),
+      audit: (action, detail) => this.#store.audit("system:federation", action, undefined, detail),
+    };
+  }
+
+  /**
+   * Why a prompt the hub sent may not go into this session, or null. The
+   * owner approved the send on the hub; this machine doesn't take the hub's
+   * word for more than a guarded session would ask about anyway: a session
+   * whose tools run unasked outside an enforced sandbox, a collaboration child
+   * (a dispatch re-arms its autonomy), a loop's worker and a closed
+   * workstream's session are never prompted from another machine.
+   */
+  #federatedSendProblem(target: Session): string | null {
+    if (this.#loops?.runOfWorker(target.id)) return `session ${target.name} is a loop's worker`;
+    if (this.#workstreamTextWithheld({ sessionId: target.id, ...(target.workstream?.id ? { workstream: target.workstream.id } : {}) })) {
+      return `no session ${target.id} on this machine`;
+    }
+    if (target.collaborationRole) return `session ${target.name} belongs to a collaboration on its own machine`;
+    if (target.mode === "autonomous" && target.sandboxInfo?.enforced !== true) {
+      return `session ${target.name} is autonomous with no enforced sandbox: it takes prompts from its own machine only`;
+    }
+    return null;
+  }
+
+  /** Why the hub may not spawn into this home, or null: a closed workstream takes no work from another machine. */
+  #federatedHomeProblem(binding: WorkstreamBinding | undefined): string | null {
+    const home = binding?.id ? this.#workstreams.get(binding.id) : undefined;
+    return home?.share === "closed" ? `workstream "${home.id}" is closed: it takes no work from another machine` : null;
   }
 
   /** This daemon's federation machine id (config.ts resolves the default once). */

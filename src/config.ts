@@ -1595,6 +1595,18 @@ const RootSchema = z.object({
       machineLabel: z.string().min(1).max(128).optional(),
       role: z.enum(["standalone", "hub", "satellite"]).default("standalone"),
       upstream: z.string().url().optional(),
+      /**
+       * A satellite's own ZeroID key (`zid_sk_…`): its machine identity, which
+       * may ask for `fleet:replicate` and nothing else. Written by
+       * `codeoid federation join`; never the owner's login key.
+       */
+      machineKey: z.string().min(1).max(512).optional(),
+      /**
+       * Let a satellite dial its hub over plain `ws://` when the hub is on a
+       * private network (a VPN or tailnet address or name), where the network
+       * is what encrypts the link. Never applies to a public address.
+       */
+      allowInsecureUpstream: z.boolean().default(false),
       heartbeatIntervalMs: z.number().int().min(1000).max(300_000).default(15_000),
       staleGraceMs: z.number().int().min(5000).max(600_000).default(45_000),
       offlineGraceMs: z.number().int().min(10_000).max(3_600_000).default(120_000),
@@ -1612,6 +1624,7 @@ const RootSchema = z.object({
     })
     .default({
       role: "standalone",
+      allowInsecureUpstream: false,
       heartbeatIntervalMs: 15_000,
       staleGraceMs: 45_000,
       offlineGraceMs: 120_000,
@@ -2033,6 +2046,11 @@ const ENV_OVERRIDES: readonly EnvOverride[] = [
   { env: "ZEROID_PROJECT_ID", path: "agentIdentity.projectId", kind: "string" },
   { env: "ZEROID_REGISTRAR_KEY", path: "agentIdentity.registrarKey", kind: "string" },
   { env: "ZEROID_IDENTITY_EXPIRES_AT", path: "agentIdentity.identityExpiresAt", kind: "string" },
+  { env: "CODEOID_FEDERATION_ROLE", path: "federation.role", kind: "string" },
+  { env: "CODEOID_FEDERATION_UPSTREAM", path: "federation.upstream", kind: "string" },
+  { env: "CODEOID_FEDERATION_MACHINE_ID", path: "federation.machineId", kind: "string" },
+  { env: "CODEOID_FEDERATION_MACHINE_KEY", path: "federation.machineKey", kind: "string" },
+  { env: "CODEOID_FEDERATION_ALLOW_INSECURE", path: "federation.allowInsecureUpstream", kind: "boolean" },
   { env: "CODEOID_MEMORY", path: "memory.enabled", kind: "boolean" },
   { env: "CODEOID_MEMORY_DB_PATH", path: "memory.dbPath", kind: "string" },
   { env: "CODEOID_MEMORY_MODEL", path: "memory.model", kind: "string" },

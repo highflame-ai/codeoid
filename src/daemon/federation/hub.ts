@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import type { Store, MachineRow, SatelliteTaskRef } from "../store.js";
 import type { SessionCardStore } from "../memory/cards.js";
 import { HlcClock } from "../hlc.js";
+import { MACHINE_SCOPES, SCOPES } from "../../protocol/scopes.js";
 import type {
   MachineCapabilitiesWire,
   MachineStatus,
@@ -91,6 +92,32 @@ const REFUSAL_AUDIT_MS = 60_000;
 /** At most this many machine ids may be registered to one identity. */
 export const MAX_MACHINES_PER_IDENTITY = 32;
 
+/**
+ * Why a verified token may not open (or renew) a satellite link, or null. A
+ * link speaks for a machine: it takes that machine's own identity, holding
+ * the machine scope and nothing a person holds, never a token someone delegated.
+ */
+export function linkAuthRefusal(auth: { scopes: readonly string[]; delegationDepth?: number; delegatedBy?: string }): string | null {
+  if (!auth.scopes.includes(SCOPES.FLEET_REPLICATE)) return "Missing scope: fleet:replicate";
+  const machine = new Set<string>(MACHINE_SCOPES);
+  if (auth.scopes.some((s) => !machine.has(s))) {
+    return "A satellite link takes a machine identity's token (fleet:replicate only), not a person's: run `codeoid federation join` on the satellite";
+  }
+  if ((auth.delegationDepth ?? 0) > 0 || auth.delegatedBy) return "A delegated token can't open a satellite link";
+  return null;
+}
+
+/** How a link's token is renewed in place: the daemon verifies, the hub decides, the daemon records. */
+export interface LinkRenewal {
+  /** Verify a token as the link's first was (signature, issuer, scope, machine identity). Throws when refused. */
+  verify(token: string): Promise<FederationLinkAuth>;
+  /** The hub took the token: the socket's own record of its expiry follows. */
+  accepted(socket: SatelliteSocket, auth: FederationLinkAuth): void;
+}
+
+/** A link asks to renew at most this often. */
+const REAUTH_MIN_MS = 10_000;
+
 export interface FederationHubConfig {
   machineId: string;
   machineLabel: string;
@@ -121,6 +148,8 @@ interface LiveSatellite {
   reconciled: boolean;
   /** Token expiry, ms since the epoch. */
   expiresAt?: number;
+  /** When this link last asked to renew its token (one at a time, spaced). */
+  reauthAt?: number;
 }
 
 interface PendingRecall {
@@ -204,6 +233,51 @@ export class FederationHub {
 
   setIsLocalSessionId(fn: (id: string) => boolean): void {
     this.#isLocalSessionId = fn;
+  }
+
+  #linkRenewal?: LinkRenewal;
+  setLinkRenewal(renewal: LinkRenewal): void {
+    this.#linkRenewal = renewal;
+  }
+
+  /**
+   * A link's fresh token (`federation.reauth`). Taken only when it verifies
+   * and is the same identity's and tenant's as the link's: then the link's
+   * expiry becomes the new token's. Anything else changes nothing, and the
+   * link closes at its expiry as before.
+   */
+  async #reauth(sat: LiveSatellite, token: string): Promise<void> {
+    const renewal = this.#linkRenewal;
+    const now = this.#nowFn();
+    if (!renewal || (sat.reauthAt !== undefined && now - sat.reauthAt < REAUTH_MIN_MS)) return;
+    sat.reauthAt = now;
+    let auth: FederationLinkAuth;
+    // Audited at most once a minute per identity, as a refused hello is.
+    const refused = (reason: string) => {
+      const last = this.#refusalAudited.get(sat.identitySub) ?? 0;
+      if (this.#nowFn() - last < REFUSAL_AUDIT_MS) return;
+      this.#refusalAudited.set(sat.identitySub, this.#nowFn());
+      this.#store.audit(sat.identitySub, "federation.reauth_refused", undefined, `machine=${sat.machineId} reason=${reason}`);
+    };
+    try {
+      auth = await renewal.verify(token);
+    } catch {
+      refused("invalid");
+      return;
+    }
+    // The link may have gone, or been replaced, while the token was verified.
+    if (this.#satellites.get(sat.machineId) !== sat) return;
+    if (auth.sub !== sat.identitySub || auth.accountId !== sat.accountId || auth.projectId !== sat.projectId) {
+      refused("identity");
+      return;
+    }
+    if (typeof auth.exp !== "number" || auth.exp <= 0) return;
+    const expiresAt = auth.exp * 1000;
+    // Never shortened, and never by a token already expired.
+    if (expiresAt <= this.#nowFn() || (sat.expiresAt !== undefined && expiresAt <= sat.expiresAt)) return;
+    sat.expiresAt = expiresAt;
+    renewal.accepted(sat.socket, auth);
+    this.#store.audit(sat.identitySub, "federation.reauth", undefined, `machine=${sat.machineId}`);
   }
 
   setDispatchCallbacks(callbacks: HubDispatchCallbacks): void {
@@ -328,6 +402,11 @@ export class FederationHub {
     this.#hlc.receive(msg.hlc);
 
     switch (msg.type) {
+      case "federation.reauth": {
+        void this.#reauth(sat, msg.token);
+        break;
+      }
+
       case "federation.heartbeat": {
         const now = this.#nowFn();
         const prevStatus = sat.status;

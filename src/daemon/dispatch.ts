@@ -447,6 +447,14 @@ export class Dispatcher {
     workstreamOverride?: boolean;
     workstreamRevision?: string;
     machineId?: string;
+    /**
+     * On a satellite: the hub task this one runs, and its claim generation
+     * (federation-design.md §8). It runs and retries as this daemon's own
+     * tasks do (a restart continues its worker), and wakes no conductor: its
+     * outcome goes back over the link.
+     */
+    originTaskId?: string;
+    originGeneration?: number;
     createdBy: string;
   }): string {
     const isAttempt = input.kind === "attempt";
@@ -1398,6 +1406,9 @@ ${body ?? "no digest"}`;
     // loop host. Every attempt path settles before reaching here; this is the
     // backstop so a future path cannot start a model turn by accident.
     if (task.kind === "attempt") return;
+    // A hub's task run here: its outcome is reported over the federation link
+    // (the host reads the row on the board change), never to a local conductor.
+    if (task.originTaskId) return;
     // A grouped task's completion is the barrier's business, not its own.
     if (this.#barrierAbsorb(task)) return;
     this.#store.dispatchEventAdd({

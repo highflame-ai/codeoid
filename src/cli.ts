@@ -16,7 +16,7 @@
  *   codeoid destroy <name|id>             Destroy a session
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -462,6 +462,8 @@ function writeConfigKeys(updates: Record<string, unknown>): string {
   }
   const merged = { ...current, ...updates };
   writeFileSync(path, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
+  // `mode` applies only to a file this made: one that existed keeps its own.
+  chmodSync(path, 0o600);
   return path;
 }
 
@@ -3429,7 +3431,7 @@ pipeline
 
 const federation = program
   .command("federation")
-  .description("Inspect federation topology, connected satellites, and machine liveness");
+  .description("One fleet across machines: make this daemon a hub or a satellite, and list the fleet's machines (docs/federation.md)");
 
 federation
   .command("status")
@@ -3453,6 +3455,81 @@ federation
           `- ${m.label} (${m.id}) · ${m.role} · ${m.status}${m.trustLevel ? ` · ${m.trustLevel}` : ""} · ${m.sessionCount ?? 0} session(s) · last seen ${seen}`,
         );
       }
+    }),
+  );
+
+/** The `federation` block of config.json as written (not the resolved config). */
+function readFederationBlock(): Record<string, unknown> {
+  const path = join(getConfigDir(), "config.json");
+  if (!existsSync(path)) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    throw new Error(`Existing ${path} is not valid JSON; fix or remove it first.`);
+  }
+  const fed = (parsed as { federation?: unknown } | null)?.federation;
+  return fed && typeof fed === "object" && !Array.isArray(fed) ? { ...(fed as Record<string, unknown>) } : {};
+}
+
+async function federationCommand(run: (lib: typeof import("./terminal/federation-cli.js")) => Promise<void>): Promise<void> {
+  const lib = await import("./terminal/federation-cli.js");
+  try {
+    await run(lib);
+  } catch (err) {
+    console.error(`codeoid federation: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}
+
+federation
+  .command("join <hub-url>")
+  .description("Make this machine a satellite of a hub: registers its own ZeroID machine identity and writes the federation settings")
+  .option("--machine-id <id>", "This machine's id on the hub (default: the host name)")
+  .option("--label <label>", "Name shown on the hub's fleet board (default: the machine id)")
+  .option("--key", "Paste a machine key made elsewhere (fleet:replicate only) instead of registering one")
+  .option("--insecure", "Allow plain ws:// to a hub on a private network (a VPN or tailnet)")
+  .option("--new-identity", "Register a new machine identity even when one is already stored")
+  .action((hubUrl: string, o: { machineId?: string; label?: string; key?: boolean; insecure?: boolean; newIdentity?: boolean }) =>
+    federationCommand(async (lib) => {
+      const config = loadConfig();
+      const suppliedKey = o.key ? (await readSecret("Machine key (zid_sk_...): ")).trim() : undefined;
+      if (o.key && !suppliedKey) throw new Error("No key provided.");
+      const r = await lib.joinFederation(
+        readFederationBlock(),
+        { hubUrl, machineId: o.machineId, label: o.label, suppliedKey, insecure: o.insecure, newIdentity: o.newIdentity },
+        { zeroidUrl: config.zeroidUrl, ownerKey: config.apiKey },
+      );
+      const path = writeConfigKeys({ federation: r.block });
+      const how = r.identity === "registered" ? "registered a machine identity" : r.identity === "supplied" ? "using the key you gave" : "kept this machine's identity";
+      console.log(`Joined ${String(r.block.upstream)} as "${r.machineId}" (${how}: ${r.sub}).`);
+      console.log(`Saved to ${path} (mode 600).`);
+      for (const n of r.notes) console.log(`Note: ${n}`);
+      console.log("Next: restart the daemon here (`codeoid start`), then check `codeoid federation status` on the hub.");
+    }),
+  );
+
+federation
+  .command("hub")
+  .description("Make this daemon the federation hub: satellites connect to it at /federation")
+  .option("--machine-id <id>", "The hub's machine id (default: hub)")
+  .option("--label <label>", "Name shown on the fleet board")
+  .action((o: { machineId?: string; label?: string }) =>
+    federationCommand(async (lib) => {
+      const block = lib.hubFederation(readFederationBlock(), o);
+      const path = writeConfigKeys({ federation: block });
+      console.log(`This daemon is the federation hub "${String(block.machineId)}". Saved to ${path}.`);
+      console.log("Next: restart the daemon (not --local), then on each other machine: codeoid federation join <this daemon's https URL>");
+    }),
+  );
+
+federation
+  .command("leave")
+  .description("Run standalone again (a satellite keeps its machine identity for a later join)")
+  .action(() =>
+    federationCommand(async (lib) => {
+      const path = writeConfigKeys({ federation: lib.leaveFederation(readFederationBlock()) });
+      console.log(`Federation is off. Saved to ${path}. Restart the daemon to apply.`);
     }),
   );
 
