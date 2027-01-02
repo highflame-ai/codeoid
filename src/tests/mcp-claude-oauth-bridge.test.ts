@@ -92,6 +92,29 @@ describe("the in-process bridge", () => {
     await client.close();
   });
 
+  it("passes a result's images on, and says how many the hub withheld", async () => {
+    const spec = registry().get("notes")!;
+    const answers = [
+      { text: "shot", isError: false, images: [{ data: "R0lGODlh", mediaType: "image/gif" }] },
+      { text: "‹secret›", isError: false, images: [], imagesSeen: 2 },
+    ];
+    const hub = { ...fakeHub(new Set(["notes"])), callTool: async () => answers.shift() } as unknown as McpHub;
+    const bridge = oauthBridgeServer(spec, hub, SCOPE);
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await bridge.instance.connect(serverSide);
+    const client = new Client({ name: "t", version: "1" });
+    await client.connect(clientSide);
+    expect((await client.callTool({ name: "search", arguments: { q: "x" } })).content).toEqual([
+      { type: "text", text: "shot" },
+      { type: "image", data: "R0lGODlh", mimeType: "image/gif" },
+    ]);
+    expect((await client.callTool({ name: "search", arguments: { q: "x" } })).content).toEqual([
+      { type: "text", text: "‹secret›" },
+      { type: "text", text: "[2 images withheld: the result held a secret]" },
+    ]);
+    await client.close();
+  });
+
   it("a server it can't list (signed out, revoked, down) is an error, not a healthy server with no tools", async () => {
     const spec = { ...registry().get("notes")!, name: "broken" };
     const bridge = oauthBridgeServer(spec, fakeHub(new Set(["broken"])), SCOPE);

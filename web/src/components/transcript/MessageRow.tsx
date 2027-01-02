@@ -25,6 +25,7 @@ import { REASONING_UNAVAILABLE } from "../../protocol/types";
 import type {
   MessageRole,
   SessionMessage,
+  ToolCompletedState,
   ToolState,
 } from "../../protocol/types";
 import { EditDiff, WriteFile, isEditInput, isWriteInput } from "./EditDiff";
@@ -33,6 +34,7 @@ import { openRewind } from "../RewindModal";
 import { openForkFromHere } from "../ForkFromHereModal";
 import { openCompare } from "../CompareModal";
 import { RiskLine, SandboxLine } from "./ApprovalBar";
+import ToolImages from "../images/ToolImages";
 
 const ROLE_LABEL: Record<MessageRole, string> = {
   user: "you",
@@ -555,6 +557,11 @@ const ToolStateBody: Component<{
       <Show when={(props.state as { output?: string }).output}>
         <CollapsibleOutput text={(props.state as { output: string }).output} />
       </Show>
+      <ToolImages
+        images={(props.state as ToolCompletedState).images}
+        omitted={(props.state as ToolCompletedState).imagesOmitted}
+        toolName={props.toolName}
+      />
     </Match>
     <Match when={props.state.phase === "cancelled"}>
       <div class="text-xs text-danger">

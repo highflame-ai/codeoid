@@ -21,6 +21,7 @@ import type {
 } from "../../protocol/types.js";
 
 import { resolveSafe } from "../fs.js";
+import { withoutToolImages } from "../tool-images.js";
 import { isCredentialFile } from "../secrets/files.js";
 import { resolveWorkdirAlias } from "./git-alias.js";
 import {
@@ -90,7 +91,9 @@ export async function packSession(
     const msg = entry.message as unknown as SessionMessage;
     if (!msg || typeof msg !== "object") continue;
     if (!("messageId" in msg) || !msg.messageId) continue;
-    transcript.push(rewriteMessage(deps.scrub ? deps.scrub(msg) : msg, workdir, alias));
+    // Images out first: a pack carries none, and the scrubber never reads their base64.
+    const bare = withoutToolImages(msg);
+    transcript.push(rewriteMessage(deps.scrub ? deps.scrub(bare) : bare, workdir, alias));
   }
 
   // ---------- Memory episodes (per-session slice) ----------

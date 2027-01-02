@@ -177,6 +177,7 @@ describe("rotation seed prompt", () => {
       lastUserTurn: "refactor the auth module",
     });
     expect(seed).toContain("`recall(query)`");
+    expect(seed).toContain("include_current_session");
     expect(seed).toContain("`recall_file(path)`");
     expect(seed).toContain("`timeline(offset?, limit?)`");
     expect(seed).toContain("`get_episode(episode_id)`");
@@ -212,7 +213,8 @@ describe("rotation seed prompt", () => {
       rotationCount: 1,
       lastUserTurn: null,
     });
-    expect(seed).toContain("memory disabled");
+    expect(seed).toContain("No prior user turn was included");
+    expect(seed).not.toContain("memory disabled");
     expect(seed).toContain("<rotation_context>");
     expect(seed).toContain("</rotation_context>");
   });

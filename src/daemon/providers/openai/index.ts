@@ -76,7 +76,7 @@ export interface OpenAIProviderInit {
    * Settles what `free` answers, before a turn's first request (#430): a turn
    * that fails or is stopped part-way is priced by it, with no result to wait for.
    */
-  proveFree?: () => Promise<void>;
+  proveFree?: (model: string) => Promise<void>;
   /** Explicit API key — falls back to OPENAI_API_KEY env var. */
   apiKey?: string;
   /**
@@ -198,7 +198,7 @@ export class OpenAIProvider implements AgentProvider {
   #effortParams: (effort: EffortLevel) => Record<string, unknown>;
   #resolveApiKey: (() => { key: string; fingerprint: string } | null) | null;
   readonly #free: boolean | (() => boolean);
-  readonly #proveFree: (() => Promise<void>) | null;
+  readonly #proveFree: ((model: string) => Promise<void>) | null;
 
   get free(): boolean {
     return typeof this.#free === "function" ? this.#free() : this.#free;
@@ -318,8 +318,8 @@ export class OpenAIProvider implements AgentProvider {
     let model = opts.model ?? this.#defaultModel;
 
     try {
-      await this.#proveFree?.().catch(() => undefined);
       if (!opts.model && this.#resolveDefaultModel) model = (await this.#resolveDefaultModel()) ?? this.#defaultModel;
+      await this.#proveFree?.(model).catch(() => undefined);
       const { client, conn } = this.#clientForTurn();
       const maxTokens = this.#maxTokens?.(model);
       const streamUsage = conn?.streamUsage ?? this.#streamUsage;

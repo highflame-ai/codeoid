@@ -9,6 +9,7 @@
  *   - Chunker emits one tool_call episode per completed tool invocation
  */
 
+import { Database } from "bun:sqlite";
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import { execSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -22,6 +23,7 @@ import {
   legacyWorkspaceIdFromPath,
 } from "../daemon/memory/index.js";
 import type { Embedder } from "../daemon/memory/embedder.js";
+import type { Episode, RecallQuery } from "../daemon/memory/types.js";
 import type { SessionMessage, TurnUsage } from "../protocol/types.js";
 
 class StubEmbedder implements Embedder {
@@ -126,6 +128,172 @@ describe("SqliteEpisodeStore", () => {
     expect(hits.length).toBe(1);
     expect(hits[0]!.bm25).toBeLessThan(0); // bm25 uses negative scores (more negative = more relevant)
 
+    store.close();
+  });
+});
+
+describe("keyword search matches any word of the query", () => {
+  const put = (store: SqliteEpisodeStore, sessionId: string, summary: string, content = summary) =>
+    store.insert({
+      workspaceId: "ws_test",
+      sessionId,
+      kind: "assistant_turn",
+      summary,
+      content,
+      filePaths: [],
+      tokenEstimate: 10,
+      createdAt: Date.now(),
+      createdBy: "u",
+    });
+  const found = (store: SqliteEpisodeStore, query: string) =>
+    store.ftsSearch("ws_test", query, 10).map((h) => store.getEpisode(h.id)!.summary);
+
+  let store: SqliteEpisodeStore;
+  beforeEach(() => {
+    store = new SqliteEpisodeStore(dbPath);
+  });
+  afterEach(() => store.close());
+
+  it("answers a question asked in a sentence, though no episode holds all its words", () => {
+    put(store, "s1", "picked SQLite over Postgres so the queue needs no server");
+    put(store, "s1", "renamed the settings drawer");
+    expect(found(store, "Why did we choose SQLite over Postgres for the queue?")[0]).toBe(
+      "picked SQLite over Postgres so the queue needs no server",
+    );
+  });
+
+  it("puts the episode holding more of the words first", () => {
+    for (let i = 0; i < 10; i++) put(store, "s1", `filler entry ${i}`);
+    put(store, "s1", "the retry budget");
+    put(store, "s1", "the retry budget of the webhook dispatcher");
+    expect(found(store, "webhook dispatcher retry budget")).toEqual([
+      "the retry budget of the webhook dispatcher",
+      "the retry budget",
+    ]);
+  });
+
+  it("keeps a path or identifier whole: its parts elsewhere are no match", () => {
+    put(store, "s1", "edited src/daemon/store.ts");
+    put(store, "s1", "a store of daemon notes, src unknown");
+    expect(found(store, "src/daemon/store.ts")).toEqual(["edited src/daemon/store.ts"]);
+  });
+
+  it("finds a word with an apostrophe", () => {
+    put(store, "s1", "the daemon doesn't restart");
+    expect(found(store, "doesn't")).toEqual(["the daemon doesn't restart"]);
+  });
+
+  it("takes operators, quotes, control characters and bare punctuation as text", () => {
+    put(store, "s1", "queue drained");
+    for (const q of ['queue AND (', 'NOT queue*', '"queue', "queue\u0000x NEAR(", "- — ? queue", 'summary:queue OR "queue"', "^queue {"]) {
+      expect(found(store, q)).toEqual(["queue drained"]);
+    }
+    for (const q of ["", "   ", "?", '"" — ***', "\u0000"]) expect(found(store, q)).toEqual([]);
+  });
+
+  it("counts a repeated word once", () => {
+    put(store, "s1", "queue drained");
+    const score = (q: string) => store.ftsSearch("ws_test", q, 1)[0]!.bm25;
+    expect(score("queue, Queue (queue)?")).toBe(score("queue"));
+  });
+
+  it("leaves out the words a question is phrased with, unless it has no others", () => {
+    put(store, "s1", "what we did with the kitchen");
+    put(store, "s1", "queue drained");
+    expect(found(store, "What did we do with the queue?")).toEqual(["queue drained"]);
+    expect(found(store, "what did we do")).toEqual(["what we did with the kitchen"]);
+  });
+
+  it("stays quick and valid on a pasted log", () => {
+    put(store, "s1", "queue drained");
+    const log = Array.from({ length: 20_000 }, (_, i) => `line${i}`).join(" ");
+    const started = performance.now();
+    expect(found(store, `queue ${log} ${"=".repeat(500_000)}x`)).toEqual(["queue drained"]);
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it("reads no more than the first 4096 characters", () => {
+    put(store, "s1", "queue drained");
+    expect(found(store, `queue ${"a/".repeat(30_000)}`)).toEqual(["queue drained"]);
+    expect(found(store, `${"a/".repeat(2048)} queue`)).toEqual([]);
+  });
+
+  it("looks for no more than 64 terms", () => {
+    put(store, "s1", "queue drained");
+    const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
+    expect(found(store, `${words(63)} queue`)).toEqual(["queue drained"]);
+    expect(found(store, `${words(64)} queue`)).toEqual([]);
+  });
+
+  it("matches any word across a tenant's workspaces too", () => {
+    store.registerWorkspaceTenant("ws_test", TENANT_A);
+    put(store, "s1", "picked SQLite over Postgres");
+    const hits = (tenant: typeof TENANT_A) => store.ftsSearchGlobal("why was SQLite chosen for the queue?", 10, tenant);
+    expect(hits(TENANT_A)).toHaveLength(1);
+    expect(hits(TENANT_B)).toHaveLength(0);
+  });
+});
+
+describe("recall takes its keyword matches from what the query allows", () => {
+  // 40 episodes that match better than the one each filter allows: more than recall's 24 keyword slots.
+  const crowd = { sessionId: "current", toolName: "Read", filePaths: ["b.ts"], cwd: "/b", backend: "codex", origin: "agent", workstreamId: "ws-closed", createdAt: 5_000 } satisfies Partial<Episode>;
+  const wanted = { sessionId: "prior", toolName: "Bash", filePaths: ["src/a.ts"], cwd: "/a/sub", backend: "claude", origin: "user", createdAt: 1_000, exitCode: 1 } satisfies Partial<Episode>;
+  const filters: Array<[string, Omit<RecallQuery, "query" | "workspaceId">]> = [
+    ["excludeSessionId", { excludeSessionId: "current" }],
+    ["sessionId", { sessionId: "prior" }],
+    ["workstreams", { workstreams: [] }],
+    ["toolName", { toolName: "Bash" }],
+    ["filePaths", { filePaths: ["src/a.ts"] }],
+    ["before", { before: 2_000 }],
+    ["after", { after: 500, before: 2_000 }],
+    ["onlyFailed", { onlyFailed: true }],
+    ["backend", { backend: "claude" }],
+    ["origin", { origin: "user" }],
+    ["cwd", { cwd: "/a" }],
+  ];
+
+  for (const [name, filter] of filters) {
+    it(name, async () => {
+      const store = new SqliteEpisodeStore(dbPath);
+      const engine = new MemoryEngine({ store, embedder: new StubEmbedder(), embeddingsEnabled: false });
+      await engine.init();
+      const base = { workspaceId: "ws_a", kind: "tool_call" as const, tokenEstimate: 10, createdBy: "u" };
+      for (let i = 0; i < 40; i++) engine.ingest({ ...base, ...crowd, summary: `read ${i}`, content: "file migration migration" });
+      const long = `schema migration ${"of many other things ".repeat(200)}`;
+      const { id } = engine.ingest({ ...base, ...wanted, summary: "the one", content: long });
+
+      // The fact filters have a candidate source of their own, so ask the keyword search itself too.
+      expect(store.ftsSearch("ws_a", "file migration", 24, filter).map((h) => h.id)).toEqual([id]);
+      const hits = await engine.recall({ query: "file migration", workspaceId: "ws_a", ...filter });
+      expect(hits.map((h) => h.episode.id)).toEqual([id]);
+      await engine.close();
+    });
+  }
+
+  it("keeps the keyword index driving, whatever the filter", () => {
+    const store = new SqliteEpisodeStore(dbPath);
+    const plans = [undefined, ...filters.map(([, f]) => f), Object.assign({}, ...filters.map(([, f]) => f))].map((f) => store.explainFtsSearch("ws_a", f));
+    for (const plan of plans) expect(plan[0]).toContain("episodes_fts");
+    store.close();
+  });
+
+  it("finds a directory below one whose name JS and SQLite measure differently", () => {
+    const store = new SqliteEpisodeStore(dbPath);
+    store.insert({ workspaceId: "ws_a", sessionId: "s1", kind: "tool_call", summary: "queue", content: "queue", filePaths: [], tokenEstimate: 2, createdAt: 1, createdBy: "u", cwd: "/😀/x" });
+    expect(store.ftsSearch("ws_a", "queue", 5, { cwd: "/😀" })).toHaveLength(1);
+    store.close();
+  });
+
+  it("a malformed file list is an empty one", () => {
+    const store = new SqliteEpisodeStore(dbPath);
+    store.insert({ workspaceId: "ws_a", sessionId: "s1", kind: "user_turn", summary: "queue drained", content: "queue drained", filePaths: ["a.ts"], tokenEstimate: 2, createdAt: 1, createdBy: "u" });
+    const raw = new Database(dbPath);
+    for (const stored of ["not json", '"a.ts"', '{"a":"a.ts"}']) {
+      raw.run("UPDATE episodes SET file_paths = ?", [stored]);
+      expect(store.ftsSearch("ws_a", "queue", 5)).toHaveLength(1);
+      expect(store.ftsSearch("ws_a", "queue", 5, { filePaths: ["a.ts"] })).toEqual([]);
+    }
+    raw.close();
     store.close();
   });
 });
@@ -463,6 +631,33 @@ describe("SqliteEpisodeStore — vector cache incrementality", () => {
     };
   }
 
+  it("finds the session rotation anchor beneath newer calls, breaks ties, and handles empty turns", () => {
+    const store = new SqliteEpisodeStore(dbPath);
+    try {
+      expect(store.latestUserTurn(WS, "sess-empty")).toBeNull();
+      store.insert({ ...makeEpisode("only tool"), sessionId: "sess-tools-only", kind: "tool_call" });
+      expect(store.latestUserTurn(WS, "sess-tools-only")).toBeNull();
+
+      // Multiple user turns: picks newest by createdAt, then rowid DESC on same timestamp.
+      const baseTime = 1_700_000_000_000;
+      store.insert({ ...makeEpisode("older user request"), createdAt: baseTime });
+      store.insert({ ...makeEpisode("same-ts first"), createdAt: baseTime + 100 });
+      store.insert({ ...makeEpisode("last user request"), createdAt: baseTime + 100 });
+      for (let i = 0; i < 42; i++) store.insert({ ...makeEpisode("shell"), kind: "tool_call", createdAt: baseTime + 200 + i });
+      store.insert({ ...makeEpisode("other request"), sessionId: "other", createdAt: baseTime + 999 });
+      expect(store.latestUserTurn(WS, "sess-vec")).toBe("last user request");
+      expect(store.latestUserTurn("different-workspace", "sess-vec")).toBeNull();
+
+      // Whitespace-only content falls back to summary; both empty/whitespace returns null.
+      store.insert({ ...makeEpisode("summary fallback"), sessionId: "sess-fallback", content: "   ", createdAt: baseTime });
+      expect(store.latestUserTurn(WS, "sess-fallback")).toBe("summary fallback");
+      store.insert({ ...makeEpisode("   "), sessionId: "sess-blank", content: "  ", createdAt: baseTime });
+      expect(store.latestUserTurn(WS, "sess-blank")).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
   it("setEmbedding extends a built matrix in place instead of clearing it", () => {
     const store = new SqliteEpisodeStore(dbPath);
     store.insert(makeEpisode("first", new Float32Array([1, 0, 0, 0])));
@@ -584,6 +779,27 @@ describe("EpisodeChunker", () => {
     // Second episode is a user_turn — the pending user prompt + final assistant reply
     // get merged into one episode keyed by user intent.
     expect(emitted[1]!.kind).toBe("user_turn");
+  });
+
+  it("summarizes Antigravity shell and generic ACP tool inputs and labels provider-truncated previews", () => {
+    const emitted: Array<{ summary: string; content: string }> = [];
+    const chunker = new EpisodeChunker(
+      { workspaceId: workspaceIdFromPath("/tmp/project", TENANT_A), sessionId: "s1", createdBy: "u" },
+      (ep) => emitted.push({ summary: ep.summary, content: ep.content }),
+    );
+    const t = new Date().toISOString();
+    const preview = "The tool's output was truncated due to being too long. Preview...";
+
+    chunker.onMessage(msgTool("m1", "Bash", { phase: "executing" }, { CommandLine: "git status", WaitMsBeforeAsync: 5000, toolSummary: "Check git status" }, t));
+    chunker.onMessage(msgTool("m1", "Bash", { phase: "completed", success: true, output: `\n  ${preview}` }, { CommandLine: "git status", WaitMsBeforeAsync: 5000, toolSummary: "Check git status" }, t));
+    chunker.onMessage(msgTool("m2", "acp_other", { phase: "executing" }, { title: "codeoid_memory / timeline", limit: 10 }, t));
+    chunker.onMessage(msgTool("m2", "acp_other", { phase: "completed", success: true, output: "ok" }, { title: "codeoid_memory / timeline", limit: 10 }, t));
+    chunker.onMessage(msgTool("m3", "Bash", { phase: "executing" }, { toolSummary: "   ", CommandLine: "bun test" }, t));
+    chunker.onMessage(msgTool("m3", "Bash", { phase: "completed", success: true, output: "pass" }, { toolSummary: "   ", CommandLine: "bun test" }, t));
+
+    expect(emitted.map((e) => e.summary)).toEqual(["Bash(Check git status)", "acp_other(codeoid_memory / timeline)", "Bash(bun test)"]);
+    expect(emitted[0]!.content).toContain(`## Result (provider reported truncation; stored preview)\n\n  ${preview}`);
+    expect(emitted[1]!.content).toContain("## Result\nok");
   });
 
   it("keeps tool output whole — truncation is no longer the chunker's job", () => {

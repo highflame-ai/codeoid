@@ -140,6 +140,7 @@ describe("renderSessionMap (VWS anchor)", () => {
     expect(out).toContain("<session_map>");
     expect(out).toContain("CONTINUATION");
     expect(out).toContain('Workspace: /w. Session: "sess"');
+    expect(out).toContain("include_current_session");
     expect(out).toContain("get_episode(episode_id)");
     expect(out).toContain("episode_id: ep-123"); // page table carries retrievable ids
     expect(out).toContain("do the thing"); // last user turn, verbatim

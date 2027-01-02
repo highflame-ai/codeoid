@@ -541,6 +541,18 @@ const fleet: SettingsTab = {
           default: false,
         }),
         cfg("mcpControl.maxWaitSeconds", "Max wait (s)", "Upper bound for `wait_for_session`.", { kind: "int", min: 1, max: 600, default: 120, advanced: true }),
+        cfg(
+          "mcpControl.oauth.enabled",
+          "OAuth sign-in for connectors",
+          "Let a claude.ai custom connector (the Claude apps, Claude Duet) sign in to /mcp/control. Each sign-in shows a pairing code you approve in Settings → Connections or with `codeoid mcp connections approve <code>`; its tokens act as you, delegated. Needs the public URL below, reachable from Anthropic's servers on port 443. docs/mcp-control.md.",
+          { kind: "boolean", default: false, envVar: "CODEOID_MCP_CONTROL_OAUTH" },
+        ),
+        cfg(
+          "mcpControl.oauth.publicUrl",
+          "Public URL",
+          "This daemon's public HTTPS origin as a connector reaches it, e.g. https://codeoid.example.com (no path). The connector's URL is this plus /mcp/control.",
+          { envVar: "CODEOID_MCP_CONTROL_PUBLIC_URL", placeholder: "https://codeoid.example.com" },
+        ),
         // mcpControl.allowedOrigins is file-config only on purpose: it is the
         // DNS-rebinding guard, and widening it from a browser settings page is
         // exactly the vector it closes.

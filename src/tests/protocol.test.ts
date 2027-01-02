@@ -478,6 +478,10 @@ describe("DaemonMessage routing", () => {
           return `approval_rules:${msg.rules.length}`;
         case "approval_rules.add.result":
           return `approval_rule:${msg.rule.rule}`;
+        case "mcp.connections.list.result":
+          return `mcp.connections:${msg.connections.length}`;
+        case "mcp.connections.approve.result":
+          return `mcp.connection:${msg.connection.id}`;
         case "session.turns.result":
           return `turns:${msg.turns.length}`;
         case "session.approvals.result":

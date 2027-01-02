@@ -421,6 +421,17 @@ export class Store {
         PRIMARY KEY (owner, url, branch)
       );
 
+      -- Pull requests codeoid opened for an owner's agents (number NULL: one whose answer was lost): what
+      -- pull_request_status still reads once the branch is gone, and what the hourly limit counts.
+      CREATE TABLE IF NOT EXISTS git_pull_requests (
+        owner      TEXT NOT NULL,
+        repo       TEXT NOT NULL,
+        number     INTEGER,
+        branch     TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_git_pull_requests ON git_pull_requests(owner, repo);
+
       CREATE TABLE IF NOT EXISTS session_pins (
         session_id  TEXT NOT NULL,
         file_path   TEXT NOT NULL,
@@ -2455,6 +2466,16 @@ export class Store {
   gitAgentBranches(owner: string, url: string): Map<string, string> {
     const rows = this.#db.prepare("SELECT branch, tip FROM git_agent_branches WHERE owner = ? AND url = ?").all(owner, url) as Array<{ branch: string; tip: string | null }>;
     return new Map(rows.filter((r) => r.tip).map((r) => [r.branch, r.tip as string]));
+  }
+
+  /** A pull request codeoid opened for one of `owner`'s agents (`number` null: it may have been). */
+  noteGitPullRequest(owner: string, repo: string, number: number | null, branch: string): void {
+    this.#db.prepare("INSERT INTO git_pull_requests (owner, repo, number, branch, created_at) VALUES (?, ?, ?, ?, ?)").run(owner, repo.toLowerCase(), number, branch, Date.now());
+  }
+
+  /** The pull requests codeoid opened on `repo` for `owner`'s agents, newest first. */
+  gitPullRequests(owner: string, repo: string): Array<{ number: number | null; branch: string; createdAt: number }> {
+    return this.#db.prepare("SELECT number, branch, created_at AS createdAt FROM git_pull_requests WHERE owner = ? AND repo = ? ORDER BY created_at DESC, rowid DESC").all(owner, repo.toLowerCase()) as Array<{ number: number | null; branch: string; createdAt: number }>;
   }
 
   /** One owner's connection for a URL, if any. */

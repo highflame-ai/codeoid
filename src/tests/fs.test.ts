@@ -7,11 +7,16 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { FsAccessError, handleFsBrowseDir, handleFsList, handleFsRead, isProtectedPath, resolveSafe } from "../daemon/fs.js";
 import { getConfigDir } from "../config.js";
+
+/** Tiny real images (packages/core/test-fixtures/images.json). */
+const TEST_IMAGES = JSON.parse(readFileSync(new URL("../../packages/core/test-fixtures/images.json", import.meta.url), "utf8")) as Record<string, string> & {
+  png: string; jpeg: string; gif: string; webpLossy: string;
+};
 
 let tmp: string;
 
@@ -261,5 +266,71 @@ describe("handleFsBrowseDir", () => {
     expect(r.path).toBe(realpathSync(join(tmp, "allowed")));
     expect(r.parent).toBeNull();
     await expect(handleFsBrowseDir({ id: "b12", path: tmp })).rejects.toMatchObject({ code: "forbidden" });
+  });
+});
+
+// ── Images in fs.read (the file viewer's image preview) ──────────────────────
+
+describe("handleFsRead images", () => {
+  const read = (path: string, maxBytes?: number) =>
+    handleFsRead({ id: "r", path, ...(maxBytes !== undefined ? { maxBytes } : {}) }, tmp);
+
+  it("sends a raster image as base64 with its sniffed type and pixel size", async () => {
+    for (const [name, b64, mime, w, h] of [
+      ["shot.png", TEST_IMAGES.png, "image/png", 3, 2],
+      ["photo.jpg", TEST_IMAGES.jpeg, "image/jpeg", 5, 4],
+      ["anim.gif", TEST_IMAGES.gif, "image/gif", 7, 6],
+      ["pic.webp", TEST_IMAGES.webpLossy, "image/webp", 9, 8],
+    ] as const) {
+      writeFileSync(join(tmp, name), Buffer.from(b64, "base64"));
+      const r = await read(name);
+      expect(r.encoding).toBe("base64");
+      expect(r.content).toBe(b64);
+      expect(r.mimeType).toBe(mime);
+      expect([r.width, r.height]).toEqual([w, h]);
+    }
+  });
+
+  it("sends a GIF with no NUL byte as base64, not mangled UTF-8", async () => {
+    // A GIF whose header has no 0x00 in it: the NUL probe alone would call it text.
+    const bytes = Buffer.from(TEST_IMAGES.gif, "base64");
+    const noNul = Buffer.from(bytes.map((b) => (b === 0 ? 1 : b)));
+    expect(noNul.includes(0)).toBe(false);
+    writeFileSync(join(tmp, "x.gif"), noNul);
+    const r = await read("x.gif");
+    expect(r.encoding).toBe("base64");
+    expect(r.mimeType).toBe("image/gif");
+    expect(Buffer.from(r.content, "base64").equals(noNul)).toBe(true);
+  });
+
+  it("judges by bytes, not the name", async () => {
+    writeFileSync(join(tmp, "fake.png"), "<html><script>alert(1)</script></html>");
+    const fake = await read("fake.png");
+    expect(fake.encoding).toBe("utf-8");
+    expect(fake.mimeType).toBeUndefined();
+    writeFileSync(join(tmp, "image.dat"), Buffer.from(TEST_IMAGES.png, "base64"));
+    expect((await read("image.dat")).mimeType).toBe("image/png");
+  });
+
+  it("marks an SVG document named .svg, sent as text", async () => {
+    const svg = '<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+    writeFileSync(join(tmp, "icon.svg"), svg);
+    const r = await read("icon.svg");
+    expect(r.encoding).toBe("utf-8");
+    expect(r.content).toBe(svg);
+    expect(r.mimeType).toBe("image/svg+xml");
+    expect(r.language).toBe("xml");
+    // An SVG body under another name, or a .svg that isn't one, isn't marked.
+    writeFileSync(join(tmp, "icon.txt"), svg);
+    expect((await read("icon.txt")).mimeType).toBeUndefined();
+    writeFileSync(join(tmp, "notes.svg"), "just text");
+    expect((await read("notes.svg")).mimeType).toBeUndefined();
+  });
+
+  it("keeps the type of an image cut at the read cap, flagged truncated", async () => {
+    writeFileSync(join(tmp, "big.png"), Buffer.from(TEST_IMAGES.png, "base64"));
+    const r = await read("big.png", 64);
+    expect(r.truncated).toBe(true);
+    expect(r.mimeType).toBe("image/png");
   });
 });

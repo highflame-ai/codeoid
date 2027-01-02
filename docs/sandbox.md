@@ -1261,6 +1261,7 @@ codeoid sandbox git connect            # the current repository's origin
 codeoid sandbox git connect ~/code/app --remote upstream
 codeoid sandbox git connect --url git@bitbucket.org:team/repo.git
 codeoid sandbox git connect --url https://github.com/o/r.git --token   # a dedicated token instead
+codeoid sandbox git connect --pull-requests   # pull requests too (github.com), as you
 codeoid sandbox git ls
 codeoid sandbox git disconnect [dir] [--remote r | --url u]
 ```
@@ -1297,7 +1298,7 @@ codeoid sandbox git disconnect [dir] [--remote r | --url u]
   token. Use it for a shared daemon or a sensitive organisation.
 - **Permissions:** you need `settings:write`, and a delegated token can't connect, on the command line or by
   answering a card an agent's git raised. A connection is yours: it decides only your sessions, and never one a
-  delegated token made. A session from before this release is treated as one whose maker isn't known: it gets no
+  delegated token made, unless that was a `/mcp/control` connection you allow git ([mcp-control.md](mcp-control.md)). A session from before this release is treated as one whose maker isn't known: it gets no
   gateway; start a new one.
 - **No credential in the URL:** a URL with any user info for https (a token as a user name included), a password,
   a query, a fragment, `=`, a `%`-escape, a `.` or `..` path segment, anything but printable ASCII (a lookalike
@@ -1337,7 +1338,8 @@ codeoid sandbox git disconnect [dir] [--remote r | --url u]
   its own access.
 - **Who asks before a push:** a session you set autonomous with your own token pushes without a card, as do loops
   you started and routines you made autonomous. Anything else autonomous (set by a delegated token, a worker the
-  fleet started, a collaboration's children) asks you for each push.
+  fleet started, a collaboration's children) asks you for each push. A session a `/mcp/control` connection made and
+  set autonomous pushes without a card only while you allow that connection git.
 - **Workstreams:** under workstream isolation, a remote that another workstream's rules claim is never pushed from
   a session homed elsewhere. It is fetched only as a reference whose share allows reads without asking.
 - **In guarded mode,** an agent that reaches a remote you haven't connected raises a card offering to connect it. In
@@ -1371,6 +1373,38 @@ codeoid sandbox git disconnect [dir] [--remote r | --url u]
   Connect only remotes whose CI you'd let the agent's code use, or protect the secrets there: environments that need
   an approval, secrets for protected branches only.
 - **Server-side branch protection** stays the backstop.
+
+**Pull requests** (GitHub, opt-in per remote)
+
+A branch pushed isn't a pull request opened, and the `gh` login is hidden from the sandbox. Connect the remote with
+`--pull-requests`, and agents in your sandboxed sessions get two tools there:
+
+- `open_pull_request` opens one, in the same repository, from a branch an agent pushed through the gateway, as long as
+  the branch is still where the agent left it. If one is open for that branch already, the agent is given that one.
+- `pull_request_status` reads one opened from such a branch (also after a merge deleted the branch, if codeoid opened
+  it): open, merged or closed, whether it can merge, and each check on its latest commit with its result (not the
+  checks' logs).
+
+Nothing merges, closes, comments, reviews or edits.
+
+- **As whom:** the account the credential belongs to, named when you connect, in `codeoid sandbox git ls` and on the
+  card. With more than one GitHub account, check that name.
+- **The credential:** an https remote's own git credential, or a GitHub token you're asked for (`--api-token`; an ssh
+  remote always needs one). Best is a fine-grained token for that repository alone: Pull requests (read and write),
+  Contents, Commit statuses and Actions (read). It is kept with the connection's own (a 0600 file of the daemon's),
+  sent only to `api.github.com`, never through a redirect, and never enters the sandbox. GitHub doesn't show
+  check runs to a fine-grained token on a private repository; Actions' workflow runs are listed instead, and said so.
+- **Who decides:** as for a push. Guarded and interactive mode ask you, on an owner-only card with the repository,
+  the account, the branches, the title and the description; autonomous mode opens it when the autonomy is your own (or a
+  connection's you allow git), spending one of the mode's tool calls (not on Codex, whose
+  calls the budget doesn't see). A saved deny rule for the tool holds in every mode
+  and on every backend. A card waits 8 minutes (45 seconds on opencode, whose MCP client gives a call about a minute);
+  no answer opens nothing. The Gemini CLI may ask about the call itself first.
+- **At most 20 an hour** per repository, over all your sessions.
+- **Secrets** codeoid knows or recognises are taken out of the title and description.
+- **Audit:** `session.pull_request_ask`, `_approved`, `_denied`, `_opened`, `_refused`, `_read`; said in the transcript.
+- A remote connected before, or without `--pull-requests`, has neither tool: connect it again with it. Connecting it
+  again without it keeps what it had (a copy of the remote's own credential follows the new one); disconnecting deletes the credential.
 
 **How it runs**
 

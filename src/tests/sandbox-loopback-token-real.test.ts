@@ -102,7 +102,7 @@ describe.skipIf(!ready)("local mode: nothing on the loopback hands a sandboxed c
       transcriptDir: join(root, "transcripts"),
       auth: { baseUrl: "http://127.0.0.1:1/unreachable-issuer" },
       localMode: { token: TOKEN, tokenFile: join(cfg, "local-token") },
-      mcpControl: { enabled: true, allowActions: true, requireDelegated: false, allowedOrigins: [], maxWaitSeconds: 5 },
+      mcpControl: { enabled: true, allowActions: true, requireDelegated: false, allowedOrigins: [], maxWaitSeconds: 5, oauth: { enabled: false, redirectUris: [], accessTokenMinutes: 60, refreshTokenDays: 30, grantDays: 90 } },
     });
     daemon.use(new WebUiFrontend([], { token: TOKEN, links }, dist));
     await daemon.start();

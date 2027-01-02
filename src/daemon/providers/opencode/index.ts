@@ -33,6 +33,7 @@
  *     authoritative for files.
  */
 
+import { toolCompleteImages } from "../../tool-images.js";
 import { SANDBOX_MCP_SERVER_NAME, type SandboxMcpMount } from "../../sandbox/request-directory.js";
 import { join } from "node:path";
 import type { BackendHostFiles } from "../../sandbox/host-file-tools.js";
@@ -418,6 +419,8 @@ export class OpencodeProvider implements SessionProvider {
   #attachedAt = 0;
   /** `generation:directory` the MCP mounts were done for. */
   #mountedFor: string | null = null;
+  /** Whether the pull request tools were among the sandbox mount's when it was mounted. */
+  #mountedPullRequests: boolean | null = false;
   /** Normalized mount name → codeoid's server name, for this session's mounts. */
   #mounts = new Map<string, string>();
   #memoryToken: string | null = null;
@@ -1642,9 +1645,34 @@ export class OpencodeProvider implements SessionProvider {
    */
   async #ensureMounts(conn: OpencodeConnection, workdir: string, epoch: number): Promise<void> {
     const key = `${conn.generation}:${workdir}`;
-    if (this.#mountedFor === key) return;
-    this.#mountedFor = key;
     const prefix = ownMountPrefix(this.#sessionId);
+    const pulls = this.#sandboxMcp?.()?.pullRequests === true;
+    if (this.#mountedFor === key) {
+      if (pulls === this.#mountedPullRequests) return;
+      // Its tools changed (the owner connected a remote for pull requests, or took one back): opencode lists a
+      // server's tools as it mounts it, so that one is mounted again.
+      const sbx = this.#sandboxMcp?.();
+      const name = mcpNamespace(SANDBOX_MCP_SERVER_NAME);
+      if (!sbx) return;
+      // Null until it's mounted: one that failed is tried again at the next turn.
+      this.#mountedPullRequests = null;
+      await conn.client.removeMcp(workdir, `${prefix}${name}`).catch(() => {});
+      this.#mounts.delete(name);
+      try {
+        await conn.client.addMcp(workdir, `${prefix}${name}`, remote(sbx.url, sbx.token));
+        // A teardown meanwhile unmounted what it saw: this one goes too.
+        if (this.#epoch !== epoch) await conn.client.removeMcp(workdir, `${prefix}${name}`).catch(() => {});
+        else {
+          this.#mounts.set(name, SANDBOX_MCP_SERVER_NAME);
+          this.#mountedPullRequests = pulls;
+        }
+      } catch (err) {
+        console.warn(`[opencode-provider ${this.#sessionId.slice(0, 8)}] MCP server "${SANDBOX_MCP_SERVER_NAME}" isn't mounted: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
+    }
+    this.#mountedFor = key;
+    this.#mountedPullRequests = pulls;
     const configs: Array<{ name: string; config: Record<string, unknown> }> = [];
     if (this.#memoryMcp) {
       if (this.#memoryToken) this.#memoryMcp.endpoint.revoke(this.#memoryToken);
@@ -2504,6 +2532,7 @@ export class OpencodeProvider implements SessionProvider {
       sdkToolUseId: id,
       output: toolOutputText(d.content, success ? undefined : (d.error as OcError)),
       success,
+      ...toolCompleteImages(d.content),
       ...(typeof exit === "number" ? { exitCode: exit } : {}),
     });
     if (unasked && success && !ownRule) this.#ranUnasked(call!.name);

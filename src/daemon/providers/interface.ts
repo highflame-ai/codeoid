@@ -22,6 +22,7 @@ import type { CanonicalTurn, HistorySeedResult } from "./canonical.js";
 import type { BackendHostFiles } from "../sandbox/host-file-tools.js";
 import type { LLMCallUsage } from "../context-math.js";
 import type { PackSubagent } from "../pipeline/subagents.js";
+import type { RawToolImage } from "../tool-images.js";
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 
@@ -393,6 +394,14 @@ export type ProviderEvent =
       exitCode?: number;
       /** How long it ran, where the backend reports it (Codex): a call it ran unasked is announced only once done. */
       durationMs?: number;
+      /**
+       * Image blocks the result held, as the backend gave them (tool-images.ts
+       * `toolResultImages`), unjudged: Session admits them (`admitToolImages`)
+       * before anything records or shows one. `imagesSeen` counts every image
+       * block, when more than `images` carries.
+       */
+      images?: RawToolImage[];
+      imagesSeen?: number;
     }
   | { type: "subagent_start"; agentId: string; agentType: string }
   | { type: "subagent_stop"; agentId: string }

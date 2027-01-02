@@ -273,7 +273,7 @@ export class MemoryEngine {
         : null;
 
     // FTS candidates.
-    const ftsRows = this.#store.ftsSearch(q.workspaceId, q.query, this.#ftsK);
+    const ftsRows = this.#store.ftsSearch(q.workspaceId, q.query, this.#ftsK, q);
     const ftsHits = new Map<string, number>(ftsRows.map((r) => [r.id, r.bm25]));
 
     // Vector candidates: brute-force cosine over all embedded episodes in workspace.

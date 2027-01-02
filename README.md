@@ -510,6 +510,7 @@ codeoid approve <session> [--deny]                   # Show a pending tool call 
   --pick <n>  --yes                                  #   which one when several wait; skip the confirm
 codeoid destroy <session>                            # Destroy
 codeoid turns <session>                              # List turns, numbered (for --at N)
+codeoid open <session> <file> [--output p | --stdout] # Open an image from its workdir in your viewer, or save any file (docs/images.md)
 codeoid fork <session> [--at N] [--backend id]       # Fork (after prompt N, with its files)
 codeoid undo <session> [files [yes|force]]           # Take back the last message
 codeoid compare run <session> --with claude,codex <prompt...>  # Same prompt on 2–4 backends, side by side

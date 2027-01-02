@@ -188,7 +188,7 @@ Claude
 
 Codeoid records every tool call, result, and reasoning block as an **episode** — stored verbatim, never summarized or truncated, retrievable via hybrid search. Every backend gets four tools:
 
-- `recall(query)` — semantic + keyword search across all prior sessions in this workspace. A quoted query, a command, a path or an identifier gets the episodes holding it exactly first. `only_failed`, `backend`, `origin` and `cwd` narrow it: `recall("tests", only_failed: true)` finds what failed last time, with its output.
+- `recall(query)` — semantic + keyword search across all prior sessions in this workspace. Ask in a sentence: an episode needn't hold every word, and one holding more of them ranks higher. A quoted query, a command, a path or an identifier gets the episodes holding it exactly first. `only_failed`, `backend`, `origin` and `cwd` narrow it: `recall("tests", only_failed: true)` finds what failed last time, with its output.
 - `recall_file(path)` — past episodes that touched a file
 - `timeline(limit)` — chronological list of recent activity across sessions
 - `get_episode(id)` — the full verbatim content of one episode, paged for long ones, or by line ranges: `lines: [[-80, -1]]` returns the end first, where an error is
@@ -524,6 +524,7 @@ Mobile-first SolidJS SPA at `http://localhost:7400/ui/`. Also works as a Telegra
 - Session switcher
 - Approval buttons
 - File browser + drag-drop attachments
+- Image viewer: PNG, JPEG, GIF, WebP and SVG files open as images with zoom; screenshots tools return show on their cards ([images.md](images.md))
 - Markdown rendering for assistant replies
 - Real-time thinking display
 
