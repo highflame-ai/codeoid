@@ -13,6 +13,9 @@ export type EpisodeKind =
   | "tool_call"        // A tool call + result + surrounding reasoning
   | "error";           // An error event (agent_error, denied tool, etc.)
 
+/** The kinds that are conversation: what was asked and what was answered, not a tool's work. */
+export const REPLY_KINDS: ReadonlySet<EpisodeKind> = new Set<EpisodeKind>(["user_turn", "assistant_turn"]);
+
 /** A persisted episode in the memory store. */
 export interface Episode {
   id: string;
@@ -67,6 +70,8 @@ export interface RecallHit {
     fts: number;
     recency: number;
     pathOverlap: number;
+    /** 1 for a reply (REPLY_KINDS), 0 for a tool call or an error. */
+    reply: number;
   };
 }
 

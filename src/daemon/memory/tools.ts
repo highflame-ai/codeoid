@@ -296,7 +296,7 @@ export function formatHits(hits: RecallHit[], currentSessionId: string, includeC
       `- when: ${new Date(ep.createdAt).toISOString()}`,
       `- kind: ${ep.kind}${ep.toolName ? ` (${ep.toolName})` : ""}`,
       ...factLine(ep),
-      `- score: ${h.score.toFixed(3)} (vec=${h.components.vector.toFixed(2)}, fts=${h.components.fts.toFixed(2)}, rec=${h.components.recency.toFixed(2)}, path=${h.components.pathOverlap.toFixed(2)})`,
+      `- score: ${h.score.toFixed(3)} (vec=${h.components.vector.toFixed(2)}, fts=${h.components.fts.toFixed(2)}, rec=${h.components.recency.toFixed(2)}, path=${h.components.pathOverlap.toFixed(2)}, reply=${h.components.reply})`,
       `- episode_id: ${ep.id}`,
       "",
       ep.content,

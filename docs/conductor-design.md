@@ -335,7 +335,7 @@ harmful.
 
 **Codeoid already has the right foundation.** The memory engine
 (`memory/engine.ts`) is a hybrid retriever — its `RecallHit` carries
-`components.{vector, fts, recency, pathOverlap}`, i.e. semantic (embeddings) **and**
+`components.{vector, fts, recency, pathOverlap, reply}`, i.e. semantic (embeddings) **and**
 keyword (SQLite FTS5) **and** recency **and** path-overlap, already blended. And
 `IndexScheduler` + `buildWorkspaceIndex` already refresh indexes on a schedule.
 Three extensions turn this into fleet-wide *session* tracking:

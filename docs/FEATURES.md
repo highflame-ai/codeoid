@@ -216,6 +216,9 @@ Memory is **workspace-scoped via `git rev-parse --git-common-dir`**, so all [git
 | FTS5 BM25 | 0.25 | Exact-string / function-name match |
 | Recency (48h half-life) | 0.12 | Prefer recent context |
 | Path overlap | 0.08 | Files touched in common |
+| Reply | 0.10 | What was asked and answered, against the many tool calls made on the way |
+
+Replies also get candidates of their own: the best 24 by keyword and by vector, beside the best 24 of everything. A query that names a tool, a file, a directory or failures asks for tool calls, so it gets neither. Session search doesn't favour replies.
 
 **No external spend** — embeddings run in-process via `@xenova/transformers` (WASM). Configurable to Ollama, OpenAI, Voyage via the `Embedder` interface.
 
