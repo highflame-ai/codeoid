@@ -202,6 +202,12 @@ describe.skipIf(!probe.available || !Bun.which("git"))("bubblewrap, for real: wo
         await h2.close();
       }
       userGit(f, f.repo, ["worktree", "repair"]);
+      // Whether repair adopts a planted entry depends on the order the filesystem lists
+      // them in (it varies by machine). Where it didn't, make the state it leaves when it
+      // does: the checkout pointing at one of them. What's tested is that this is undone.
+      if (!readFileSync(join(f.userWt, ".git"), "utf8").includes(join(wts, "yy"))) {
+        writeFileSync(join(f.userWt, ".git"), `gitdir: ${join(wts, "yy0")}\n`);
+      }
       expect(readFileSync(join(f.userWt, ".git"), "utf8")).toContain(join(wts, "yy"));
       f.sbx.checkWorktreeEntries();
       expect(readFileSync(join(f.userWt, ".git"), "utf8").trim()).toBe(`gitdir: ${join(wts, "userwt")}`);
