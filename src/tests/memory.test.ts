@@ -272,8 +272,11 @@ describe("recall takes its keyword matches from what the query allows", () => {
 
   it("keeps the keyword index driving, whatever the filter", () => {
     const store = new SqliteEpisodeStore(dbPath);
-    const plans = [undefined, ...filters.map(([, f]) => f), Object.assign({}, ...filters.map(([, f]) => f))].map((f) => store.explainFtsSearch("ws_a", f));
-    for (const plan of plans) expect(plan[0]).toContain("episodes_fts");
+    const all = [undefined, ...filters.map(([, f]) => f), Object.assign({}, ...filters.map(([, f]) => f))];
+    for (const f of all) {
+      expect(store.explainFtsSearch("ws_a", f)[0]).toContain("episodes_fts");
+      expect(store.explainFtsSearch("ws_a", f, true).find((step) => step.startsWith("SCAN") || step.startsWith("SEARCH"))).toContain("episodes_fts");
+    }
     store.close();
   });
 
@@ -294,6 +297,96 @@ describe("recall takes its keyword matches from what the query allows", () => {
       expect(store.ftsSearch("ws_a", "queue", 5, { filePaths: ["a.ts"] })).toEqual([]);
     }
     raw.close();
+    store.close();
+  });
+});
+
+describe("recall keeps a place for replies among the tool calls", () => {
+  const base = { workspaceId: "ws_a", tokenEstimate: 10, createdBy: "u", createdAt: 1_000, filePaths: [] };
+
+  /** A session of 60 calls that each match the question better than its one reply does. */
+  async function longSession(embeddingsEnabled: boolean) {
+    const store = new SqliteEpisodeStore(dbPath);
+    const engine = new MemoryEngine({ store, embedder: new StubEmbedder(), embeddingsEnabled });
+    await engine.init();
+    for (let i = 0; i < 60; i++) engine.ingest({ ...base, sessionId: "s1", kind: "tool_call", toolName: "Bash", summary: "denormal blas speed", content: "denormal blas speed denormal blas speed" });
+    const content = `The denormal fix made it nine times faster. ${"Other notes on the run. ".repeat(40)}`;
+    const reply = engine.ingest({ ...base, sessionId: "s1", kind: "user_turn", summary: "how did it go", content });
+    await engine.drain();
+    return { store, engine, reply };
+  }
+
+  for (const embeddings of [true, false]) {
+    it(`finds the answer a session's calls outnumber, embeddings ${embeddings ? "on" : "off"}`, async () => {
+      const { store, engine, reply } = await longSession(embeddings);
+      const query = "denormal blas speed";
+      expect(store.ftsSearch("ws_a", query, 24).map((h) => h.id)).not.toContain(reply.id);
+      const hits = await engine.recall({ query, workspaceId: "ws_a", limit: 61 });
+      expect(hits.find((h) => h.episode.id === reply.id)?.components.reply).toBe(1);
+      // The calls still lead: the question is about them as much, and they match it better.
+      expect(hits[0]!.episode.kind).toBe("tool_call");
+      await engine.close();
+    });
+  }
+
+  it("takes replies by meaning too, when they share no word with the question", async () => {
+    const { engine, reply } = await longSession(true);
+    const hits = await engine.recall({ query: "zzz", workspaceId: "ws_a", limit: 61 });
+    expect(hits.map((h) => h.episode.id)).toContain(reply.id);
+    await engine.close();
+  });
+
+  for (const [search, query] of [["keyword", "denormal blas speed"], ["vector", "zzz"]] as const) {
+    it(`fills no place with replies the query leaves out (${search} search)`, async () => {
+      const store = new SqliteEpisodeStore(dbPath);
+      const engine = new MemoryEngine({ store, embedder: new StubEmbedder(), embeddingsEnabled: search === "vector" });
+      await engine.init();
+      const text = { summary: "speed", content: "denormal blas speed denormal blas speed" };
+      // 40 replies of the caller's own session and 40 calls of another: each more than 24 places.
+      for (let i = 0; i < 40; i++) engine.ingest({ ...base, ...text, sessionId: "own", kind: "assistant_turn" });
+      for (let i = 0; i < 40; i++) engine.ingest({ ...base, ...text, sessionId: "prior", kind: "tool_call", toolName: "Bash" });
+      const wanted = engine.ingest({ ...base, sessionId: "prior", kind: "assistant_turn", summary: "earlier", content: `blas notes ${"and other things ".repeat(50)}` });
+      await engine.drain();
+      const hits = await engine.recall({ query, workspaceId: "ws_a", excludeSessionId: "own", limit: 50 });
+      expect(hits.map((h) => h.episode.id)).toContain(wanted.id);
+      expect(hits.some((h) => h.episode.sessionId === "own")).toBe(false);
+      await engine.close();
+    });
+  }
+
+  it("puts a reply before a call that matches as well", async () => {
+    const store = new SqliteEpisodeStore(dbPath);
+    const engine = new MemoryEngine({ store, embedder: new StubEmbedder() });
+    await engine.init();
+    const same = { ...base, sessionId: "s1", summary: "speed", content: "denormal blas speed" };
+    engine.ingest({ ...same, kind: "tool_call" });
+    const reply = engine.ingest({ ...same, kind: "user_turn" });
+    await engine.drain();
+    const hits = await engine.recall({ query: "denormal blas speed", workspaceId: "ws_a" });
+    expect(hits.map((h) => h.episode.kind)).toEqual(["user_turn", "tool_call"]);
+    expect(hits[0]!.episode.id).toBe(reply.id);
+    expect(hits[0]!.score - hits[1]!.score).toBeCloseTo(0.1, 5);
+    // Session search ranks sessions, where a reply counts as any other match.
+    const snippets = (await engine.searchSessions({ query: "denormal blas speed", workspaceId: "ws_a" }))[0]!.snippets;
+    expect(snippets[0]!.score).toBe(snippets[1]!.score);
+    await engine.close();
+  });
+
+  it("session search doesn't count a session's unrelated replies as matches", async () => {
+    const { engine } = await longSession(true);
+    for (let i = 0; i < 30; i++) engine.ingest({ ...base, sessionId: "chatty", kind: "user_turn", summary: "thanks", content: "looks good, thanks" });
+    await engine.drain();
+    const sessions = await engine.searchSessions({ query: "denormal blas speed", workspaceId: "ws_a" });
+    expect(sessions[0]!.sessionId).toBe("s1");
+    expect(sessions.find((s) => s.sessionId === "chatty")?.matchCount ?? 0).toBeLessThan(24);
+    await engine.close();
+  });
+
+  it("looks replies up by their own index, not by reading every episode", () => {
+    const store = new SqliteEpisodeStore(dbPath);
+    for (const filter of [{}, { excludeSessionId: "s1" }, { workstreams: ["w"] }, { after: 1, before: 2 }, { backend: "claude", origin: "user" as const }]) {
+      expect(store.explainReplyIds("ws_a", filter)).toEqual([expect.stringContaining("idx_episodes_replies")]);
+    }
     store.close();
   });
 });

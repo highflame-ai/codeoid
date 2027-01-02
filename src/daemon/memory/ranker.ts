@@ -1,11 +1,12 @@
 /**
- * Hybrid ranker — blends four signals into a single relevance score.
+ * Hybrid ranker — blends five signals into a single relevance score.
  *
  * Signals:
  *   - Vector similarity (cosine over L2-normalized embeddings) — semantic match
  *   - FTS5 BM25 — keyword/exact match
  *   - Recency — exponential decay over hours
  *   - Path overlap — fraction of query's file paths also touched by the episode
+ *   - Reply — whether the episode is what was asked and answered, not a tool call
  *
  * Weights are tunable via RankerWeights; the defaults prioritize semantic
  * relevance while keeping keyword matches competitive for exact-string queries
@@ -13,13 +14,15 @@
  */
 
 import { cosine } from "./embedder.js";
-import type { Episode, RecallHit } from "./types.js";
+import { REPLY_KINDS, type Episode, type RecallHit } from "./types.js";
 
 export interface RankerWeights {
   vector: number;
   fts: number;
   recency: number;
   pathOverlap: number;
+  /** Added to a reply's score: one answer stands against the many calls made on the way to it. */
+  reply: number;
   /** Recency half-life in hours. Default 48h. */
   recencyHalfLifeHours: number;
 }
@@ -29,6 +32,7 @@ export const DEFAULT_WEIGHTS: RankerWeights = {
   fts: 0.25,
   recency: 0.12,
   pathOverlap: 0.08,
+  reply: 0.1,
   recencyHalfLifeHours: 48,
 };
 
@@ -82,11 +86,14 @@ export function rank(
 
     const pathScore = computePathOverlap(queryFilePaths, ep.filePaths);
 
+    const replyScore = REPLY_KINDS.has(ep.kind) ? 1 : 0;
+
     const score =
       weights.vector * vectorScore +
       weights.fts * ftsScore +
       weights.recency * recencyScore +
-      weights.pathOverlap * pathScore;
+      weights.pathOverlap * pathScore +
+      weights.reply * replyScore;
 
     hits.push({
       episode: ep,
@@ -96,6 +103,7 @@ export function rank(
         fts: ftsScore,
         recency: recencyScore,
         pathOverlap: pathScore,
+        reply: replyScore,
       },
     });
   }

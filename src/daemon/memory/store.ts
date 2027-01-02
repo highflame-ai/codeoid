@@ -17,7 +17,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { execSync } from "node:child_process";
 import { resolve, isAbsolute, dirname } from "node:path";
 import type { ClusterableEpisode } from "./cluster.js";
-import type { Episode, FileReadRecord, RecallQuery } from "./types.js";
+import { REPLY_KINDS, type Episode, type FileReadRecord, type RecallQuery } from "./types.js";
 import type { TurnUsage } from "../../protocol/types.js";
 import { BUSY_TIMEOUT_MS } from "../store.js";
 
@@ -217,6 +217,9 @@ export function legacyWorkspaceIdFromPath(workdir: string): string {
   return `ws_${hash.slice(0, 16)}`;
 }
 
+/** REPLY_KINDS as a condition. The partial index idx_episodes_replies and the query it serves must word it alike. */
+const REPLY_KINDS_SQL = `kind IN (${[...REPLY_KINDS].map((k) => `'${k}'`).join(", ")})`;
+
 /**
  * Keyword search across one tenant's workspaces. CROSS JOIN pins the loop
  * order: the FTS match drives, and each hit is checked against its workspace's
@@ -321,6 +324,9 @@ export class SqliteEpisodeStore {
         ON episodes(session_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_episodes_tool
         ON episodes(workspace_id, tool_name);
+      -- The few episodes that are replies, for recall's pool of them (replyIds).
+      CREATE INDEX IF NOT EXISTS idx_episodes_replies
+        ON episodes(workspace_id, created_at) WHERE ${REPLY_KINDS_SQL};
 
       CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
         summary, content, tool_name,
@@ -1254,22 +1260,24 @@ export class SqliteEpisodeStore {
    * FTS5 keyword search: the top-K episodes holding any of the query's words, best BM25 first.
    * `filters` (a recall's scope, tool, files, times and facts) apply before the top K is taken:
    * with any word matching, episodes the caller won't be given would otherwise fill it.
+   * `withReplies` adds the top K replies (REPLY_KINDS) to the top K of everything, in the same pass.
    */
   ftsSearch(
     workspaceId: string,
     query: string,
     limit: number,
     filters?: EpisodeFilters,
+    withReplies = false,
   ): Array<{ id: string; bm25: number }> {
     const match = ftsMatchAny(query);
     if (!match) return [];
-    const { sql, args } = ftsSearchSql(match, workspaceId, limit, filters);
+    const { sql, args } = ftsSearchSql(match, workspaceId, limit, filters, withReplies);
     return this.#db.prepare(sql).all(...args) as Array<{ id: string; bm25: number }>;
   }
 
   /** Query plan of ftsSearch, outermost loop first: for the test that keeps the FTS index driving. */
-  explainFtsSearch(workspaceId: string, filters?: EpisodeFilters): string[] {
-    const { sql, args } = ftsSearchSql("x", workspaceId, 10, filters);
+  explainFtsSearch(workspaceId: string, filters?: EpisodeFilters, withReplies = false): string[] {
+    const { sql, args } = ftsSearchSql("x", workspaceId, 10, filters, withReplies);
     return (this.#db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((r) => r.detail);
   }
 
@@ -1361,6 +1369,18 @@ export class SqliteEpisodeStore {
     filterSql(q, where, args);
     const rows = this.#db.prepare(`SELECT id FROM episodes WHERE ${where.join(" AND ")} ORDER BY created_at DESC LIMIT ?`).all(...args, limit) as { id: string }[];
     return rows.map((r) => r.id);
+  }
+
+  /** A workspace's replies (REPLY_KINDS) that the query's filters let through. */
+  replyIds(workspaceId: string, filters: EpisodeFilters = {}): string[] {
+    const { sql, args } = replyIdsSql(workspaceId, filters);
+    return (this.#db.prepare(sql).all(...args) as { id: string }[]).map((r) => r.id);
+  }
+
+  /** Query plan of replyIds: for the test that keeps the replies' index in use. */
+  explainReplyIds(workspaceId: string, filters: EpisodeFilters = {}): string[] {
+    const { sql, args } = replyIdsSql(workspaceId, filters);
+    return (this.#db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((r) => r.detail);
   }
 
   /**
@@ -1825,6 +1845,14 @@ function filterSql(q: EpisodeFilters, where: string[], args: Array<string | numb
   }
 }
 
+/** replyIds' SQL. */
+function replyIdsSql(workspaceId: string, filters: EpisodeFilters): { sql: string; args: Array<string | number> } {
+  const where = ["workspace_id = ?", REPLY_KINDS_SQL];
+  const args: Array<string | number> = [workspaceId];
+  filterSql(filters, where, args);
+  return { sql: `SELECT id FROM episodes WHERE ${where.join(" AND ")}`, args };
+}
+
 /** ftsSearch's SQL. CROSS JOIN for the reason FTS_SEARCH_GLOBAL_SQL gives: with a time filter,
  * a plain JOIN starts from the workspace's episodes and re-runs MATCH for each. */
 function ftsSearchSql(
@@ -1832,18 +1860,28 @@ function ftsSearchSql(
   workspaceId: string,
   limit: number,
   filters?: EpisodeFilters,
+  withReplies = false,
 ): { sql: string; args: Array<string | number> } {
   const where = ["episodes_fts MATCH ?", "e.workspace_id = ?"];
   const args: Array<string | number> = [match, workspaceId];
   if (filters) filterSql(filters, where, args, "e.");
-  return {
-    sql: `SELECT e.id AS id, bm25(episodes_fts) AS bm25
+  const matching = (columns: string) => `SELECT ${columns}, bm25(episodes_fts) AS bm25
       FROM episodes_fts
       CROSS JOIN episodes e ON e.rowid = episodes_fts.rowid
-      WHERE ${where.join(" AND ")}
-      ORDER BY bm25
-      LIMIT ?`,
-    args: [...args, limit],
+      WHERE ${where.join(" AND ")}`;
+  if (!withReplies) return { sql: `${matching("e.id AS id")} ORDER BY bm25 LIMIT ?`, args: [...args, limit] };
+  // Scoring the matches is the cost, so both lists are cut from one scored set.
+  return {
+    sql: `WITH scored AS MATERIALIZED (${matching(`e.rowid AS ep, e.${REPLY_KINDS_SQL} AS reply`)}),
+      best AS (
+        SELECT * FROM (SELECT ep, bm25 FROM scored ORDER BY bm25 LIMIT ?)
+        UNION
+        SELECT * FROM (SELECT ep, bm25 FROM scored WHERE reply ORDER BY bm25 LIMIT ?)
+      )
+      SELECT e.id AS id, best.bm25 AS bm25
+      FROM best CROSS JOIN episodes e ON e.rowid = best.ep
+      ORDER BY best.bm25`,
+    args: [...args, limit, limit],
   };
 }
 

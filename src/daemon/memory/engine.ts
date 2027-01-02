@@ -259,8 +259,16 @@ export class MemoryEngine {
     return this.#workstreamScopes.get(sessionId)?.();
   }
 
-  /** Hybrid retrieval. */
+  /**
+   * Hybrid retrieval. Replies get candidates of their own, in the keyword and in the vector search:
+   * a turn is one reply after many tool calls on the same subject, and the calls alone would fill
+   * both lists. They also rank a little higher (RankerWeights.reply).
+   */
   async recall(q: RecallQuery): Promise<RecallHit[]> {
+    return this.#retrieve(q, repliesCanMatch(q));
+  }
+
+  async #retrieve(q: RecallQuery, withReplies: boolean): Promise<RecallHit[]> {
     const limit = q.limit ?? 8;
     const now = Date.now();
 
@@ -273,13 +281,21 @@ export class MemoryEngine {
         : null;
 
     // FTS candidates.
-    const ftsRows = this.#store.ftsSearch(q.workspaceId, q.query, this.#ftsK, q);
+    const ftsRows = this.#store.ftsSearch(q.workspaceId, q.query, this.#ftsK, q, withReplies);
     const ftsHits = new Map<string, number>(ftsRows.map((r) => [r.id, r.bm25]));
 
     // Vector candidates: brute-force cosine over all embedded episodes in workspace.
     const vectorScores = new Map<string, number>();
     if (queryVector) bestWindowScores(this.#store.loadVectorMatrix(q.workspaceId), queryVector, vectorScores);
     const vectorIds = topIds(vectorScores, this.#vectorK);
+    if (withReplies && vectorScores.size > 0) {
+      const replyScores = new Map<string, number>();
+      for (const id of this.#store.replyIds(q.workspaceId, q)) {
+        const score = vectorScores.get(id);
+        if (score !== undefined) replyScores.set(id, score);
+      }
+      vectorIds.push(...topIds(replyScores, this.#vectorK));
+    }
 
     // A query by a fact ("what failed in this repo") also takes what matches it directly.
     const factIds = hasFactFilter(q) ? this.#store.recentMatching(q.workspaceId, q, 200) : [];
@@ -298,7 +314,7 @@ export class MemoryEngine {
       ftsHits,
       queryFilePaths: q.filePaths ?? [],
       now,
-      weights: this.#weights,
+      weights: withReplies ? this.#weights : { ...this.#weights, reply: 0 },
     });
     if (exactIds.length === 0) return ranked.slice(0, limit);
     const exact = new Set(exactIds);
@@ -376,7 +392,8 @@ export class MemoryEngine {
       ftsHits,
       queryFilePaths: q.filePaths ?? [],
       now,
-      weights: this.#weights,
+      // As in session search: a reply counts here as any other match.
+      weights: { ...this.#weights, reply: 0 },
     });
     return hits.slice(0, limit);
   }
@@ -448,11 +465,9 @@ export class MemoryEngine {
           limit: pool,
           candidateK: pool,
         })
-      : await this.recall({
-          query: opts.query,
-          workspaceId: opts.workspaceId!,
-          limit: pool,
-        });
+      : // Replies get nothing extra here: every hit counts towards its session below, and the
+        // replies' own candidates are in the list however little they match.
+        await this.#retrieve({ query: opts.query, workspaceId: opts.workspaceId!, limit: pool }, false);
     if (hits.length === 0) return [];
 
     // Group by session id.
@@ -648,6 +663,11 @@ function bestWindowScores(
     const prev = best.get(id);
     if (prev === undefined || sum > prev) best.set(id, sum);
   }
+}
+
+/** Whether a reply can meet the query's filters: it has no tool, exit code, directory or files. */
+function repliesCanMatch(q: RecallQuery): boolean {
+  return !q.toolName && !q.onlyFailed && !q.cwd && !(q.filePaths && q.filePaths.length > 0);
 }
 
 /** The `k` highest-scoring ids. */
