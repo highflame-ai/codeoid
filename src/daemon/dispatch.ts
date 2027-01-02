@@ -41,6 +41,8 @@ import type {
   Store,
 } from "./store.js";
 import type { SessionStatus } from "../protocol/types.js";
+import type { FederationHub } from "./federation/hub.js";
+import { satelliteClaimOwner } from "./store.js";
 
 export interface DispatchConfig {
   enabled: boolean;
@@ -82,6 +84,8 @@ export interface DispatchConfig {
    * path, and the default in tests that run a single dispatcher.
    */
   daemonId?: string;
+  /** Federation machine id of this daemon (§8). */
+  localMachineId?: string;
 }
 
 export const DEFAULT_DISPATCH_CONFIG: DispatchConfig = {
@@ -287,6 +291,85 @@ export class Dispatcher {
   /** Re-entrancy guard — a slow tick must not overlap the next. */
   #ticking = false;
   #deliveringEvents = false;
+  #federationHub?: FederationHub;
+
+  setFederationHub(hub: FederationHub): void {
+    this.#federationHub = hub;
+    hub.setDispatchCallbacks({
+      onDispatchAck: (ack) => {
+        const task = this.#remoteClaim(ack.taskId, ack.machineId, ack.generation);
+        if (!task) return;
+        if (!ack.accepted) {
+          // Refused before it ran (e.g. no sandbox there, a workdir it won't use): terminal, never retried blind.
+          const status = this.#store.dispatchFail(task.id, ack.generation, `refused on ${ack.machineId}: ${ack.error ?? "not accepted"}`, Date.now(), { retryable: false });
+          if (status) {
+            this.#emitEvent(task, "task_failed", `task ${task.id.slice(0, 8)} refused on ${ack.machineId}: ${ack.error ?? "not accepted"}`);
+            this.#signalBoardChange();
+          }
+          return;
+        }
+        if (ack.workerSessionId) {
+          this.#store.dispatchMarkRunning(ack.taskId, ack.generation, ack.workerSessionId, Date.now());
+        }
+      },
+      onDispatchComplete: (done) => {
+        const task = this.#remoteClaim(done.taskId, done.machineId, done.generation);
+        if (!task) return;
+        const now = Date.now();
+        const short = task.id.slice(0, 8);
+        if (done.status === "done") {
+          if (!this.#store.dispatchComplete(task.id, done.generation, done.resultDigest ?? "done", now)) return;
+          this.#emitEvent(task, "task_done", done.resultDigest ?? `task ${short} completed on ${done.machineId}`);
+        } else if (done.status === "blocked") {
+          // Blocked there (it needs its owner): stored as blocked, no attempt spent.
+          if (!this.#store.dispatchBlockRemote(task.id, done.generation, done.error ?? "blocked on satellite", now)) return;
+          this.#emitEvent(task, "task_blocked", `task ${short} blocked on ${done.machineId}: ${done.error ?? "error"}`);
+        } else {
+          const status = this.#store.dispatchFail(task.id, done.generation, done.error ?? "failed on satellite", now, {
+            retryable: true,
+            notBefore: now + this.#config.retryBaseMs,
+          });
+          // Only what applied is said, as what it became (a retryable failure past its limit is blocked).
+          if (!status) return;
+          if (status !== "queued") {
+            this.#emitEvent(task, status === "blocked" ? "task_blocked" : "task_failed", `task ${short} ${status === "blocked" ? "blocked" : "failed"} on ${done.machineId}: ${done.error ?? "error"}`);
+          }
+        }
+        this.#signalBoardChange();
+      },
+      onReconcileReturn: (machineId, activeWorkerIds, activeTasks, helloAt) => {
+        // Only claims from before this link's hello: one assigned since is not in its report.
+        const res = this.#store.dispatchReconcileMachine(machineId, activeWorkerIds, Date.now(), activeTasks, helloAt);
+        for (const b of res.blocked) {
+          this.#emitEvent(
+            b,
+            "task_blocked",
+            `task ${b.id.slice(0, 8)} (${b.kind}/${b.shape}) on ${machineId} blocked on reconnect: ${b.error ?? "worker missing"}`,
+          );
+        }
+        if (res.adopted.length > 0 || res.blocked.length > 0 || res.requeued.length > 0) {
+          this.#signalBoardChange();
+        }
+      },
+      onHeartbeat: (machineId, activeTasks) => {
+        this.#store.dispatchRenewMachine(machineId, activeTasks, Date.now());
+        this.#signalBoardChange();
+      },
+    });
+  }
+
+  /**
+   * The task a satellite's report is about, only when it is that machine's own
+   * live claim on that generation: a report for another machine's task, a
+   * hub-local one, a settled one or an earlier run is dropped.
+   */
+  #remoteClaim(taskId: string, machineId: string, generation: number): DispatchTaskRow | null {
+    const task = this.#store.dispatchGet(taskId);
+    if (!task || task.machineId !== machineId || task.generation !== generation) return null;
+    if (task.status !== "claimed" && task.status !== "running") return null;
+    if (task.claimOwner !== satelliteClaimOwner(machineId)) return null;
+    return task;
+  }
 
   constructor(store: Store, host: DispatcherHost, config?: Partial<DispatchConfig>) {
     this.#store = store;
@@ -363,6 +446,15 @@ export class Dispatcher {
     workstream?: string;
     workstreamOverride?: boolean;
     workstreamRevision?: string;
+    machineId?: string;
+    /**
+     * On a satellite: the hub task this one runs, and its claim generation
+     * (federation-design.md §8). It runs and retries as this daemon's own
+     * tasks do (a restart continues its worker), and wakes no conductor: its
+     * outcome goes back over the link.
+     */
+    originTaskId?: string;
+    originGeneration?: number;
     createdBy: string;
   }): string {
     const isAttempt = input.kind === "attempt";
@@ -693,6 +785,30 @@ export class Dispatcher {
   }
 
   #reclaimStale(): void {
+    // §8.2: park expired claims for offline satellites BEFORE normal reclaim so
+    // an offline laptop never burns attempts / failureLimit.
+    if (this.#federationHub) {
+      const parked = this.#store.dispatchParkOfflineTasks(
+        (m) => this.#federationHub!.isMachineLive(m),
+        this.#config.leaseMs,
+        Date.now(),
+      );
+      for (const task of parked) {
+        this.#host.audit("dispatch.parked", `task=${task.id} machine=${task.machineId}`);
+      }
+      // A live satellite that stopped renewing a claim (its heartbeats no longer
+      // list it) lost that task: decided as on a reconnect without it.
+      const now = Date.now();
+      for (const m of this.#store.listMachines()) {
+        // Not before its reconcile: a returning machine's parked claims are old, and its report decides them.
+        if (m.role !== "satellite" || !this.#federationHub.isMachineReady(m.id)) continue;
+        const res = this.#store.dispatchReconcileMachine(m.id, [], now, [], now - this.#config.leaseMs);
+        for (const b of res.blocked) {
+          this.#emitEvent(b, "task_blocked", `task ${b.id.slice(0, 8)} (${b.kind}/${b.shape}) on ${m.id} blocked: its lease lapsed while the machine was live`);
+        }
+        if (res.blocked.length > 0 || res.requeued.length > 0) this.#signalBoardChange();
+      }
+    }
     const reclaimed = this.#store.dispatchReclaimStale(
       this.bootId,
       this.#config.leaseMs,
@@ -767,8 +883,9 @@ export class Dispatcher {
         Date.now(),
         touched,
         this.#config.daemonId,
+        this.#config.localMachineId,
       );
-      if (!task) return;
+      if (!task) break;
       touched.push(task.id);
       if (
         (task.kind === "spawn" || task.kind === "attempt") &&
@@ -782,6 +899,32 @@ export class Dispatcher {
         continue;
       }
       await this.#execute(task);
+    }
+
+    // Push queued tasks pinned to live remote satellites (§8).
+    if (this.#federationHub) {
+      for (const m of this.#store.listMachines()) {
+        if (m.role !== "satellite" || !this.#federationHub.isMachineReady(m.id)) continue;
+        const remoteTask = this.#store.dispatchClaimForMachine(m.id, Date.now(), this.#config.daemonId);
+        if (!remoteTask) continue;
+        const sent = this.#federationHub.assignDispatch(m.id, {
+          generation: remoteTask.generation,
+          createdBy: remoteTask.createdBy,
+          tenant: { accountId: remoteTask.accountId, projectId: remoteTask.projectId },
+          taskId: remoteTask.id,
+          kind: remoteTask.kind === "attempt" ? "spawn" : remoteTask.kind,
+          shape: remoteTask.shape,
+          ...(remoteTask.targetSession ? { targetSession: remoteTask.targetSession } : {}),
+          ...(remoteTask.workdir ? { workdir: remoteTask.workdir } : {}),
+          prompt: remoteTask.prompt,
+          ...(remoteTask.provider ? { provider: remoteTask.provider } : {}),
+          ...(remoteTask.model ? { model: remoteTask.model } : {}),
+          ...(remoteTask.workstream ? { workstream: remoteTask.workstream } : {}),
+        });
+        if (!sent) {
+          this.#store.dispatchRelease(remoteTask.id, Date.now());
+        }
+      }
     }
   }
 
@@ -1263,6 +1406,9 @@ ${body ?? "no digest"}`;
     // loop host. Every attempt path settles before reaching here; this is the
     // backstop so a future path cannot start a model turn by accident.
     if (task.kind === "attempt") return;
+    // A hub's task run here: its outcome is reported over the federation link
+    // (the host reads the row on the board change), never to a local conductor.
+    if (task.originTaskId) return;
     // A grouped task's completion is the barrier's business, not its own.
     if (this.#barrierAbsorb(task)) return;
     this.#store.dispatchEventAdd({

@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 
-import { countVisible, filterFleet, groupFleet, roleLabel, workerShape } from "./fleet";
-import type { CollaborationConfig, SessionInfo } from "../protocol/types";
+import { countVisible, filterFleet, formatLastSeen, groupByMachine, groupFleet, machineStatusFor, roleLabel, workerShape } from "./fleet";
+import type { CollaborationConfig, MachineWire, SessionInfo } from "../protocol/types";
 
 function session(
   id: string,
@@ -264,5 +264,31 @@ describe("groupFleet — conductor and dispatch workers", () => {
     expect(g.children.map((c) => c.id)).toEqual(["w1"]);
 
     expect(filterFleet(groups, "conductor")[0]!.leadMatched).toBe(true);
+  });
+});
+
+describe("groupByMachine", () => {
+  const machines: MachineWire[] = [
+    { id: "hetzner", label: "Hetzner", role: "hub", status: "live", lastSeenAt: 1000 },
+    { id: "laptop", label: "Laptop", role: "satellite", status: "stale", lastSeenAt: 500 },
+  ];
+
+  it("groups sessions uniformly by machine and never drops orphan machines", () => {
+    const s1 = session("s1", { machineId: "hetzner", machineLabel: "Hetzner" });
+    const s2 = session("s2", { machineId: "laptop", machineLabel: "Laptop" });
+    const orphan = session("s3", { machineId: "mac-mini", machineLabel: "Mac Mini" });
+    const groups = groupByMachine([s1, s2, orphan], machines);
+    expect(groups.map((g) => g.machineId)).toEqual(["hetzner", "laptop", "mac-mini"]);
+    expect(groups[0]!.status).toBe("live");
+    expect(groups[1]!.status).toBe("stale");
+    expect(groups[2]!.label).toBe("Mac Mini");
+    expect(groups[2]!.status).toBe("offline");
+  });
+
+  it("resolves machineStatusFor and formatLastSeen", () => {
+    expect(machineStatusFor({ machineId: "laptop" }, machines)).toBe("stale");
+    expect(machineStatusFor({}, machines)).toBe("live");
+    expect(formatLastSeen(1000, 61_000)).toBe("1m ago");
+    expect(formatLastSeen(undefined, 61_000)).toBe("never");
   });
 });

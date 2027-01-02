@@ -604,6 +604,13 @@ export interface SessionInfo {
    * `turnQueued` as work. Absent = nothing queued (and on older daemons).
    */
   turnQueued?: true;
+  /**
+   * Federation machine id that owns/executes this session (federation-design.md §6).
+   * Absent on pre-federation daemons; clients treat as the local/hub machine.
+   */
+  machineId?: string;
+  /** Human-friendly machine label (e.g. "laptop", "hetzner"). */
+  machineLabel?: string;
   /** Remaining turns budget for autonomous mode (undefined = unbounded, 0 = exhausted). */
   turnsRemaining?: number;
   /**
@@ -1518,7 +1525,8 @@ export type ClientMessage =
   | PushRegisterMsg
   | PushUnregisterMsg
   | FleetSubscribeMsg
-  | FleetUnsubscribeMsg;
+  | FleetUnsubscribeMsg
+  | FederationListMsg;
 
 interface BaseClientMsg {
   /** Request ID for correlating responses */
@@ -2854,6 +2862,13 @@ export interface FleetTaskWire {
   runId?: string;
   attemptId?: string;
   /**
+   * Federation machine id this task is pinned to (federation-design.md §8).
+   * Absent = hub-local / standalone.
+   */
+  machineId?: string;
+  /** True when the task is parked waiting for its offline machine to return (§8.2). */
+  parked?: boolean;
+  /**
    * RESERVED and never populated in P5. The daemon has no dependency model —
    * the conductor sequences in prose. Present so typed fan-in/join edges are a
    * later non-breaking add rather than a wire break.
@@ -2888,6 +2903,36 @@ export interface FleetUsage {
   costUnknownTurns?: number;
 }
 
+/** Machine trust level in the federation ladder (federation-design.md §5.1). */
+export type MachineTrustLevel = "L0" | "L1" | "L2";
+
+/** Machine liveness state (federation-design.md §14.3). */
+export type MachineStatus = "live" | "stale" | "offline";
+
+/** Per-machine capability descriptor (federation-design.md §16.5). */
+export interface MachineCapabilitiesWire {
+  providers?: string[];
+  gpu?: boolean;
+  os?: string;
+  arch?: string;
+  tags?: string[];
+}
+
+/** A machine in the federated fleet roster (federation-design.md §6, §14.4). */
+export interface MachineWire {
+  id: string;
+  label: string;
+  role: "hub" | "satellite" | "standalone";
+  identitySub?: string;
+  trustLevel?: MachineTrustLevel;
+  status: MachineStatus;
+  /** Epoch ms of last heartbeat or state update. */
+  lastSeenAt?: number;
+  capabilities?: MachineCapabilitiesWire;
+  sessionCount?: number;
+  activeTasks?: number;
+}
+
 /** Everything a client needs to draw the fleet, in one payload. */
 export interface FleetSnapshot {
   /** Absent when the tenant has no conductor session — a valid, common state. */
@@ -2903,6 +2948,8 @@ export interface FleetSnapshot {
   /** Newest first. */
   events: FleetEventWire[];
   agg: FleetUsage;
+  /** Federated machine roster (federation-design.md §6). Absent on pre-federation daemons. */
+  machines?: MachineWire[];
 }
 
 /**
@@ -2911,13 +2958,30 @@ export interface FleetSnapshot {
  */
 export type FleetDelta =
   | { kind: "task"; task: FleetTaskWire; agg: FleetUsage }
-  | { kind: "event"; event: FleetEventWire; agg: FleetUsage };
+  | { kind: "event"; event: FleetEventWire; agg: FleetUsage }
+  | { kind: "machine"; machine: MachineWire };
 
 /** Subscribe to the fleet board: replies with a snapshot, then streams deltas. */
 export interface FleetSubscribeMsg extends BaseClientMsg {
   type: "fleet.subscribe";
-  /** Only "tenant" today — the caller's own account+project board. */
-  scope: "tenant";
+  /** Board scope: tenant-wide, or one machine's tasks of the tenant (federation-design.md §6). */
+  scope: "tenant" | "machine";
+  /** Optional machine filter when `scope` is `"machine"`. */
+  machineId?: string;
+}
+
+/** Query the federation machine roster. */
+export interface FederationListMsg extends BaseClientMsg {
+  type: "federation.list";
+}
+
+/** Reply to federation.list. */
+export interface FederationListResultMsg {
+  type: "federation.list.result";
+  requestId: string;
+  role: "hub" | "satellite" | "standalone";
+  machineId?: string;
+  machines: MachineWire[];
 }
 
 /**
@@ -3501,7 +3565,8 @@ export type DaemonMessage =
   | PipelineListResultMsg
   | PackListResultMsg
   | FleetSnapshotResultMsg
-  | FleetUpdateMsg;
+  | FleetUpdateMsg
+  | FederationListResultMsg;
 
 export interface AuthOkMsg {
   type: "auth.ok";

@@ -308,8 +308,12 @@ merely absent but *inexpressible*.
 Widen exactly one literal, and add the fields it implies:
 
 ```ts
-scope: z.enum(["tenant", "machine", "account"])   // schemas.ts:372
+scope: z.enum(["tenant", "machine"])   // schemas.ts fleetSubscribeSchema
 ```
+
+`"machine"` filters the snapshot and the task deltas that follow to one
+machine's tasks of the caller's tenant. An `"account"` scope (across a tenant's
+projects) is not accepted until it is built: a client can't ask for it.
 
 `SessionInfo` and `FleetTaskWire` gain `machineId`; `FleetSnapshot` gains a
 `machines: MachineWire[]` roster carrying `lastSeenAt`. Clients that ignore the
@@ -436,10 +440,41 @@ budget on a task that never failed — auto-blocking perfectly good work, with a
 `error` of "stale claim" that describes nothing that went wrong.
 
 So reclaim must gate on machine liveness: while `machines.last_seen_at` is stale,
-the task **parks** — lease released, `attempts` untouched, visible on the board
-as parked rather than failed. It becomes claimable the moment its machine
-returns. `failureLimit` then keeps meaning "this task keeps failing" instead of
-"this machine keeps sleeping".
+the task **parks** — `parked = 1`, `attempts` untouched, visible on the board as
+parked rather than failed. The claim is **kept in place**, not released: its
+worker may still be running on the sleeping laptop, so handing the task out
+again would re-run a `ship`. When the machine returns, reconcile (§8.1) decides
+it: adopt, block, or re-queue. `failureLimit` then keeps meaning "this task
+keeps failing" instead of "this machine keeps sleeping".
+
+As implemented:
+
+- A satellite's claim (`claim_owner = satellite:<machineId>`) is never touched by
+  the hub's stale-claim reclaim, which is about this daemon's own boots.
+- Its lease is renewed by heartbeats that list the task (`activeTaskIds`).
+- A live machine that stops listing a task loses it after `leaseMs`, decided as
+  on a reconnect without it.
+- Every assignment carries the claim's `generation`, and every ack or completion
+  echoes it. The hub applies a report only to that generation's live claim, and
+  only from the machine the task is pinned to.
+- The satellite admits an assignment (`admitDispatch`: its own workdir and
+  workstream rules, an enforced sandbox, `requireSandbox: true`) before it acks,
+  and an `accepted: false` fails the task terminally.
+- It runs a task id once (reserved before admission, so a repeated assign
+  arriving meanwhile is not run again), and acks again with the worker session
+  id once there is one.
+- It keeps each completion report until the hub acknowledges it
+  (`dispatch.complete.ack`). An unacknowledged report is listed as held in the
+  next reconcile and sent again after it, so a report lost on a closing link is
+  neither forgotten nor its task judged lost.
+- A returning satellite gets no assignment, and none of its claims is judged
+  lost, until its reconcile has been handled. That reconcile settles only
+  claims made at or before the link's hello.
+- Heartbeat and reconcile name tasks with their claim generation, so a run of
+  an earlier generation never keeps a later claim leased or adopted.
+- A satellite's claims don't count against the hub's own
+  `maxConcurrentWorkers`: they run on, and are capped by, that machine.
+- A `blocked` report is stored `blocked` with no attempt spent.
 
 ---
 
@@ -862,6 +897,31 @@ conductor needs zero new wire types, which the mobile plan already established.
    since federation is ZeroID-only there is no non-ZeroID case to design around.
    Add `fleet:replicate` to the scope vocabulary as `fleet:read` was — and note
    issue **#111** already tracks growing that vocabulary for sensitive verbs.
+   It is a **machine scope** (`MACHINE_SCOPES`), deliberately left out of
+   `ALL_SCOPES`: a person's `codeoid login` key must not be able to speak as a
+   satellite. On the link, a `machineId` is bound to the identity and tenant that
+   first registered it. The hub refuses its own id, another identity's or
+   another tenant's machine, more than one machine per connection, and more than
+   32 machines per identity, each closed 4003 and audited. Every later frame
+   counts only for the socket's own machine. Remote sessions, the roster,
+   recall, machine_map and interrupts are all scoped to the caller's tenant.
+   A conductor tool resolves this daemon's own sessions first (by id, name, then
+   prefix), and only then a satellite's. A mirrored session can't take a
+   hub-local session's id, is never shown as a conductor, and is listed one
+   line at a time, scrubbed, with a bounded count per machine. A send to
+   another machine must name it (`machine`), so the owner's approval card
+   shows where it goes. A panel runs on this machine's sessions only. A link
+   is closed at its token's expiry, and nothing is sent on it after. A
+   disconnected machine's mirror is dropped after `offlineGraceMs`. Each socket
+   has a frame budget (a burst of 60, then 10/s).
+
+   **Not yet** (tracked as follow-ups):
+   - The satellite runtime isn't started by `codeoid start`.
+   - Card replication isn't wired on the hub.
+   - Live revocation of a still-valid token needs a ZeroID check:
+     `revokeByIdentitySub` is the hook.
+   - Nothing yet checks that a `fleet:replicate` token belongs to a machine
+     identity rather than a delegated agent.
 4. ~~**Does the mobile app talk to the hub only?**~~ **Decided: hub by default,
    satellite by exception.** ([mobile-app-design.md](./mobile-app-design.md))
    The dependency is less new than it appears — the phone already requires *a*

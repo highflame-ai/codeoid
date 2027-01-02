@@ -22,6 +22,7 @@ import type {
   FleetSnapshotResultMsg,
   FleetTaskWire,
   FleetUsage,
+  MachineWire,
   SessionInfo,
 } from "../protocol/types";
 
@@ -60,6 +61,8 @@ export interface FleetState {
   /** Newest first. */
   events: FleetEventWire[];
   agg: FleetUsage;
+  /** Federated machine roster (§6, §14.4). */
+  machines: MachineWire[];
   /** Epoch ms of the last snapshot; 0 = never loaded. */
   fetchedAt: number;
 }
@@ -73,6 +76,7 @@ export const EMPTY_FLEET: FleetState = {
   tasks: [],
   events: [],
   agg: EMPTY_USAGE,
+  machines: [],
   fetchedAt: 0,
 };
 
@@ -114,6 +118,16 @@ export function upsertEvent(events: readonly FleetEventWire[], event: FleetEvent
   return upsertDesc(events, event, (e) => e.id, (e) => e.id, FLEET_EVENT_LIMIT);
 }
 
+export function upsertMachine(machines: readonly MachineWire[], machine: MachineWire): MachineWire[] {
+  const at = machines.findIndex((m) => m.id === machine.id);
+  if (at >= 0) {
+    const next = machines.slice();
+    next[at] = machine;
+    return next;
+  }
+  return [...machines, machine];
+}
+
 /** Fold one delta into the board. Pure — the whole ordering contract lives here. */
 export function applyDelta(state: FleetState, delta: FleetDelta): FleetState {
   // `agg` rides on every delta and is a daemon-computed rollup, so it is
@@ -121,6 +135,9 @@ export function applyDelta(state: FleetState, delta: FleetDelta): FleetState {
   // the counts must stay true even for tasks that have aged off this board.
   if (delta.kind === "task") {
     return { ...state, tasks: upsertTask(state.tasks, delta.task), agg: delta.agg };
+  }
+  if (delta.kind === "machine") {
+    return { ...state, machines: upsertMachine(state.machines, delta.machine) };
   }
   return { ...state, events: upsertEvent(state.events, delta.event), agg: delta.agg };
 }
@@ -138,6 +155,7 @@ export function applySnapshot(state: FleetState, fleet: FleetSnapshot, now: numb
     tasks: fleet.tasks.slice(0, FLEET_TASK_LIMIT),
     events: fleet.events.slice(0, FLEET_EVENT_LIMIT),
     agg: fleet.agg,
+    machines: fleet.machines ?? [],
     fetchedAt: now,
   };
 }

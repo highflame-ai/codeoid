@@ -12,7 +12,7 @@
  * shouldn't need a reactive root to run.
  */
 
-import type { SessionInfo } from "../protocol/types";
+import type { MachineStatus, MachineWire, SessionInfo } from "../protocol/types";
 
 /**
  * One top-level row in the session list, plus whatever hangs under it.
@@ -251,4 +251,75 @@ function parseWorkerName(
  */
 export function workerShape(s: SessionInfo): WorkerShape | null {
   return parseWorkerName(s)?.shape ?? null;
+}
+
+/**
+ * Uniform machine group (docs/federation-design.md §14.2).
+ * Follows `groupFleet`'s exact pattern: pure function, uniform shape,
+ * and never drops an orphan session whose machine is absent from the roster.
+ */
+export interface MachineGroup {
+  machineId: string;
+  label: string;
+  status: MachineStatus;
+  lastSeenAt?: number;
+  sessions: SessionInfo[];
+}
+
+export function groupByMachine(
+  sessions: readonly SessionInfo[],
+  machines: readonly MachineWire[] = [],
+): MachineGroup[] {
+  const byId = new Map<string, MachineWire>(machines.map((m) => [m.id, m]));
+  const buckets = new Map<string, SessionInfo[]>();
+  const order: string[] = [];
+
+  for (const m of machines) {
+    buckets.set(m.id, []);
+    order.push(m.id);
+  }
+
+  for (const s of sessions) {
+    const mId = s.machineId ?? "local";
+    let list = buckets.get(mId);
+    if (!list) {
+      list = [];
+      buckets.set(mId, list);
+      order.push(mId);
+    }
+    list.push(s);
+  }
+
+  return order.map((id) => {
+    const meta = byId.get(id);
+    const list = buckets.get(id) ?? [];
+    const firstLabel = list[0]?.machineLabel;
+    return {
+      machineId: id,
+      label: meta?.label ?? firstLabel ?? (id === "local" ? "local" : id),
+      status: meta?.status ?? (id === "local" ? "live" : "offline"),
+      ...(meta?.lastSeenAt !== undefined ? { lastSeenAt: meta.lastSeenAt } : {}),
+      sessions: list,
+    };
+  });
+}
+
+export function machineStatusFor(
+  session: Pick<SessionInfo, "machineId">,
+  machines: readonly MachineWire[],
+): MachineStatus {
+  if (!session.machineId) return "live";
+  const found = machines.find((m) => m.id === session.machineId);
+  return found?.status ?? "live";
+}
+
+export function formatLastSeen(lastSeenAt?: number, now: number = Date.now()): string {
+  if (!lastSeenAt) return "never";
+  const sec = Math.max(0, Math.floor((now - lastSeenAt) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  return `${Math.floor(hr / 24)}d ago`;
 }

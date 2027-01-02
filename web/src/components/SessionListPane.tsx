@@ -521,6 +521,16 @@ const SessionRow: Component<{
           {/* Children always show their backend, including "claude": which model
               is behind which role is the entire point of a mixed fleet, so it
               must not be inferable only from the absence of a chip. */}
+          <Show when={props.session.machineLabel ?? props.session.machineId}>
+            {(mLabel) => (
+              <span
+                class="rounded border border-border bg-bg px-1 font-mono text-[10px] text-fg-muted"
+                title={`Machine: ${mLabel()}`}
+              >
+                {mLabel()}
+              </span>
+            )}
+          </Show>
           <Show
             when={
               props.session.providerId &&

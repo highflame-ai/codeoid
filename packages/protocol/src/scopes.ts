@@ -44,6 +44,12 @@ export const SCOPES = {
    * session enumeration a watcher already gets.
    */
   FLEET_READ: "fleet:read",
+  /**
+   * Replicate satellite state (session status, cards, facts, recall responses,
+   * and dispatch claims) to/from the federation hub (federation-design.md §13.2).
+   * Held by satellite ZeroID identities only: not in ALL_SCOPES (MACHINE_SCOPES).
+   */
+  FLEET_REPLICATE: "fleet:replicate",
   /** Read files and list directories under a session's workdir */
   FS_READ: "fs:read",
   /** Read the settings manifest + current (non-secret) daemon configuration */
@@ -67,8 +73,18 @@ export const SCOPES = {
 
 export type Scope = (typeof SCOPES)[keyof typeof SCOPES];
 
-/** All scopes — convenience for admin/owner tokens */
-export const ALL_SCOPES: readonly Scope[] = Object.values(SCOPES);
+/**
+ * Machine-identity scopes: held only by a satellite's own ZeroID identity,
+ * never by a person's token (federation-design.md §13.2).
+ */
+export const MACHINE_SCOPES: readonly Scope[] = [SCOPES.FLEET_REPLICATE];
+
+/**
+ * All person scopes — convenience for admin/owner tokens. Machine scopes are
+ * left out: an owner's `codeoid login` key must not be able to speak as a
+ * satellite on a hub's `/federation` link.
+ */
+export const ALL_SCOPES: readonly Scope[] = Object.values(SCOPES).filter((s) => !MACHINE_SCOPES.includes(s));
 
 /** Read-only watcher — can list and watch output, nothing else */
 export const WATCHER_SCOPES: readonly Scope[] = [

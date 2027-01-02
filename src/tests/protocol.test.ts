@@ -546,6 +546,8 @@ describe("DaemonMessage routing", () => {
           return `fleet:${msg.fleet.tasks.length}`;
         case "fleet.update":
           return `fleet.update:${msg.delta.kind}`;
+        case "federation.list.result":
+          return `federation:${msg.role}:${msg.machines.length}`;
       }
     };
 

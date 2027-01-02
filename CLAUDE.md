@@ -266,6 +266,7 @@ codeoid workstream ref add|rm <session> <workstream>[:<dir>] | move <session> <w
 codeoid secret ls | reveal <ws>:<fp> | forget <ws>:<fp> | promote <ws>:<fp> --as <id> | scrub [--dry-run]  # kept secrets; scrub older data (docs/secrets-and-memory-design.md)
 codeoid approvals ls | add <rule> (--session s | --repository d | --workstream w | --everywhere) [--deny] | rm <id>  # saved approval rules (docs/approvals.md "Saved rules")
 codeoid approve <n> --save session|repository  # approve, and keep the card's rule
+codeoid federation hub [--machine-id <id>] | join <hub-url> [--machine-id <id>] [--label <l>] [--key] [--insecure] [--new-identity] | leave | status  # one fleet across machines (docs/federation.md)
 ```
 
 `/mcp/control` (off by default, `mcpControl.*`) lets external agents drive
@@ -286,6 +287,22 @@ the `request_directory` server) → `SessionManager.#pullRequest` →
 `Session.decidePullRequest` → git-gateway/github.ts, with a credential the owner
 gave per remote (`--pull-requests`), only from a branch agents pushed. No other
 GitHub call is made for an agent; add one only by name, with its own checks.
+
+Federation (`src/daemon/federation/`, docs/federation.md, docs/federation-design.md): a hub (`FederationHub`, `/federation`)
+aggregates satellites that dial it (`FederationSatellite`). ZeroID only (refused under `--local` at construction). A link
+takes a machine identity's token: `fleet:replicate` alone, never delegated (`linkAuthRefusal`, at the upgrade and at
+`federation.reauth`, which renews a link's token in place for the same identity and tenant). A satellite's key is
+`federation.machineKey` (`codeoid federation join` registers the identity, machine-token.ts; `MachineTokenSource` refuses
+a person's key). `SatelliteHost` (satellite-host.ts) answers the link from the daemon through `SessionManager.federationSatelliteDeps`,
+for the link token's tenant only, a closed workstream's sessions and text left out. A hub assignment is queued on the
+satellite's OWN dispatcher (`originTaskId`/`originGeneration` on the row, no conductor event, what it gives up on reported `blocked`, `createdBy`
+prefixed `federation:` so the hub never picks what it reads as), so it runs as a local dispatch worker does (workdir,
+backend, workstream judged at claim, `requireSandbox`); the host watches the row and reports it, and after a restart
+hands the link what is still running or unreported (`dispatchOriginUnreported`, `adoptRunning`/`adoptReport`). Plain
+`ws://` only to loopback, or with `federation.allowInsecureUpstream` to a private-network host (`isPrivateHost`; a name is
+resolved and dialled by address, `dialUrl`). A hub's send is refused, at admission and again at claim, for a session that is
+autonomous with no enforced sandbox, a collaboration child, a loop's worker or a closed workstream's (`#federatedSendProblem`);
+its spawn for a closed home (`#federatedHomeProblem`); a satellite holds at most `MAX_HELD_ASSIGNMENTS`.
 
 Loops (`src/daemon/loops/`, docs/loops.md) pursue an objective in their own
 worktree until the daemon's own checks pass. `LoopService` is the controller:
@@ -680,6 +697,7 @@ CODEOID_SANDBOX_NETWORK=on          # on|off|allowlist (CODEOID_SANDBOX_ALLOWED_
 CODEOID_SANDBOX_DOCKER_SOCKET=false # let sandboxed commands reach the container runtime (root-equivalent; docs/sandbox.md)
 CODEOID_SANDBOX_WORKTREE_ROOTS=     # more worktree locations (csv): <root>/<repo>/<session folder>; never ~/.config, ~, /
 CODEOID_SANDBOX_PROJECT_ROOTS=@parent # readable roots (csv): @parent = the repository's parent; [] none; never ~, /
+CODEOID_FEDERATION_ROLE=standalone  # standalone|hub|satellite; with CODEOID_FEDERATION_UPSTREAM, _MACHINE_ID, _MACHINE_KEY, _ALLOW_INSECURE (docs/federation.md)
 
 # Claude auth: uses your existing `claude login` session (Pro/Max subscription).
 # No ANTHROPIC_API_KEY needed if you're logged in via Claude Code CLI.

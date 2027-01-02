@@ -14,6 +14,8 @@
 import { Component, For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 
 import { formatSessionCost, formatTokens } from "../lib/format";
+import { formatLastSeen } from "../lib/fleet";
+import type { MachineWire } from "../protocol/types";
 import { costShare, fleetEconomics, type FleetEconomics } from "../lib/fleet-economics";
 import { buildTimeline, groupByDay, type TimelineDay, type TimelineEntry, type TimelineKind } from "../lib/fleet-timeline";
 import {
@@ -76,6 +78,7 @@ const STATE_STYLE: Record<FleetNodeState, { cls: string; title: string }> = {
 const FLEET_LENSES = [
   { id: "lanes", label: "Lanes", title: "What needs you now, grouped by state" },
   { id: "timeline", label: "Timeline", title: "What was dispatched when, and what came back" },
+  { id: "machines", label: "Machines", title: "Federated machine roster, trust levels, and liveness" },
 ] as const;
 type FleetLens = (typeof FLEET_LENSES)[number]["id"];
 
@@ -163,7 +166,14 @@ const FleetRail: Component = () => {
         )}
       </Show>
 
-      <Show when={lens() === "lanes"} fallback={<TimelineView days={timeline()} />}>
+      <Show
+        when={lens() === "lanes"}
+        fallback={
+          <Show when={lens() === "timeline"} fallback={<MachineRoster machines={board().machines} />}>
+            <TimelineView days={timeline()} />
+          </Show>
+        }
+      >
         <Show
           when={lanes().length > 0}
           fallback={
@@ -180,6 +190,52 @@ const FleetRail: Component = () => {
     </aside>
   );
 };
+
+const MachineRoster: Component<{ machines: readonly MachineWire[] }> = (props) => (
+  <Show
+    when={props.machines.length > 0}
+    fallback={
+      <p class="px-3 py-4 text-xs text-fg-faint">
+        Standalone daemon — configure federation in config.json to connect satellites.
+      </p>
+    }
+  >
+    <div class="divide-y divide-border/60">
+      <For each={props.machines}>
+        {(m) => {
+          const isStale = m.status === "stale";
+          const isOffline = m.status === "offline";
+          const dotCls = isOffline
+            ? "bg-fg-faint/40"
+            : isStale
+              ? "bg-warn"
+              : "bg-success";
+          return (
+            <div class={`px-3 py-2 text-xs ${isOffline ? "opacity-60" : ""}`}>
+              <div class="flex items-center gap-1.5">
+                <span class={`inline-block h-2 w-2 rounded-full ${dotCls}`} title={m.status} />
+                <span class="font-medium text-fg">{m.label}</span>
+                <span class="rounded border border-border bg-bg px-1 font-mono text-[10px] text-fg-faint">
+                  {m.role}
+                </span>
+                <Show when={m.trustLevel}>
+                  <span class="font-mono text-[10px] text-fg-faint">{m.trustLevel}</span>
+                </Show>
+                <span class="ml-auto font-mono text-[10px] text-fg-faint">{m.status}</span>
+              </div>
+              <div class="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-fg-faint">
+                <span>{m.sessionCount ?? 0} session(s)</span>
+                <Show when={m.lastSeenAt}>
+                  <span>· seen {formatLastSeen(m.lastSeenAt)}</span>
+                </Show>
+              </div>
+            </div>
+          );
+        }}
+      </For>
+    </div>
+  </Show>
+);
 
 const LensButton: Component<{
   lens: FleetLens;

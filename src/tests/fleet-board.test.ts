@@ -113,12 +113,13 @@ function snapshotOf(resp: DaemonMessage): FleetSnapshot {
 }
 
 describe("fleet.subscribe — schema + scope", () => {
-  test("the wire schema accepts subscribe/unsubscribe and pins scope to 'tenant'", () => {
+  test("the wire schema accepts subscribe/unsubscribe and scopes tenant/machine, nothing wider", () => {
     expect(parseClientMessage({ type: "fleet.subscribe", id: "1", scope: "tenant" }).ok).toBe(true);
     expect(parseClientMessage({ type: "fleet.unsubscribe", id: "2" }).ok).toBe(true);
-    // A widened scope must be an explicit protocol change, not something a
-    // client can simply ask for.
-    expect(parseClientMessage({ type: "fleet.subscribe", id: "3", scope: "machine" }).ok).toBe(false);
+    expect(parseClientMessage({ type: "fleet.subscribe", id: "3", scope: "machine", machineId: "laptop" }).ok).toBe(true);
+    // Not implemented, so not accepted: a wider scope is an explicit protocol change.
+    expect(parseClientMessage({ type: "fleet.subscribe", id: "4", scope: "account" }).ok).toBe(false);
+    expect(parseClientMessage({ type: "fleet.subscribe", id: "5", scope: "universe" }).ok).toBe(false);
   });
 
   test("without fleet:read the surface is forbidden", async () => {

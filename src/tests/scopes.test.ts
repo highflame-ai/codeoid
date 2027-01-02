@@ -15,8 +15,8 @@ import {
 } from "../protocol/scopes.js";
 
 describe("SCOPES constants", () => {
-  test("all 18 scopes are defined", () => {
-    expect(Object.keys(SCOPES)).toHaveLength(18);
+  test("all 19 scopes are defined", () => {
+    expect(Object.keys(SCOPES)).toHaveLength(19);
     expect(SCOPES.SESSION_CREATE).toBe("session:create");
     expect(SCOPES.SESSION_ATTACH).toBe("session:attach");
     expect(SCOPES.SESSION_WATCH).toBe("session:watch");
@@ -28,6 +28,7 @@ describe("SCOPES constants", () => {
     expect(SCOPES.SESSION_READ).toBe("session:read");
     expect(SCOPES.SESSION_DISPATCH).toBe("session:dispatch");
     expect(SCOPES.FLEET_READ).toBe("fleet:read");
+    expect(SCOPES.FLEET_REPLICATE).toBe("fleet:replicate");
     expect(SCOPES.FS_READ).toBe("fs:read");
     expect(SCOPES.SETTINGS_READ).toBe("settings:read");
     expect(SCOPES.SETTINGS_WRITE).toBe("settings:write");
@@ -37,10 +38,11 @@ describe("SCOPES constants", () => {
     expect(SCOPES.PIPELINE_MANAGE).toBe("pipeline:manage");
   });
 
-  test("ALL_SCOPES contains all 18", () => {
+  test("ALL_SCOPES contains every person scope, and no machine scope", () => {
     expect(ALL_SCOPES).toHaveLength(18);
     for (const scope of Object.values(SCOPES)) {
-      expect(ALL_SCOPES).toContain(scope);
+      if (scope === SCOPES.FLEET_REPLICATE) expect(ALL_SCOPES).not.toContain(scope);
+      else expect(ALL_SCOPES).toContain(scope);
     }
   });
 

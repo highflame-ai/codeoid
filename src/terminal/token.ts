@@ -10,7 +10,7 @@
 
 import { isLoopbackUrl, resolveLocalToken, type CodeoidConfig } from "../config.js";
 import { CONTROL_MCP_PATH } from "../daemon/mcp/control-path.js";
-import { ALL_SCOPES_STRING, SCOPES, type Scope } from "../protocol/scopes.js";
+import { ALL_SCOPES, ALL_SCOPES_STRING, SCOPES, type Scope } from "../protocol/scopes.js";
 
 /** Why no token could be had — `lines` are the operator-facing explanation. */
 export class TokenError extends Error {
@@ -102,7 +102,8 @@ export function isPreset(spec: string): boolean {
 /** A preset name, or a comma/space-separated scope list, as a scope string. */
 export function resolveMcpScopes(spec: string): string {
   if (isPreset(spec)) return MCP_SCOPE_PRESETS[spec]!.join(" ");
-  const known = new Set<string>(Object.values(SCOPES));
+  // A person's token: never a machine scope (fleet:replicate is a satellite identity's).
+  const known = new Set<string>(ALL_SCOPES);
   const parts = spec.split(/[\s,]+/).filter(Boolean);
   const unknown = parts.filter((p) => !known.has(p));
   if (parts.length === 0 || unknown.length > 0) {
