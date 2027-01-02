@@ -207,8 +207,21 @@ export const federationMachineMapResultSchema = z.object({
   runningSessions: z.number().int().nonnegative(),
 });
 
+/**
+ * A fresh token for a link that is about to expire. The hub verifies it as it
+ * did the first and takes its expiry only when it is the same identity's and
+ * tenant's; anything else changes nothing.
+ */
+export const federationReauthSchema = z.object({
+  type: z.literal("federation.reauth"),
+  machineId: id(),
+  hlc: hlc(),
+  token: z.string().min(1).max(L.TEXT),
+});
+
 export const satelliteInboundSchema = z.discriminatedUnion("type", [
   federationHelloSchema,
+  federationReauthSchema,
   federationHeartbeatSchema,
   federationStateSchema,
   federationCardsSyncSchema,

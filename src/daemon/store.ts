@@ -64,6 +64,12 @@ export interface DispatchTaskRow {
   machineId: string | null;
   /** True when parked waiting for its offline machine to return (§8.2). */
   parked?: boolean;
+  /**
+   * On a satellite: the hub's task this row runs, and the claim generation the
+   * hub assigned it under (federation-design.md §8). NULL = this daemon's own.
+   */
+  originTaskId: string | null;
+  originGeneration: number | null;
   status: DispatchTaskStatus;
   attempts: number;
   failureLimit: number;
@@ -157,6 +163,8 @@ interface RawDispatchRow {
   workstream_revision?: string | null;
   machine_id?: string | null;
   parked?: number | null;
+  origin_task_id?: string | null;
+  origin_generation?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -180,6 +188,8 @@ function rowToDispatchTask(r: RawDispatchRow): DispatchTaskRow {
     workstreamRevision: r.workstream_revision ?? null,
     machineId: r.machine_id ?? null,
     parked: r.parked === 1,
+    originTaskId: r.origin_task_id ?? null,
+    originGeneration: r.origin_generation ?? null,
     status: r.status,
     attempts: r.attempts,
     failureLimit: r.failure_limit,
@@ -850,6 +860,11 @@ export class Store {
     this.#addColumnIfMissing("dispatch_tasks", "workstream_revision", "TEXT");
     this.#addColumnIfMissing("dispatch_tasks", "machine_id", "TEXT");
     this.#addColumnIfMissing("dispatch_tasks", "parked", "INTEGER NOT NULL DEFAULT 0");
+    // A satellite's copy of a hub task: the hub's task id and claim generation,
+    // and whether the hub has acknowledged its final report.
+    this.#addColumnIfMissing("dispatch_tasks", "origin_task_id", "TEXT");
+    this.#addColumnIfMissing("dispatch_tasks", "origin_generation", "INTEGER");
+    this.#addColumnIfMissing("dispatch_tasks", "origin_reported", "INTEGER NOT NULL DEFAULT 0");
 
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS machines (
@@ -1408,14 +1423,18 @@ export class Store {
     ownerDaemon?: string;
     /** Federation machine id this task is pinned to (§8). */
     machineId?: string;
+    /** On a satellite: the hub task this row runs, and its claim generation. */
+    originTaskId?: string;
+    originGeneration?: number;
   }): void {
     this.#db
       .prepare(
         `INSERT INTO dispatch_tasks
            (id, account_id, project_id, kind, shape, target_session, workdir,
             prompt, provider, model, failure_limit, created_by, group_id,
-            group_ordinal, owner_daemon, run_id, attempt_id, workstream, workstream_override, workstream_revision, machine_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            group_ordinal, owner_daemon, run_id, attempt_id, workstream, workstream_override, workstream_revision, machine_id,
+            origin_task_id, origin_generation, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.id,
@@ -1439,9 +1458,37 @@ export class Store {
         task.workstreamOverride ? 1 : null,
         task.workstreamRevision ?? null,
         task.machineId ?? null,
+        task.originTaskId ?? null,
+        task.originGeneration ?? null,
         task.now,
         task.now,
       );
+  }
+
+  /**
+   * A satellite's rows for hub tasks whose final report the hub hasn't
+   * acknowledged: those still running, and those finished with the report owed.
+   */
+  dispatchOriginUnreported(ownerDaemon?: string): DispatchTaskRow[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM dispatch_tasks
+         WHERE origin_task_id IS NOT NULL AND origin_reported = 0
+           AND (? IS NULL OR owner_daemon IS NULL OR owner_daemon = ?)
+         ORDER BY created_at ASC`,
+      )
+      .all(ownerDaemon ?? null, ownerDaemon ?? null) as RawDispatchRow[];
+    return rows.map(rowToDispatchTask);
+  }
+
+  /** The hub acknowledged a hub task's final report: this satellite owes it nothing more. */
+  dispatchOriginReported(originTaskId: string, originGeneration: number, now: number): void {
+    this.#db
+      .prepare(
+        `UPDATE dispatch_tasks SET origin_reported = 1, updated_at = ?
+         WHERE origin_task_id = ? AND origin_generation = ?`,
+      )
+      .run(now, originTaskId, originGeneration);
   }
 
   /**

@@ -58,8 +58,10 @@ import { createHookBus } from "./hooks/bus.js";
 import { stopOpencodeServers } from "./providers/opencode/server.js";
 import type { CodeoidConfig, McpControlConfig } from "../config.js";
 import { CAPABILITIES, PROTOCOL_VERSION, type AuthContext, type DaemonMessage } from "../protocol/types.js";
-import { hasScope, SCOPES } from "../protocol/scopes.js";
-import { FederationHub } from "./federation/hub.js";
+import { FederationHub, linkAuthRefusal } from "./federation/hub.js";
+import { FederationSatellite } from "./federation/satellite.js";
+import { SatelliteHost } from "./federation/satellite-host.js";
+import { MachineTokenSource } from "./federation/machine-token.js";
 import { parseAuthMsg, parseClientMessage } from "@highflame/codeoid-protocol/schemas";
 import type { AttachedClient } from "./session.js";
 import type { Frontend, FrontendContext } from "../frontends/types.js";
@@ -271,6 +273,14 @@ export class DaemonServer {
     return this.#federationHub;
   }
 
+  /** Federation satellite link — null unless ZeroID mode + `federation.role === "satellite"`. */
+  #federationSatellite: FederationSatellite | null = null;
+  #satelliteHost: SatelliteHost | null = null;
+
+  get federationSatellite(): FederationSatellite | null {
+    return this.#federationSatellite;
+  }
+
   constructor(config: DaemonConfig) {
     this.#config = config;
     // Advertise the capability matching the token type this transport needs:
@@ -418,8 +428,74 @@ export class DaemonServer {
         recallTimeoutMs: fed.recallTimeoutMs,
         capabilities: fed.capabilities,
       });
+      this.#federationHub.setLinkRenewal({
+        verify: async (token) => {
+          const auth = await this.#verifier.verify(token);
+          const refused = linkAuthRefusal(auth);
+          if (refused) throw new Error(refused);
+          return { sub: auth.sub, accountId: auth.accountId, projectId: auth.projectId, trustLevel: "L1", ...(typeof auth.exp === "number" ? { exp: auth.exp } : {}) };
+        },
+        // The frame handler reads the socket's own expiry: it follows the renewed token's.
+        accepted: (socket, auth) => {
+          const data = (socket as unknown as { data?: SocketData }).data;
+          if (data?.kind === "federation" && data.auth && typeof auth.exp === "number") data.auth = { ...data.auth, exp: auth.exp };
+        },
+      });
       this.#manager.setFederationHub(this.#federationHub);
       console.log(`[codeoid] federation: hub enabled (machineId=${this.#federationHub.machineId})`);
+    }
+
+    if (!config.localMode && fed?.role === "satellite") {
+      // An explicit role with half its settings is a config error, said at start
+      // (never a daemon that looks federated and isn't).
+      if (!fed.upstream || !fed.machineKey) {
+        throw new Error(
+          `federation.role is "satellite" but federation.${!fed.upstream ? "upstream" : "machineKey"} is not set: run \`codeoid federation join <hub-url>\` (or \`codeoid federation leave\` to run standalone).`,
+        );
+      }
+      const tokens = new MachineTokenSource({ zeroidUrl: config.auth.baseUrl, machineKey: fed.machineKey });
+      const host = new SatelliteHost(this.#manager.federationSatelliteDeps(() => tokens.tenant));
+      const machineId = fed.machineId ?? "satellite";
+      // Host only: never a credential someone put in the URL.
+      const hubName = (() => {
+        try {
+          return new URL(fed.upstream).host;
+        } catch {
+          return "the hub";
+        }
+      })();
+      let last = "";
+      const satellite = new FederationSatellite(
+        {
+          machineId,
+          machineLabel: fed.machineLabel ?? machineId,
+          bootId: randomUUID(),
+          upstreamUrl: fed.upstream,
+          heartbeatIntervalMs: fed.heartbeatIntervalMs,
+          capabilities: { os: process.platform, arch: process.arch, ...fed.capabilities },
+          // The first token says whose tenant the link is: what outlived a restart is handed over then.
+          getToken: async () => {
+            const token = await tokens.getToken();
+            host.restore();
+            return token;
+          },
+          allowInsecure: fed.allowInsecureUpstream,
+          // Each change of state once: a hub that is down is retried quietly.
+          onLink: (state, detail) => {
+            const line = `${state}${detail ? `: ${detail}` : ""}`;
+            if (line === last) return;
+            last = line;
+            const log = state === "connected" ? console.log : console.warn;
+            log(`[codeoid] federation: link to ${hubName} ${line}`);
+          },
+        },
+        host.callbacks,
+      );
+      host.attach(satellite);
+      this.#manager.setFederationSatelliteHost(host);
+      this.#federationSatellite = satellite;
+      this.#satelliteHost = host;
+      console.log(`[codeoid] federation: satellite of ${hubName} (machineId=${machineId})`);
     }
 
     const control = config.mcpControl ?? config.fullConfig?.mcpControl;
@@ -503,7 +579,11 @@ export class DaemonServer {
     // dispatcher can't claim new work or inject events into draining sessions.
     this.#shutdown.register("dispatcher", () => this.#manager.stopDispatcher());
     // Before the store closes (LIFO): the liveness sweep and satellite frames write to it.
-    this.#shutdown.register("federation", () => this.#federationHub?.stop());
+    this.#shutdown.register("federation", () => {
+      this.#federationHub?.stop();
+      this.#satelliteHost?.stop();
+      this.#federationSatellite?.stop();
+    });
     // Registered after the dispatcher, so (LIFO) it stops scheduling before
     // the session drain interrupts any run in flight.
     this.#shutdown.register("routines", () => this.#manager.stopRoutines());
@@ -762,9 +842,8 @@ export class DaemonServer {
             if (!token) return new Response("Missing Bearer token", { status: 401 });
             try {
               const auth = await self.#verifier.verify(token);
-              if (!hasScope(auth.scopes as string[], SCOPES.FLEET_REPLICATE)) {
-                return new Response("Missing scope: fleet:replicate", { status: 403 });
-              }
+              const refused = linkAuthRefusal(auth);
+              if (refused) return new Response(refused, { status: 403 });
               const success = server.upgrade(req, {
                 data: {
                   clientId: randomUUID(),
@@ -1236,6 +1315,8 @@ export class DaemonServer {
     // After resume: boot recovery closes runs a previous process left in flight.
     this.#manager.startRoutines();
     this.#federationHub?.startLivenessSweep();
+    // After the dispatcher: an assignment the hub sends at once has somewhere to run.
+    this.#federationSatellite?.start();
     this.#ready = true;
 
     // Start all registered frontends

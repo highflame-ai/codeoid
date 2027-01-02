@@ -727,16 +727,21 @@ export function createFleetHandlers(deps: FleetDeps) {
 
 /** Branch + dirty state for a workdir; degrades to "not a git repo" fast. */
 async function probeGit(workdir: string): Promise<string> {
+  const git = await probeGitState(workdir);
+  return git ? `${git.branch} (${git.dirty ? "dirty" : "clean"})` : "not a git repo";
+}
+
+/** A workdir's branch and whether it has uncommitted changes; null outside a repository (or past the probe budget). */
+export async function probeGitState(workdir: string): Promise<{ branch: string; dirty: boolean } | null> {
   try {
     // An agent can write this repository's config: hooks, fsmonitor and
     // filters are off, and git never gets the daemon's environment.
     const probe = (args: string[]) => hardenedGit(["--no-optional-locks", ...args], workdir, {}, { timeoutMs: GIT_PROBE_TIMEOUT_MS });
     const branch = await probe(["rev-parse", "--abbrev-ref", "HEAD"]);
     const status = await probe(["status", "--porcelain", "--ignore-submodules=all"]);
-    const dirty = status.trim().length > 0 ? "dirty" : "clean";
-    return `${branch.trim()} (${dirty})`;
+    return { branch: branch.trim(), dirty: status.trim().length > 0 };
   } catch {
-    return "not a git repo";
+    return null;
   }
 }
 

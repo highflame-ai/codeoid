@@ -40,6 +40,7 @@ one-way door, and how clients discover the token.
 | `fs:read` | Read files + list directories under a session's workdir. With `session:create` too, browse folder names anywhere under `CODEOID_FS_BROWSE_ROOT` (default: the whole host, never credential stores) to pick a workdir |
 | `settings:read` | Read the settings manifest + current (non-secret) configuration |
 | `settings:write` | Write daemon configuration (`config.json` + `.env`), including secrets |
+| `fleet:replicate` | A satellite's link to its hub ([federation.md](federation.md)). Held by a machine's own identity only, never by a person's token |
 
 [Routines](routines.md) have no scope of their own: holding them takes `session:create` + `session:send`, pre-approving work (autonomous, or a check command) also takes `session:approve`, and a delegated token can't change them.
 
@@ -174,6 +175,13 @@ CODEOID_ZEROID_CLIENT_SECRET=...         # env only; required by ZeroID v1.12+
 # Telegram frontend
 TELEGRAM_BOT_TOKEN=...
 TELEGRAM_ALLOWED_USER_IDS=123,456
+
+# Federation (docs/federation.md): normally written by `codeoid federation hub | join`
+CODEOID_FEDERATION_ROLE=standalone       # standalone | hub | satellite
+CODEOID_FEDERATION_UPSTREAM=             # a satellite's hub URL (https://…)
+CODEOID_FEDERATION_MACHINE_ID=           # this machine's id on the fleet board
+CODEOID_FEDERATION_MACHINE_KEY=          # a satellite's machine key (fleet:replicate only)
+CODEOID_FEDERATION_ALLOW_INSECURE=false  # plain ws:// to a hub on a private network (VPN, tailnet)
 ```
 
 ### Config file
