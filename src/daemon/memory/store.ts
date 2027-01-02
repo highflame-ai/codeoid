@@ -1250,24 +1250,27 @@ export class SqliteEpisodeStore {
     });
   }
 
-  /** FTS5 keyword search returning top-K rows with BM25 scores. */
-  ftsSearch(workspaceId: string, query: string, limit: number): Array<{ id: string; bm25: number }> {
-    if (!query.trim()) return [];
-    const sanitized = sanitizeFtsQuery(query);
-    if (!sanitized) return [];
+  /**
+   * FTS5 keyword search: the top-K episodes holding any of the query's words, best BM25 first.
+   * `filters` (a recall's scope, tool, files, times and facts) apply before the top K is taken:
+   * with any word matching, episodes the caller won't be given would otherwise fill it.
+   */
+  ftsSearch(
+    workspaceId: string,
+    query: string,
+    limit: number,
+    filters?: EpisodeFilters,
+  ): Array<{ id: string; bm25: number }> {
+    const match = ftsMatchAny(query);
+    if (!match) return [];
+    const { sql, args } = ftsSearchSql(match, workspaceId, limit, filters);
+    return this.#db.prepare(sql).all(...args) as Array<{ id: string; bm25: number }>;
+  }
 
-    const rows = this.#db
-      .prepare(
-        `SELECT e.id AS id, bm25(episodes_fts) AS bm25
-         FROM episodes_fts
-         JOIN episodes e ON e.rowid = episodes_fts.rowid
-         WHERE episodes_fts MATCH ? AND e.workspace_id = ?
-         ORDER BY bm25
-         LIMIT ?`,
-      )
-      .all(sanitized, workspaceId, limit) as Array<{ id: string; bm25: number }>;
-
-    return rows;
+  /** Query plan of ftsSearch, outermost loop first: for the test that keeps the FTS index driving. */
+  explainFtsSearch(workspaceId: string, filters?: EpisodeFilters): string[] {
+    const { sql, args } = ftsSearchSql("x", workspaceId, 10, filters);
+    return (this.#db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((r) => r.detail);
   }
 
   /** Build or return the cached embedding matrix for a workspace: one row per
@@ -1348,28 +1351,14 @@ export class SqliteEpisodeStore {
   }
 
   /**
-   * The newest episodes matching a query's fact filters (failed calls, a backend, an origin, a
-   * directory), by the columns themselves: recall's candidates for "what failed here", which
-   * neither keywords nor meaning would find.
+   * The newest episodes matching a query's filters, by the columns themselves, for a query that
+   * asks by a fact (failed calls, a backend, an origin, a directory): recall's candidates for
+   * "what failed here", which neither keywords nor meaning would find.
    */
   recentMatching(workspaceId: string, q: RecallQuery, limit: number): string[] {
     const where = ["workspace_id = ?"];
     const args: Array<string | number> = [workspaceId];
-    scopeSql(q, where, args);
-    if (q.onlyFailed) where.push("(kind = 'error' OR (exit_code IS NOT NULL AND exit_code != 0))");
-    if (q.backend) {
-      where.push("backend = ?");
-      args.push(q.backend);
-    }
-    if (q.origin) {
-      where.push("origin = ?");
-      args.push(q.origin);
-    }
-    if (q.cwd) {
-      where.push("(cwd = ? OR substr(cwd, 1, ?) = ?)");
-      const prefix = q.cwd.endsWith("/") ? q.cwd : `${q.cwd}/`;
-      args.push(q.cwd, prefix.length, prefix);
-    }
+    filterSql(q, where, args);
     const rows = this.#db.prepare(`SELECT id FROM episodes WHERE ${where.join(" AND ")} ORDER BY created_at DESC LIMIT ?`).all(...args, limit) as { id: string }[];
     return rows.map((r) => r.id);
   }
@@ -1642,18 +1631,17 @@ export class SqliteEpisodeStore {
     ).map((r) => r.detail);
   }
 
-  /** FTS5 keyword search across every workspace `tenant` owns. */
+  /** ftsSearch across every workspace `tenant` owns. */
   ftsSearchGlobal(
     query: string,
     limit: number,
     tenant: WorkspaceTenant,
   ): Array<{ id: string; bm25: number }> {
-    if (!query.trim()) return [];
-    const sanitized = sanitizeFtsQuery(query);
-    if (!sanitized) return [];
+    const match = ftsMatchAny(query);
+    if (!match) return [];
     return this.#db
       .prepare(FTS_SEARCH_GLOBAL_SQL)
-      .all(sanitized, tenant.accountId, tenant.projectId, limit) as Array<{
+      .all(match, tenant.accountId, tenant.projectId, limit) as Array<{
       id: string;
       bm25: number;
     }>;
@@ -1733,17 +1721,45 @@ function safeJsonArray(s: string): string[] {
   }
 }
 
-/** Escape FTS5 operators and wrap terms to survive user input. */
-function sanitizeFtsQuery(q: string): string {
-  // Strip control chars and trailing punctuation; split on whitespace; drop empties.
-  const terms = q
-    .replace(/[\u0000-\u001f]/g, " ")
-    .split(/\s+/)
-    .map((t) => t.replace(/["']/g, "").trim())
-    .filter((t) => t.length > 0);
-  if (terms.length === 0) return "";
-  // Quote each term to prevent FTS5 operator interpretation; join with implicit AND.
-  return terms.map((t) => `"${t}"`).join(" ");
+/** The most of a query one keyword search reads, and the terms it looks for in that: a search runs
+ * on the event loop, and its time grows with both. */
+const MAX_FTS_QUERY_CHARS = 4096;
+const MAX_FTS_TERMS = 64;
+
+/**
+ * Words a question is phrased with, not what it is about. They hardly move BM25, but a search that
+ * any term satisfies has to score every episode holding one: leaving them out halves its time.
+ */
+const FTS_STOP_WORDS = new Set(
+  (
+    "a an and are as at be been but by can could did do does for from had has have how i if in into is it its me my " +
+    "of on or our should so than that the their them then there these they this to was we were what when where " +
+    "which who why will with would you your"
+  ).split(" "),
+);
+
+/**
+ * A query as an FTS5 MATCH expression that any one of its terms satisfies, or "" when it holds
+ * nothing to search for. BM25 puts the episodes holding more of the terms, and the rarer ones,
+ * first. Requiring every term finds nothing for most questions asked in a sentence.
+ *
+ * A term is what stands between spaces, quoted so nothing in it reads as an operator. One that the
+ * tokenizer splits (`src/store.ts`, `studio#870`, `don't`) is thereby a phrase: its parts, in order.
+ */
+function ftsMatchAny(query: string): string {
+  const terms = new Map<string, string>();
+  // Control characters end a term too: a NUL would cut the expression short.
+  for (const raw of query.slice(0, MAX_FTS_QUERY_CHARS).split(/[\s\u0000-\u001f]+/)) {
+    // Punctuation around a term holds no token, and would keep `queue` and `queue,` apart: BM25
+    // counts a term twice when it is given twice.
+    const term = /[\p{L}\p{N}](?:.*[\p{L}\p{N}])?/u.exec(raw)?.[0].replaceAll('"', " ");
+    if (term) terms.set(term.toLowerCase(), term);
+  }
+  const telling = [...terms].filter(([key]) => !FTS_STOP_WORDS.has(key)).map(([, term]) => term);
+  return (telling.length > 0 ? telling : [...terms.values()])
+    .slice(0, MAX_FTS_TERMS)
+    .map((t) => `"${t}"`)
+    .join(" OR ");
 }
 
 function matchesQuery(ep: Episode, q: RecallQuery): boolean {
@@ -1765,7 +1781,7 @@ function matchesQuery(ep: Episode, q: RecallQuery): boolean {
 }
 
 /** A query's scoping as SQL (its workstreams, its session or the one it leaves out), so a candidate query never picks what the caller can't read. */
-function scopeSql(q: RecallQuery, where: string[], args: Array<string | number>, prefix = ""): void {
+function scopeSql(q: EpisodeFilters, where: string[], args: Array<string | number>, prefix = ""): void {
   if (q.workstreams !== undefined) {
     const marks = q.workstreams.map(() => "?").join(",");
     where.push(q.workstreams.length > 0 ? `(${prefix}workstream_id IS NULL OR ${prefix}workstream_id IN (${marks}))` : `${prefix}workstream_id IS NULL`);
@@ -1779,6 +1795,56 @@ function scopeSql(q: RecallQuery, where: string[], args: Array<string | number>,
     where.push(`${prefix}session_id != ?`);
     args.push(q.excludeSessionId);
   }
+}
+
+/** What a recall narrows by: all of a RecallQuery but its text, workspace and limit. */
+type EpisodeFilters = Omit<RecallQuery, "query" | "workspaceId" | "limit">;
+
+/** Every filter of a query as SQL: matchesQuery, for a candidate query to apply before its LIMIT. */
+function filterSql(q: EpisodeFilters, where: string[], args: Array<string | number>, prefix = ""): void {
+  scopeSql(q, where, args, prefix);
+  const add = (sql: string, ...values: Array<string | number>) => {
+    where.push(sql);
+    args.push(...values);
+  };
+  if (q.toolName) add(`${prefix}tool_name = ?`, q.toolName);
+  if (q.before) add(`${prefix}created_at < ?`, q.before);
+  if (q.after) add(`${prefix}created_at > ?`, q.after);
+  if (q.filePaths && q.filePaths.length > 0) {
+    // As safeJsonArray reads it: anything but a JSON array is an empty one, not an error.
+    const paths = `CASE WHEN json_valid(${prefix}file_paths) AND json_type(${prefix}file_paths) = 'array' THEN ${prefix}file_paths ELSE '[]' END`;
+    add(`EXISTS (SELECT 1 FROM json_each(${paths}) WHERE value IN (${q.filePaths.map(() => "?").join(",")}))`, ...q.filePaths);
+  }
+  if (q.onlyFailed) add(`(${prefix}kind = 'error' OR (${prefix}exit_code IS NOT NULL AND ${prefix}exit_code != 0))`);
+  if (q.backend) add(`${prefix}backend = ?`, q.backend);
+  if (q.origin) add(`${prefix}origin = ?`, q.origin);
+  if (q.cwd) {
+    const dir = q.cwd.endsWith("/") ? q.cwd : `${q.cwd}/`;
+    // SQLite's own length: it counts code points, JS counts UTF-16 units.
+    add(`(${prefix}cwd = ? OR substr(${prefix}cwd, 1, length(?)) = ?)`, q.cwd, dir, dir);
+  }
+}
+
+/** ftsSearch's SQL. CROSS JOIN for the reason FTS_SEARCH_GLOBAL_SQL gives: with a time filter,
+ * a plain JOIN starts from the workspace's episodes and re-runs MATCH for each. */
+function ftsSearchSql(
+  match: string,
+  workspaceId: string,
+  limit: number,
+  filters?: EpisodeFilters,
+): { sql: string; args: Array<string | number> } {
+  const where = ["episodes_fts MATCH ?", "e.workspace_id = ?"];
+  const args: Array<string | number> = [match, workspaceId];
+  if (filters) filterSql(filters, where, args, "e.");
+  return {
+    sql: `SELECT e.id AS id, bm25(episodes_fts) AS bm25
+      FROM episodes_fts
+      CROSS JOIN episodes e ON e.rowid = episodes_fts.rowid
+      WHERE ${where.join(" AND ")}
+      ORDER BY bm25
+      LIMIT ?`,
+    args: [...args, limit],
+  };
 }
 
 /** Whether an episode meets a query's fact filters alone (failed, backend, origin, directory). */
